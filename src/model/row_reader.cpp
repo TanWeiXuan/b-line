@@ -1,12 +1,15 @@
 #include "xenithium/model/row_reader.hpp"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 
 namespace xenithium::model {
@@ -41,6 +44,10 @@ RowReader::~RowReader() {
   }
   cv_job_.notify_all();
   for (auto &t : workers_) t.join();
+  if (res_) {
+    if (locked_) (void)::munlock(res_, res_bytes_);
+    ::munmap(res_, res_bytes_);
+  }
   std::vector<int> closed;
   for (const auto &s : segs_)
     if (std::find(closed.begin(), closed.end(), s.fd) == closed.end()) {
@@ -113,6 +120,14 @@ bool RowReader::claim(uint64_t job, size_t n, size_t *row) {
 
 void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
   if (n == 0) return;
+  if (res_) {  // resident: a copy per row (no syscalls, no page-cache misses)
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t id = ids[i];
+      if (id < 0 || id >= rows_) throw std::runtime_error("row reader: id " + std::to_string(id) + " out of range");
+      std::memcpy(out + i * row_bytes_, res_ + static_cast<size_t>(id) * row_bytes_, row_bytes_);
+    }
+    return;
+  }
   if (n > kRowMask) throw std::runtime_error("row reader: " + std::to_string(n) + " rows in one gather (at most 2^32 - 1)");
   uint64_t job = 0;
   {
@@ -137,6 +152,87 @@ void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
     cv_done_.wait(lk, [&] { return done_.load() >= n; });
   }
   if (failed_) throw std::runtime_error(error_);
+}
+
+uint64_t RowReader::mem_available() {
+  std::ifstream f("/proc/meminfo");
+  std::string line;
+  while (std::getline(f, line))
+    if (line.rfind("MemAvailable:", 0) == 0) {
+      std::istringstream ss(line.substr(13));
+      uint64_t kb = 0;
+      ss >> kb;
+      return kb * 1024;
+    }
+  return 0;
+}
+
+size_t RowReader::make_resident(uint64_t reserve_bytes, int threads) {
+  if (res_) return res_bytes_;
+  const size_t total = static_cast<size_t>(rows_) * row_bytes_;
+  if (total == 0) return 0;
+  const uint64_t avail = mem_available();
+  if (total > avail || avail - total < reserve_bytes)
+    throw std::runtime_error("row reader: a resident table needs " + std::to_string(total >> 20) + " MiB + " + std::to_string(reserve_bytes >> 20) +
+                             " MiB reserve of host memory, MemAvailable is " + std::to_string(avail >> 20) + " MiB");
+  void *p = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) throw std::runtime_error(std::string("row reader: mmap of the resident table: ") + std::strerror(errno));
+  (void)::madvise(p, total, MADV_HUGEPAGE);
+  uint8_t *base = static_cast<uint8_t *>(p);
+  // 64 MiB pieces of the segments (each segment's rows are contiguous in its file), claimed by the threads in order
+  struct Piece {
+    int fd;
+    uint64_t off;
+    size_t dst, bytes;
+  };
+  std::vector<Piece> pieces;
+  constexpr size_t kPiece = size_t{64} << 20;
+  for (const Seg &s : segs_) {
+    const size_t bytes = static_cast<size_t>(s.rows) * row_bytes_, dst = static_cast<size_t>(s.first) * row_bytes_;
+    for (size_t o = 0; o < bytes; o += kPiece) pieces.push_back({s.fd, s.offset + o, dst + o, std::min(kPiece, bytes - o)});
+  }
+  std::atomic<size_t> next{0};
+  std::atomic<bool> bad{false};
+  auto run = [&] {
+    for (size_t i; !bad && (i = next.fetch_add(1)) < pieces.size();) {
+      const Piece &pc = pieces[i];
+      size_t got = 0;
+      while (got < pc.bytes) {
+        const ssize_t r = ::pread(pc.fd, base + pc.dst + got, pc.bytes - got, static_cast<off_t>(pc.off + got));
+        if (r <= 0) {
+          if (r < 0 && errno == EINTR) continue;
+          bad = true;
+          break;
+        }
+        got += static_cast<size_t>(r);
+      }
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int t = 1; t < std::max(1, threads); ++t) pool.emplace_back(run);
+  run();
+  for (auto &t : pool) t.join();
+  if (bad) {
+    ::munmap(p, total);
+    throw std::runtime_error("row reader: short read while loading the resident table");
+  }
+  res_ = base;
+  res_bytes_ = total;
+  return total;
+}
+
+bool RowReader::lock_resident(std::string *err) {
+  if (!res_ || res_bytes_ == 0) {
+    if (err) *err = "table is not resident";
+    return false;
+  }
+  if (locked_) return true;
+  if (::mlock(res_, res_bytes_) != 0) {
+    if (err) *err = std::strerror(errno);
+    return false;
+  }
+  locked_ = true;
+  return true;
 }
 
 void RowReader::drop_cache() const {

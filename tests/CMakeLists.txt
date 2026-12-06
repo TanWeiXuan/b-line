@@ -7,6 +7,7 @@ xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shar
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
 xenithium_test(qsa-host LIBS xenithium_pack)
 xenithium_test(ple-host LIBS xenithium_model)
+xenithium_test(row-reader-host LIBS xenithium_model)  # q38-q4 (B4): RowReader::make_resident / lock_resident byte-identical to pread()
 xenithium_test(eval LIBS xenithium_eval Threads::Threads)
 xenithium_test(tokenizer LIBS xenithium_text)
 xenithium_test(chat LIBS xenithium_text)

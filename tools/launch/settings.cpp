@@ -1469,6 +1469,24 @@ const char *brief_of(std::string_view key) {
        "Gives (`3`): + faster first token on short prompts and + prompt reading speed on long chunks.\n"
        "Takes (`3`): nothing.\n"
        "Output: the same."},
+      {"XEN_PLE_RESIDENT",
+       "qwen38: copies the PLE n-gram table into host RAM at load so every step reads rows by memory copy instead of file reads through the page cache.\n"
+       "\n"
+       "`empty` / `0` / `off`  read in place through the page cache (the default)\n"
+       "`1` / `on`  copy into host RAM at load (refused below table size + 8 GiB of MemAvailable)\n"
+       "\n"
+       "Gives (`1`): + eliminates per-step file reads and page-cache eviction spikes.\n"
+       "Takes (`1`): - the table's size in host RAM and extra cold load time.\n"
+       "Output: the same."},
+      {"XEN_PLE_MLOCK",
+       "qwen38 with XEN_PLE_RESIDENT on: attempts to lock the resident PLE table in host RAM with mlock (warns and continues unlocked if limits refuse).\n"
+       "\n"
+       "`empty` / `0`  unlocked anonymous memory (the default)\n"
+       "`1`  attempt mlock on the resident PLE buffer\n"
+       "\n"
+       "Gives (`1`): + keeps the resident table from being swapped out.\n"
+       "Takes (`1`): - locked host RAM up to the table's size.\n"
+       "Output: the same."},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2560,6 +2578,19 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.choices = {"", "0", "1", "2", "3"};
     s.names = {{"", "eager (default)"}, {"0", "eager"}, {"1", "defer last call"}, {"2", "ring rows only"}, {"3", "defer + ring rows"}};
+  }
+  {
+    auto &s = add("XEN_PLE_RESIDENT", "PLE table in host RAM", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "0", "off", "1", "on"};
+    s.names = {{"", "off (read in place)"}, {"0", "off"}, {"off", "off"}, {"1", "1 (resident)"}, {"on", "on (resident)"}};
+  }
+  {
+    auto &s = add("XEN_PLE_MLOCK", "mlock resident PLE table", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
   }
   return v;
 }

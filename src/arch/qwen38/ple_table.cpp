@@ -3,7 +3,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -87,6 +91,33 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, int threads) 
   if (rows != L_.padded_rows)
     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, threads);
+  // XEN_PLE_RESIDENT=1|on: copy the whole table into host RAM at load so every gather is a memcpy (no syscalls, no
+  // page-cache eviction spikes). Refused below table + 8 GiB of MemAvailable. Optional XEN_PLE_MLOCK=1 attempts a
+  // non-fatal mlock() of the resident table (warns and continues unlocked if RLIMIT_MEMLOCK refuses).
+  const char *re = std::getenv("XEN_PLE_RESIDENT");
+  const bool want_res = re && (std::strcmp(re, "1") == 0 || std::strcmp(re, "on") == 0);
+  if (re && re[0] != '\0' && !want_res && std::strcmp(re, "0") != 0 && std::strcmp(re, "off") != 0)
+    throw std::invalid_argument(std::string("ple: XEN_PLE_RESIDENT=") + re + ": takes 0, off, 1 or on");
+  const char *me = std::getenv("XEN_PLE_MLOCK");
+  const bool want_mlock = me && std::strcmp(me, "1") == 0;
+  if (me && me[0] != '\0' && !want_mlock && std::strcmp(me, "0") != 0)
+    throw std::invalid_argument(std::string("ple: XEN_PLE_MLOCK=") + me + ": takes 0 or 1");
+  if (want_res) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t b = reader_->make_resident(uint64_t{8} << 30, std::max(threads, 16));
+    std::fprintf(stderr, "ple: table resident in host memory: %.2f GiB (%lld rows x %zu B) in %.1f s\n", static_cast<double>(b) / (1ull << 30),
+                 static_cast<long long>(rows), row_bytes_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (want_mlock) {
+      std::string merr;
+      if (reader_->lock_resident(&merr))
+        std::fprintf(stderr, "ple: XEN_PLE_MLOCK=1 locked %.2f GiB in RAM\n", static_cast<double>(b) / (1ull << 30));
+      else
+        std::fprintf(stderr, "ple: warning: XEN_PLE_MLOCK=1 could not lock %.2f GiB (%s); continuing unlocked\n",
+                     static_cast<double>(b) / (1ull << 30), merr.c_str());
+    }
+  } else if (want_mlock) {
+    std::fprintf(stderr, "ple: XEN_PLE_MLOCK=1 ignored (requires XEN_PLE_RESIDENT=1)\n");
+  }
 }
 
 void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {

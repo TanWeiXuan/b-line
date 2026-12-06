@@ -220,7 +220,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
   else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);  // 
-  if (fab.host_staged()) {  // this branch has no XEN_PLE_RESIDENT: the rows are read through the page cache
+  if (fab.host_staged()) {  // XEN_PLE_RESIDENT=1 loads the table into host RAM; otherwise rows read through page cache
     if (fab.host_tuning().ple_overlap)
       std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s with XEN_HOST_PLE_OVERLAP=1: overlapping PLE read with early layers (spin_backoff=%u)\n",
                    util::p2p_mode_name(fab.p2p_mode()), fab.spin_backoff());

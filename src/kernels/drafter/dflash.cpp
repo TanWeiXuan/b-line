@@ -556,18 +556,20 @@ size_t df_topk_scratch_bytes(int n) {
 
 // df_topk's mailbox hop: this card's [rows][16] list (src) out to the peer's inbox, the peer's into dst (zero + error
 // bit on a timeout). bump: the step counter moves after this hop (the last hop of a call).
+// Capped at 64 threads/work-group (Xe2 ESIMD hardware limit); 128-row steps loop 2 passes per thread.
 template <class Name>
 void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t *src, uint64_t *dst, uint32_t *inbox, uint32_t *peer_inbox, bool bump,
                    uint32_t spin_backoff) {
   namespace esimd = sycl::ext::intel::esimd;
+  constexpr int kExchGroup = kStepRows64;
   int32_t *step = w.step;
   uint32_t *error = w.error;
   const uint64_t wait_cycles = w.wait_cycles;
-  q.parallel_for<Name>(sycl::nd_range<1>(kMaxRows, kMaxRows), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_local_id(0));
+  q.parallel_for<Name>(sycl::nd_range<1>(kExchGroup, kExchGroup), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int lid = static_cast<int>(it.get_local_id(0));
     constexpr int W = 2 * kDfTopK;
     const int parity = step[0] & 1;
-    if (r < rows) {
+    for (int r = lid; r < rows; r += kExchGroup) {
       const esimd::simd<uint32_t, W> mine = esimd::block_load<uint32_t, W>(reinterpret_cast<const uint32_t *>(src + static_cast<size_t>(r) * kDfTopK));
       constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::uncached>,
                                             esimd::alignment<16>};
@@ -596,7 +598,7 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
       esimd::block_store<uint32_t, W>(reinterpret_cast<uint32_t *>(dst + static_cast<size_t>(r) * kDfTopK), got);
     }
     esimd::barrier();
-    if (bump && r == 0) step[0] = step[0] + 1;
+    if (bump && lid == 0) step[0] = step[0] + 1;
   });
 }
 
@@ -972,11 +974,15 @@ sycl::event df_ctx_stash(sycl::queue &q, int segs, int seg_rows, int cols, const
 }
 
 sycl::event df_rows_gather(sycl::queue &q, int n, int cols, const bf16 *src, bf16 *dst, const int (&map)[kMaxRows]) {
+  static_assert(kMaxRows <= 255, "df_rows_gather: compact uint8_t row map covers kMaxRows");
   if (n < 1 || n > kMaxRows || cols % 8) throw std::invalid_argument("df_rows_gather: rows / columns");
   struct Map {
-    int r[kMaxRows];
-  } m;
-  for (int i = 0; i < kMaxRows; ++i) m.r[i] = map[i];
+    uint8_t r[kMaxRows];  // 128 B (keeps kernel argument block compact)
+  } m{};
+  for (int i = 0; i < n; ++i) {
+    if (map[i] < 0 || map[i] >= kMaxRows) throw std::invalid_argument("df_rows_gather: map entry out of range");
+    m.r[i] = static_cast<uint8_t>(map[i]);
+  }
   const int c8 = cols / 8;
   const sycl::uint4 *s4 = reinterpret_cast<const sycl::uint4 *>(src);
   sycl::uint4 *d4 = reinterpret_cast<sycl::uint4 *>(dst);

@@ -38,17 +38,19 @@ class PickChunks;
 template <bool WIRE>
 class PickMerge;
 
-// One ESIMD work-item per row. The wire words cross PCIe and the receiving card's caches are
-// not coherent with peer writes (a cached load can return a stale key), so every mailbox access
-// is an uncached L1/L3 load or store, with a fence inside the spin so the load is not hoisted.
+// One ESIMD work-item per row (capped at 64 threads/work-group for Xe2 ESIMD; 128-row steps run 2 rows/thread).
+// The wire words cross PCIe and the receiving card's caches are not coherent with peer writes (a cached load can return
+// a stale key), so every mailbox access is an uncached L1/L3 load or store, with a fence inside the spin so the load
+// is not hoisted.
 template <bool WIRE>
 sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, PickWire w, int32_t *tokens) {
   namespace esimd = sycl::ext::intel::esimd;
-  return q.parallel_for<PickMerge<WIRE>>(sycl::nd_range<1>(kPickMaxRows, kPickMaxRows), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-    const int r = static_cast<int>(it.get_local_id(0));
+  constexpr int kMergeGroup = kStepRows64;
+  return q.parallel_for<PickMerge<WIRE>>(sycl::nd_range<1>(kMergeGroup, kMergeGroup), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    const int lid = static_cast<int>(it.get_local_id(0));
     int parity = 0;
     if constexpr (WIRE) parity = w.step[0] & 1;
-    if (r < rows) {
+    for (int r = lid; r < rows; r += kMergeGroup) {
       uint64_t best = 0;
       for (int c0 = 0; c0 < chunks; c0 += 8) {
         uint64_t v[8];
@@ -99,7 +101,7 @@ sycl::event merge(sycl::queue &q, const uint64_t *keys, int rows, int chunks, Pi
     }
     if constexpr (WIRE) {
       esimd::barrier();
-      if (r == 0) w.step[0] = w.step[0] + 1;
+      if (lid == 0) w.step[0] = w.step[0] + 1;
     }
   });
 }

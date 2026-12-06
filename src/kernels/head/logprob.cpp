@@ -1,5 +1,6 @@
 #include "xenithium/kernels/head/logprob.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -23,11 +24,16 @@ inline uint32_t lp_key(float v) {
   return (b & 0x8000) ? static_cast<uint32_t>(~b & 0xffff) : static_cast<uint32_t>(b | 0x8000);
 }
 
+// Bounded 64-float argument block (256 B) so 128-row steps never inflate the kernel payload past 512 B.
+struct LpChunk {
+  float xt[kStepRows64] = {};
+};
+
 // T = float (fp32 logits, rounded to bf16 here) or bf16 (already rounded: the same values). XT_DEV:
-// the targets' logits from a device array (any row count) instead of LpArgs (<= 4 rows).
+// the targets' logits from a device array (any row count) instead of LpChunk (<= 64 rows per launch).
 template <class T, bool XT_DEV>
-sycl::event stats(sycl::queue &q, const T *logits, int ld, int rows, int n, int col_base, int top, const LpArgs &a, const float *xt_dev, float *rec) {
-  const LpArgs args = a;
+sycl::event stats(sycl::queue &q, const T *logits, int ld, int rows, int n, int col_base, int top, const LpChunk &a, const float *xt_dev, float *rec) {
+  const LpChunk args = a;
   const int K = top < n ? top : n;
   return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<int, 1> hist(256, h);
@@ -152,13 +158,20 @@ sycl::event stats(sycl::queue &q, const T *logits, int ld, int rows, int n, int 
 
 sycl::event logprob_stats(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, int top, const LpArgs &a, float *rec) {
   if (rows < 1 || rows > kLpMaxRows || n < 1 || ld < n || top < 0 || top > kLpMaxTop) throw std::invalid_argument("logprob_stats: shape");
-  return stats<float, false>(q, logits, ld, rows, n, col_base, top, a, nullptr, rec);
+  sycl::event ev;
+  for (int r0 = 0; r0 < rows; r0 += kStepRows64) {
+    const int m = std::min(kStepRows64, rows - r0);
+    LpChunk chunk{};
+    for (int i = 0; i < m; ++i) chunk.xt[i] = a.xt[r0 + i];
+    ev = stats<float, false>(q, logits + static_cast<size_t>(r0) * ld, ld, m, n, col_base, top, chunk, nullptr, rec + static_cast<size_t>(r0) * kLpRec);
+  }
+  return ev;
 }
 
 sycl::event logprob_stats_rows(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *logits, int ld, int rows, int n, int col_base, int top, const float *xt,
                                float *rec) {
   if (rows < 1 || n < 1 || ld < n || top < 0 || top > kLpMaxTop || !xt) throw std::invalid_argument("logprob_stats_rows: shape");
-  return stats<sycl::ext::oneapi::bfloat16, true>(q, logits, ld, rows, n, col_base, top, LpArgs{}, xt, rec);
+  return stats<sycl::ext::oneapi::bfloat16, true>(q, logits, ld, rows, n, col_base, top, LpChunk{}, xt, rec);
 }
 
 sycl::event logprob_targets(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *logits, int ld, int rows, int n, int col_base, const int32_t *targets, float *xt) {

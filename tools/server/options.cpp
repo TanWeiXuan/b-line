@@ -591,8 +591,8 @@ int parse(int argc, char **argv, serve::Options &o) {
     if (!given("--step-rows")) {
       if (const char *v = std::getenv("XEN_STEP_ROWS"); v && v[0] != '\0') {
         char *end = nullptr;
-        const long n = std::strtol(v, &end, 10);
-        o.step_rows = (end != v && *end == '\0' && n >= 0 && n <= 1024) ? static_cast<int>(n) : -1;
+        const long n = (v[0] >= '0' && v[0] <= '9') ? std::strtol(v, &end, 10) : -1;
+        o.step_rows = (end != v && end && *end == '\0' && n >= 0 && n <= 1024) ? static_cast<int>(n) : -1;
       }
     }
     // q38-sec: the markup guard the same way (on unless --markup-guard 0 or XEN_MARKUP_GUARD=0; unset or empty = on).

@@ -272,18 +272,26 @@ void test_tuning_flags_parse() {
     expect(!u::parse_transport_flag(flag, ""), std::string(flag) + ": empty -> false");
     expect(!u::parse_transport_flag(flag, "0"), std::string(flag) + ": 0 -> false");
     expect(u::parse_transport_flag(flag, "1"), std::string(flag) + ": 1 -> true");
-    bool threw = false;
-    try {
-      (void)u::parse_transport_flag(flag, "2");
-    } catch (const std::invalid_argument &) {
-      threw = true;
+    for (const char *bad : {"2", "-1", "true", "yes", "on", " 1", "1 ", "01"}) {
+      bool threw = false;
+      try {
+        (void)u::parse_transport_flag(flag, bad);
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      expect(threw, std::string(flag) + ": invalid value refused: " + bad);
     }
-    expect(threw, std::string(flag) + ": invalid value refused");
   }
 
   u::HostTransportTuning def{};
   expect(!def.any() && u::describe_host_tuning(def) == "default", "host tuning: default off");
-  u::HostTransportTuning all{true, true, true, true};
+  u::HostTransportTuning mix1{.small_mail = true, .ple_overlap = false, .flag_wait = true, .batch_copy = false};
+  expect(mix1.any() && u::describe_host_tuning(mix1) == "small_mail=1,flag_wait=1",
+         "host tuning: describe mixed small_mail+flag_wait");
+  u::HostTransportTuning mix2{.small_mail = false, .ple_overlap = true, .flag_wait = false, .batch_copy = true};
+  expect(mix2.any() && u::describe_host_tuning(mix2) == "ple_overlap=1,batch_copy=1",
+         "host tuning: describe mixed ple_overlap+batch_copy");
+  u::HostTransportTuning all{.small_mail = true, .ple_overlap = true, .flag_wait = true, .batch_copy = true};
   expect(all.any() && u::describe_host_tuning(all) == "small_mail=1,ple_overlap=1,flag_wait=1,batch_copy=1",
          "host tuning: describe all enabled");
   pass("XEN_P2P_TOPO_RC & XEN_HOST_* tuning flag parsing and refusals");
@@ -322,18 +330,24 @@ void test_topo_rc_octo_and_safety() {
 
   // Host mode ALWAYS forces all pairs host-staged even with RootComplex scope
   expect(!t.direct_peer(u::P2pMode::Host, 0, 1, u::TopoScope::RootComplex), "octo host mode ignores rc scope");
+  expect(!t.all_direct_peer(u::P2pMode::Host, u::TopoScope::RootComplex), "octo host mode: all_direct_peer == false");
   expect(!t.pairs_direct_peer(u::P2pMode::Host, u::TopoScope::RootComplex), "octo host mode: pairs_direct_peer == false");
 
   // Safety check: interleaved BDF ordering (0 on RC00, 1 on RC40, 2 on RC00, 3 on RC40) MUST NOT enable pairs_direct_peer!
   const u::PciTopology t_bad = u::PciTopology::probe(
       {"0000:03:00.0", "0000:44:00.0", "0000:07:00.0", "0000:48:00.0"}, sys.root.string());
   expect(!t_bad.direct_peer(u::P2pMode::Topo, 0, 1, u::TopoScope::RootComplex), "interleaved BDF: 0-1 cross-RC blocked");
+  expect(!t_bad.direct_peer(u::P2pMode::Topo, 1, 0, u::TopoScope::RootComplex), "interleaved BDF: 1-0 cross-RC blocked");
+  expect(!t_bad.direct_peer(u::P2pMode::Topo, 2, 3, u::TopoScope::RootComplex), "interleaved BDF: 2-3 cross-RC blocked");
+  expect(!t_bad.direct_peer(u::P2pMode::Topo, 3, 2, u::TopoScope::RootComplex), "interleaved BDF: 3-2 cross-RC blocked");
   expect(!t_bad.pairs_direct_peer(u::P2pMode::Topo, u::TopoScope::RootComplex), "interleaved BDF: pairs_direct_peer fails safe to false");
 
   // Safety check: missing sysfs -> Unknown -> strictly host-staged even under RootComplex scope!
   const u::PciTopology t_miss = u::PciTopology::probe(
       {"0000:03:00.0", "0000:99:00.0", "0000:44:00.0", "0000:48:00.0"}, sys.root.string());
   expect(!t_miss.direct_peer(u::P2pMode::Topo, 0, 1, u::TopoScope::RootComplex), "missing sysfs: Unknown blocked under rc scope");
+  expect(!t_miss.direct_peer(u::P2pMode::Topo, 1, 0, u::TopoScope::RootComplex), "missing sysfs: Unknown reverse blocked under rc scope");
+  expect(t_miss.direct_peer(u::P2pMode::Topo, 2, 3, u::TopoScope::RootComplex), "missing sysfs: valid intra-RC pair 2-3 still classified");
   expect(!t_miss.pairs_direct_peer(u::P2pMode::Topo, u::TopoScope::RootComplex), "missing sysfs: pairs_direct_peer fails safe to false");
 
   pass("fake sysfs: octo TopoScope::RootComplex hybrid intra-RC + cross-RC / interleaved / missing-sysfs fail-safe");
@@ -361,9 +375,16 @@ void test_thresholds_coalescing_and_ranges() {
   expect(u::should_coalesce_host_d2h(2, 4, 8, kRowBytes), "coalesce: card 1 at 8 rows (gap 20 KiB <= 64 KiB)");
   expect(u::should_coalesce_host_d2h(4, 6, 8, kRowBytes), "coalesce: card 2 at 8 rows (gap 20 KiB <= 64 KiB)");
   expect(u::should_coalesce_host_d2h(4, 8, 16, kRowBytes), "coalesce: card 1 at 16 rows (gap 40 KiB <= 64 KiB)");
-  expect(u::should_coalesce_host_d2h(6, 12, 24, kRowBytes), "coalesce: card 1 at 24 rows (gap 60 KiB <= 64 KiB)");
+  expect(u::should_coalesce_host_d2h(6, 12, 24, kRowBytes), "coalesce: card 1 at 24 rows (6-row gap 60 KiB <= 64 KiB)");
+  expect(!u::should_coalesce_host_d2h(7, 14, 28, kRowBytes), "coalesce: card 1 at 28 rows (7-row gap 70 KiB > 64 KiB)");
   expect(!u::should_coalesce_host_d2h(8, 16, 32, kRowBytes), "coalesce: card 1 at 32 rows (gap 80 KiB > 64 KiB)");
   expect(!u::should_coalesce_host_d2h(16, 32, 64, kRowBytes), "coalesce: card 1 at 64 rows (gap 160 KiB > 64 KiB)");
+  expect(u::should_coalesce_host_d2h(1, 2, 4, u::kHostCoalesceMaxGapBytes), "coalesce: exact 64 KiB gap coalesces");
+  expect(!u::should_coalesce_host_d2h(1, 2, 4, u::kHostCoalesceMaxGapBytes + 1), "coalesce: 64 KiB + 1 B gap does not coalesce");
+  expect(u::should_coalesce_host_d2h(8, 16, 32, 8192), "coalesce: 8 rows x 8192 B == 64 KiB coalesces");
+  expect(!u::should_coalesce_host_d2h(9, 18, 36, 8192), "coalesce: 9 rows x 8192 B == 72 KiB does not coalesce");
+  expect(!u::should_coalesce_host_d2h(2, 2, 8, kRowBytes), "coalesce: empty own range rejected");
+  expect(!u::should_coalesce_host_d2h(4, 2, 8, kRowBytes), "coalesce: inverted own range rejected");
 
   // Exact partition invariant of quad_cross_rc_rows for every rows in [4, 64] and every card in [0, 3]
   auto own_lo = [](int c, int rows) { return rows * c / 4; };
@@ -372,16 +393,18 @@ void test_thresholds_coalescing_and_ranges() {
     for (int c = 0; c < 4; ++c) {
       const int p = c ^ 1;
       const u::CrossRcRowRange cross = u::quad_cross_rc_rows(c, rows);
-      std::vector<int> seen(static_cast<size_t>(rows), 0);
-      for (int r = own_lo(c, rows); r < own_hi(c, rows); ++r) seen[static_cast<size_t>(r)] += 1;
-      for (int r = own_lo(p, rows); r < own_hi(p, rows); ++r) seen[static_cast<size_t>(r)] += 1;
-      for (int r = cross.lo; r < cross.hi; ++r) seen[static_cast<size_t>(r)] += 1;
       bool exact = (cross.lo >= 0 && cross.hi <= rows && cross.rows() > 0);
-      for (int r = 0; r < rows; ++r) exact = exact && (seen[static_cast<size_t>(r)] == 1);
-      // Verify every row in cross is owned by the opposite RC (card ^ 2 or card ^ 3)
-      for (int r = cross.lo; r < cross.hi; ++r) {
-        const int owner = (4 * r + 3) / rows;
-        exact = exact && ((owner >> 1) != (c >> 1));
+      if (exact) {
+        std::vector<int> seen(static_cast<size_t>(rows), 0);
+        for (int r = own_lo(c, rows); r < own_hi(c, rows); ++r) seen[static_cast<size_t>(r)] += 1;
+        for (int r = own_lo(p, rows); r < own_hi(p, rows); ++r) seen[static_cast<size_t>(r)] += 1;
+        for (int r = cross.lo; r < cross.hi; ++r) seen[static_cast<size_t>(r)] += 1;
+        for (int r = 0; r < rows; ++r) exact = exact && (seen[static_cast<size_t>(r)] == 1);
+        // Verify every row in cross is owned by the opposite RC (card ^ 2 or card ^ 3)
+        for (int r = cross.lo; r < cross.hi; ++r) {
+          const int owner = (4 * r + 3) / rows;
+          exact = exact && ((owner >> 1) != (c >> 1));
+        }
       }
       expect(exact, "quad_cross_rc_rows exact partition: rows=" + std::to_string(rows) + " card=" + std::to_string(c));
     }
@@ -409,10 +432,17 @@ void test_cpu_hybrid_routing_and_bit_exact() {
   //   - ZERO cross-RC device-to-device memory accesses across every hybrid/host mode
   //   - 0-bit / 0-ULP difference vs peer reference across every row, column, and parity
   constexpr int kC = 4, kH = 256, kMaxR = 64, kOwnMax = 16;
+  static_assert(kOwnMax >= (kMaxR + kC - 1) / kC, "kOwnMax must cover ceil(kMaxR / kC) for uneven row splits");
   auto own_lo = [](int c, int rows) { return rows * c / kC; };
   auto own_hi = [](int c, int rows) { return rows * (c + 1) / kC; };
   auto owner_of = [](int r, int rows) { return (kC * r + kC - 1) / rows; };
   auto same_rc = [](int a, int b) { return (a >> 1) == (b >> 1); };
+
+  // Positive and negative controls on same_rc so cross_rc_gpu_accesses == 0 cannot pass vacuously
+  expect(same_rc(0, 1) && same_rc(1, 0) && same_rc(2, 3) && same_rc(3, 2), "quad layout: partners share RC");
+  expect(!same_rc(0, 2) && !same_rc(0, 3) && !same_rc(1, 2) && !same_rc(1, 3) &&
+             !same_rc(2, 0) && !same_rc(2, 1) && !same_rc(3, 0) && !same_rc(3, 1),
+         "quad layout: cross pairs sit on opposite RCs");
 
   // Deterministic non-trivial FP32 partials (mixed signs & magnitudes that catch any summation reassociation!)
   auto gen_part = [](int c, int r, int col, int parity) -> float {
@@ -425,7 +455,7 @@ void test_cpu_hybrid_routing_and_bit_exact() {
   int cross_rc_gpu_accesses = 0;
   int bit_mismatches = 0;
 
-  for (int rows : {4, 5, 6, 7, 8, 12, 16, 23, 24, 32, 63, 64}) {
+  for (int rows : {4, 5, 6, 7, 8, 11, 12, 16, 23, 24, 31, 32, 63, 64}) {
     for (int parity = 0; parity < 2; ++parity) {
       std::array<std::vector<float>, kC> part;
       for (int c = 0; c < kC; ++c) {
@@ -572,6 +602,9 @@ void test_cpu_hybrid_routing_and_bit_exact() {
           std::memcpy(&cp_pair_vram[partner][(static_cast<size_t>(parity) * kOwnMax + (r - plo)) * kH],
                       &part[c][static_cast<size_t>(r) * kH], kH * sizeof(float));
         const u::CrossRcRowRange cross = u::quad_cross_rc_rows(c, rows);
+        const int first_cross = (c < 2) ? 2 : 0, second_cross = first_cross + 1;
+        expect(cross.lo == own_lo(first_cross, rows) && cross.hi == own_hi(second_cross, rows),
+               "quad_cross_rc_rows contiguous across opposite-RC owners");
         std::memcpy(&cp_host[c][(static_cast<size_t>(parity) * kMaxR + cross.lo) * kH],
                     &part[c][static_cast<size_t>(cross.lo) * kH], static_cast<size_t>(cross.rows()) * kH * sizeof(float));
       }
@@ -586,6 +619,39 @@ void test_cpu_hybrid_routing_and_bit_exact() {
             const size_t at = static_cast<size_t>(rr) * kH + col;
             float p[kC];
             for (int s = 0; s < kC; ++s) p[s] = (s == c) ? part[c][static_cast<size_t>(lo + rr) * kH + col] : sp[s][at];
+            const volatile float p01 = p[0] + p[1], p23 = p[2] + p[3];
+            const uint16_t got = f32_to_bf16_bits(p01 + p23);
+            if (got != ref[static_cast<size_t>(lo + rr) * kH + col]) ++bit_mismatches;
+          }
+      }
+
+      // 4. Host-only OwnerSumCopy with coalesced D2H (XEN_HOST_BATCH_COPY=1): each card owns a private recv[c] stage;
+      // cards 1 & 2 coalesce their 2-piece D2H copy into 1 contiguous [0, rows) copy when own-row gap <= 64 KiB,
+      // and readers never read the sender's own-row gap (poisoned with NaN if a reader ever touched sender's own rows).
+      std::array<std::vector<float>, kC> coal_host;
+      constexpr size_t kRealRowBytes = 2560 * sizeof(float);  // Qwen3.8 H=2560 fp32 row size for coalesce predicate
+      for (int c = 0; c < kC; ++c) {
+        coal_host[c].assign(2ull * kMaxR * kH, std::nanf(""));
+        const int lo = own_lo(c, rows), hi = own_hi(c, rows);
+        float *stage = coal_host[c].data() + static_cast<size_t>(parity) * kMaxR * kH;
+        if (u::should_coalesce_host_d2h(lo, hi, rows, kRealRowBytes)) {
+          std::memcpy(stage, part[c].data(), static_cast<size_t>(rows) * kH * sizeof(float));
+        } else {
+          if (lo > 0) std::memcpy(stage, part[c].data(), static_cast<size_t>(lo) * kH * sizeof(float));
+          if (hi < rows)
+            std::memcpy(stage + static_cast<size_t>(hi) * kH, part[c].data() + static_cast<size_t>(hi) * kH,
+                        static_cast<size_t>(rows - hi) * kH * sizeof(float));
+        }
+      }
+      for (int c = 0; c < kC; ++c) {
+        const int lo = own_lo(c, rows), hi = own_hi(c, rows);
+        const size_t base_off = (static_cast<size_t>(parity) * kMaxR + lo) * kH;
+        for (int rr = 0; rr < hi - lo; ++rr)
+          for (int col = 0; col < kH; ++col) {
+            const size_t at = static_cast<size_t>(rr) * kH + col;
+            float p[kC];
+            for (int s = 0; s < kC; ++s)
+              p[s] = (s == c) ? part[c][static_cast<size_t>(lo + rr) * kH + col] : coal_host[s][base_off + at];
             const volatile float p01 = p[0] + p[1], p23 = p[2] + p[3];
             const uint16_t got = f32_to_bf16_bits(p01 + p23);
             if (got != ref[static_cast<size_t>(lo + rr) * kH + col]) ++bit_mismatches;

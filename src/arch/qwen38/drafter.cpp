@@ -776,6 +776,7 @@ void Model::mtp_prefill_rows(int m, int64_t pos0, std::vector<k::HcState> &cs, c
 }
 
 void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
+  drafter_ctx_flush();
   if (!mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir)");
   // the verify's layout (batch_code_: rows per segment, or unequal segments as a seg_het word)
   const int verify_rows = batch_code_ > 0 ? static_cast<int>(run_slots_.size()) * batch_code_ : k::seg_het_rows(batch_code_);
@@ -794,6 +795,7 @@ void Model::draft_pass1(const int32_t *next, int rows, bool kv_only) {
 }
 
 std::vector<int32_t> Model::draft_chain(int row, int depth) {
+  drafter_ctx_flush();
   if (!mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir)");
   Mtp &M = *mtp_;
   if (row < 0 || row >= M.last_rows || depth < 1 || depth > Mtp::kPasses || M.p1_seg_rows == 0) throw std::invalid_argument("qwen38 model: draft_chain row / depth");
@@ -829,6 +831,7 @@ std::vector<int32_t> Model::draft_chain(int row, int depth) {
 // the verify; in later passes the previous pass's row i). A 2-row pass gives each row the bits of a
 // 1-row pass (row-independent kernels; QSA per segment), so the drafts equal draft_chain's.
 std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &rows, int depth) {
+  drafter_ctx_flush();
   if (!mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir)");
   if (rows.size() == 1) return {draft_chain(rows[0], depth)};
   Mtp &M = *mtp_;

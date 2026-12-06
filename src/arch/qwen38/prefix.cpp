@@ -92,6 +92,7 @@ int Model::snap_save(int slot) {
   r.gdn_par = sq.gdn_par;
   r.ple = sq.ple_ctx;
   r.used = true;
+  drafter_ctx_flush();  // a kept DFlash prompt pass into the rings first (the snapshot copies them)
   if (dflash_) dflash_->settle(slot, std::numeric_limits<int64_t>::max());  // its deferred rows into the rings first
   snap_copy(slot, r, true);
   return id;
@@ -110,6 +111,7 @@ int Model::snap_prepin(int n) {
 }
 
 void Model::snap_sync() {
+  drafter_ctx_flush();
   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();
 }
 
@@ -120,6 +122,7 @@ void Model::snap_free(int id) {
 
 void Model::snap_apply(int slot, SnapRec &r) {
   if (kv_held_tokens(slot) < r.pos) throw std::logic_error("qwen38 model: the slot holds no pages for the snapshot's positions");
+  drafter_ctx_flush();  // a kept DFlash pass before the slot's rings are replaced
   if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows are replaced with the snapshot's rings
   snap_copy(slot, r, false);
   Seq &sq = seqs_[static_cast<size_t>(slot)];
@@ -144,6 +147,7 @@ void Model::snap_restore(int slot, int id) {
 void Model::snap_fork(int dst, int src, int id) {
   if (dst == src || dst < 0 || src < 0 || dst >= slots() || src >= slots()) throw std::invalid_argument("qwen38 model: a fork takes two slots");
   if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
+  drafter_ctx_flush();
   const int n = model::KvPages::pages_for(snaps_[static_cast<size_t>(id)].pos);
   if (kvp_.held_pages(src) < n || kvp_.held_pages(dst) < n) throw std::logic_error("qwen38 model: a fork needs the snapshot's pages on both slots");
   std::vector<int32_t> pairs(2 * static_cast<size_t>(n));

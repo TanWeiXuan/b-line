@@ -850,6 +850,15 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(df_ykv_[c]);
     }
   }
+  {  // XEN_PF_DFLASH_CTX (pf_exact.hpp PfDfCtx), what applies on this load
+    const PfDfCtx want = pf_dfctx_parse([](const char *n) { return util::env_value(n); });
+    dfx_ = pf_dfctx_effective(want, dflash_ != nullptr, opt.calib);
+    if (want.any()) {
+      std::fprintf(stderr, "qwen38 model: DFlash context pass switch XEN_PF_DFLASH_CTX=%d: %s\n", want.mask(),
+                   dfx_.any() ? (dfx_.after && dfx_.ring ? "last call after pick + ring rows only" : dfx_.after ? "last call after pick" : "ring rows only")
+                              : "inactive on this load (needs DFlash drafter, non-calib)");
+    }
+  }
   // ----: the prefix cache's device buffers (a staging buffer of one snapshot, the fork's page pairs) before
   // the placement; the pinned host buffers come on first use ----
   if (opt.snap_gib > 0 && !opt.calib) {
@@ -1079,6 +1088,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 }
 
 Model::~Model() {
+  df_kept_.clear();
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   spill_close();  // c137x: the background spill writer drains and stops before any pinned buffer goes
   if (xpl_) {
@@ -1137,6 +1147,7 @@ void Model::set_rope_tier(int slot, int t) {
 }
 
 void Model::begin_sequence() {
+  drafter_ctx_flush();  // a kept DFlash pass (its ring) before the slot starts over
   Seq &sq = seqs_[static_cast<size_t>(slot_)];
   if (sq.pending) throw std::logic_error("qwen38 model: begin_sequence while a verify waits for its commit");
   const size_t s = static_cast<size_t>(slot_);
@@ -1555,6 +1566,7 @@ void Model::step_batch(const std::vector<SeqRows> &segs) {
 }
 
 void Model::commit_batch(const std::vector<int> &n) {
+  drafter_ctx_flush();  // (no-op after the verify's own)
   if (batch_slots_.empty() || n.size() != batch_slots_.size()) throw std::logic_error("qwen38 model: commit_batch takes one count per segment of the last verify");
   for (size_t i = 0; i < n.size(); ++i) {
     Seq &sq = seqs_[static_cast<size_t>(batch_slots_[i])];
@@ -1583,6 +1595,7 @@ void Model::commit_batch(const std::vector<int> &n) {
 // for the K / V under the KV split by tokens: a tree row keeps them in the step area (QsaCache::tree_row0) on every card,
 // so every tree path's K / V go to their owner cards' slots, the leading chain's too.
 void Model::commit_batch(const std::vector<int> &n, const std::vector<const int *> &paths) {
+  drafter_ctx_flush();  // (no-op after the verify's own)
   if (batch_slots_.empty() || n.size() != batch_slots_.size() || paths.size() != n.size())
     throw std::logic_error("qwen38 model: commit_batch takes one count and path per segment of the last verify");
   const size_t ns = n.size();
@@ -1648,6 +1661,7 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
 }
 
 void Model::verify_batch(const std::vector<SeqRows> &segs) {
+  drafter_ctx_flush();  // a kept DFlash pass before the step (the step's features and the drafter after it)
   // XEN_VERIFY_FETCH: this verify's fetch (armed just before it), nothing from an earlier one
   int fetch_T = fetch_arm_;
   fetch_arm_ = -1;
@@ -2457,6 +2471,7 @@ void Model::run_graph(int rows, int seg_rows, int64_t need) {
 // indices) without running; then the drafter's pass graphs the same way. The host state is
 // restored after each, so it can run between any two steps.
 int Model::record_bucket_graphs(int64_t max_bound) {
+  drafter_ctx_flush();
   const int n0 = graphs_n_ + mtp_graphs_recorded();
   if (!opt_.graphs) return 0;
   auto buckets = bound_buckets();
@@ -2505,6 +2520,7 @@ void Model::set_step_start(int step_parity, int pair_parity, int moe_parity, con
 // leave the HC indices out; run_graph refuses a mismatch), so one state per parity triple. A triple whose recorded
 // graphs disagree on the HC indices is skipped rather than guessed.
 int Model::record_layout_graphs(std::span<const std::pair<int, int>> layouts, int64_t max_bound, double min_free_mib) {
+  drafter_ctx_flush();
   if (!opt_.graphs || !graphs_ || layouts.empty()) return 0;
   const int n0 = graphs_n_;
   std::vector<int64_t> bounds = bound_buckets();
@@ -3114,6 +3130,7 @@ void Model::note_tree(int slot, size_t drafts, int seg) {
 int Model::tree_step_seqs(int step_seqs) const { return step_seqs <= 1 && opt_.dflash_conf_cut > 0 ? arch::DFlash::kChainsOnly : step_seqs; }
 
 std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::DFlash::Seg> &segs, int ctx_rows, int depth, int step_seqs) {
+  drafter_ctx_flush();  // a kept prompt pass into the ring before a pass reads it
   const int ns = static_cast<int>(segs.size());
   if (step_seqs < 1) step_seqs = ns;
   for (const auto &g : segs) note_tree(g.slot, 0, 0);  // a chain unless a tree pass below
@@ -3158,6 +3175,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
 // verified, nothing reads them (a block reads the ring below its start) and the next verify rewrites them.
 std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<int> &keep, const int32_t *anchor, const std::vector<int> &depth) {
   if (!dflash_) throw std::logic_error("qwen38 model: no DFlash drafter loaded (ModelOptions::dflash_dir)");
+  drafter_ctx_flush();  // (no-op after the verify's own)
   const int ns = static_cast<int>(run_slots_.size());
   if (static_cast<int>(keep.size()) != ns || static_cast<int>(depth.size()) != ns || ns == 0)
     throw std::logic_error("qwen38 model: dflash_after_commit follows verify_batch + commit_batch");
@@ -3234,6 +3252,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
 }
 
 uint32_t Model::wire_errors() {
+  drafter_ctx_flush();  // a kept pass's wire counts too
   uint32_t e = 0;
   if (dflash_) e |= dflash_->wire_error() << 4;
   for (int c = 0; c < nc_; ++c) {

@@ -100,6 +100,10 @@ for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG
   esac
 done
 unset _k
+case "${XEN_PF_DFLASH_CTX:-}" in
+  ""|0|1|2|3) ;;
+  *) echo "start-server: XEN_PF_DFLASH_CTX=${XEN_PF_DFLASH_CTX}: use 0..3 (0 or empty = off)" >&2; exit 1 ;;
+esac
 # The launcher's models folder (the m list scans it); the server itself never reads it (empty = the project's models/).
 XEN_MODELS_DIR=${XEN_MODELS_DIR:-}
 XEN_HOST=${XEN_HOST:-0.0.0.0}

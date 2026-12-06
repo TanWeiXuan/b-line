@@ -1458,6 +1458,17 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Takes: nothing measurable.\n"
        "Output: the same."},
+      {"XEN_PF_DFLASH_CTX",
+       "qwen38 with a DFlash 2 drafter: controls the drafter's prompt-context pass at the end of prefill chunks (bit mask 0..3).\n"
+       "\n"
+       "`empty` / `0`  eager pass over every row before the first token (the default)\n"
+       "`1`  defer a prompt's last call (including merged calls) off time to first token until the next device call\n"
+       "`2`  on chunks longer than the drafter's ring, run only the last ring rows\n"
+       "`3`  both\n"
+       "\n"
+       "Gives (`3`): + faster first token on short prompts and + prompt reading speed on long chunks.\n"
+       "Takes (`3`): nothing.\n"
+       "Output: the same."},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2542,6 +2553,13 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_STEP_TIMERS", "Speculative step host timeline log", dg, Kind::Bool);
     s.diag = true;
     s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_PF_DFLASH_CTX", "DFlash prompt context pass mode", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "0", "1", "2", "3"};
+    s.names = {{"", "eager (default)"}, {"0", "eager"}, {"1", "defer last call"}, {"2", "ring rows only"}, {"3", "defer + ring rows"}};
   }
   return v;
 }

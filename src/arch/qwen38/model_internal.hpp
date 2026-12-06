@@ -273,6 +273,7 @@ struct Model::PfRun {
   };
   std::vector<Lane> lanes;
   bool merged = false;         // c108x: one lane per sequence (Model::prefill_begin(PrefillSeg *, count))
+  bool merged_all_last = true; // q38-q4 (B3): every member of a merged call has next < 0 (prompt end)
   // c110x PF_FUSED: the lanes above are GROUPS of members (pfm::fuse); `members` are the per-prompt lanes (empty unless merged: then
   // the lanes themselves are the members) and groups[j] names lane j's member range.
   bool fused = false;

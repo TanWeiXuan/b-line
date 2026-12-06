@@ -105,6 +105,7 @@ bool Model::prefill_advance(int layers) {
 }
 
 void Model::prefill_abort() {
+  drafter_ctx_flush();
   if (pf_run_) {
     seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
     for (const PfRun::Lane &ln : pf_run_->merged ? pf_run_->members : pf_run_->lanes) seqs_[static_cast<size_t>(ln.slot)].broken = true;  // (a merged call: every member)
@@ -114,6 +115,7 @@ void Model::prefill_abort() {
 
 std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int seqs) {
   if (!dflash_ && !mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir / dflash_dir)");
+  drafter_ctx_flush();  // the prompt's kept DFlash pass into the ring before the first drafts read it
   const bool mtp_drafting = mtp_drafts(seqs);
   if (mtp_) {
     Mtp &M = *mtp_;
@@ -201,6 +203,7 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after, const pfm::Plan *mg) {
+  drafter_ctx_flush();  // a kept DFlash pass reads the features and buffers this call rewrites
   if (!mg) pf_members_.clear();  // a call of one sequence: the head's row is the call's own last row (prefill_member_row is for merged calls)
   if (!mg) kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter); a merged call's were taken per member
   pf_run_ = std::make_unique<PfRun>();
@@ -520,6 +523,50 @@ int Model::pf_lane_count(int m) const {
   // times, against the same copies.
   if (nc_ != kMaxCards || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
   return m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
+}
+
+// ---- the DFlash context pass off the first token's path (pf_exact.hpp PfDfCtx) ----
+PfDfCtx Model::set_prefill_dfctx(const PfDfCtx &want) {
+  if (pf_run_) throw std::logic_error("qwen38 model: set_prefill_dfctx while a split prefill call is pending");
+  drafter_ctx_flush();  // a pass kept under the old setting goes first
+  dfx_ = pf_dfctx_effective(want, dflash_ != nullptr, opt_.calib);
+  return dfx_;
+}
+
+void Model::df_ctx_pass(int m, int64_t pos0, int slot, int parity, int row0, int64_t call_pos0) {
+  std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
+  k::PairRowsWire pw[kMaxCards];
+  // In host-staged mode, route the DFlash context fc all-reduce through host-staged pair_split_rows instead of
+  // pair_reduce_rows so a 4096-row / merged prompt does not emit uncached mailbox traffic.
+  const bool use_split = fab_.host_staged() && nc_ > 1 && m <= cards_[0]->pf.split.rows_max &&
+                         (!cards_[0]->pf.split.bf16 || cfg_.hidden % 256 == 0);
+  const uint32_t split_seq = use_split ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    pw[c] = K.pf.pw;  // (set at load only: the same wire whenever the pass is queued)
+    pw[c].split = false;
+    pw[c].send = nullptr;
+    lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c]),
+                                    use_split ? &K.pf.split : nullptr, split_seq};
+  }
+  // prefill_ctx settles the slot's deferred decode rows below its own first position; a pass of a call's later rows
+  // (`ring`) settles them below the call's first position instead, as the whole call's pass would
+  if (pos0 != call_pos0) dflash_->settle(slot, call_pos0);
+  dflash_->prefill_ctx(m, pos0, slot, lend, parity, row0);
+}
+
+// The kept pass(es), queued now. Their inputs are as pf_finish / pf_finish_merged left them: every model call that
+// could write them (the prompt's features, the borrowed chunk buffers, the prefill wire's mailbox and parity) or read
+// what the pass writes (the drafter's ring and its deferred rows) calls this first; the head reads between (the pick,
+// the logits, the logprobs) touch neither.
+void Model::drafter_ctx_flush() {
+  if (df_kept_.empty()) return;
+  const std::vector<DfKept> kept = std::move(df_kept_);
+  df_kept_.clear();
+  for (const DfKept &d : kept) {
+    df_ctx_pass(d.m, d.pos0, d.slot, d.parity, d.row0, d.call_pos0);
+    ++dfx_stats_.flushed;
+  }
 }
 
 template <class BufOf>
@@ -1576,24 +1623,23 @@ void Model::pf_finish() {
     pf_mark(6);
   }
   if (dflash_) {  // every row of the chunk into the drafter's context (its features need no next token);
-    // the chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head
-    std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
-    k::PairRowsWire pw[kMaxCards];
-    // In host-staged mode, route the DFlash context fc all-reduce through host-staged pair_split_rows instead of
-    // pair_reduce_rows so a 4096-row prompt does not emit 40,960 work-groups of uncached mailbox traffic.
-    const bool use_split = fab_.host_staged() && nc_ > 1 && m <= cards_[0]->pf.split.rows_max &&
-                           (!cards_[0]->pf.split.bf16 || cfg_.hidden % 256 == 0);
-    const uint32_t split_seq = use_split ? (pf_split_seq_ = k::pair_split_next_seq(pf_split_seq_)) : 0;
-    for (int c = 0; c < nc_; ++c) {
-      Card &K = *cards_[static_cast<size_t>(c)];
-      pw[c] = K.pf.pw;
-      pw[c].split = false;
-      pw[c].send = nullptr;
-      lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c]),
-                                      use_split ? &K.pf.split : nullptr, split_seq};
+    // the chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head.
+    // (XEN_PF_DFLASH_CTX, pf_exact.hpp): `ring` runs the rows the ring keeps only (the rows before them write
+    // ring entries that later rows of the same pass overwrite); `after` keeps a prompt's last call's pass so the
+    // first token is read first, and drafter_ctx_flush queues the very same pass before the next device call.
+    const int skip = pf_dfctx_skip(dfx_, m, dflash_->ring_tokens());
+    if (skip > 0) {
+      ++dfx_stats_.ring_calls;
+      dfx_stats_.ring_rows_skipped += skip;
     }
-    dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
+    const int parity = pf_pair_parity_;
     pf_pair_parity_ ^= 1;
+    if (pf_dfctx_keep(dfx_, next_after)) {
+      df_kept_.push_back(DfKept{.m = m - skip, .row0 = skip, .slot = R.slot, .parity = parity, .pos0 = pos0 + skip, .call_pos0 = pos0});
+      ++dfx_stats_.kept;
+    } else {
+      df_ctx_pass(m - skip, pos0 + skip, R.slot, parity, skip, pos0);
+    }
     pf_mark(6);
   }
   for (int mc = 0; mc < nc_ && (prof || dprof); ++mc) {
@@ -1777,6 +1823,7 @@ int Model::prefill_member_row(int slot) const {
 }
 
 void Model::prefill_begin(const PrefillSeg *in, int count) {
+  drafter_ctx_flush();  // before the members' KV pages and the call (pf_start would too)
   if (!in || count < 1) throw std::invalid_argument("qwen38 model: prefill_begin takes at least one sequence");
   if (count == 1) {
     use_slot(in[0].slot);
@@ -1788,11 +1835,13 @@ void Model::prefill_begin(const PrefillSeg *in, int count) {
   if (count > prefill_merge_max()) throw std::invalid_argument("qwen38 model: a prefill call carries at most " + std::to_string(prefill_merge_max()) + " sequences");
   std::vector<pfm::SegIn> si;
   std::vector<int32_t> ids;
+  bool all_last = true;
   for (int i = 0; i < count; ++i) {
     if (!prefill_mergeable(in[i].slot, in[i].tokens, in[i].n)) throw std::invalid_argument("qwen38 model: a prompt that may not share a prefill call");
     const Seq &sq = seqs_[static_cast<size_t>(in[i].slot)];
     si.push_back({in[i].slot, in[i].n, sq.pos, sq.last_rows, sq.rope_delta + sq.mrope_d, sq.gdn_par});  // (text only; + the M-RoPE delta of a resumed sequence)
     ids.insert(ids.end(), in[i].tokens, in[i].tokens + in[i].n);
+    all_last &= in[i].next < 0;
   }
   pfm::Plan plan;
   std::string why;
@@ -1800,6 +1849,7 @@ void Model::prefill_begin(const PrefillSeg *in, int count) {
   for (const pfm::Lane &l : plan.lanes) kv_need(l.slot, l.pos + l.m);  // every member's KV pages (target + drafter)
   use_slot(in[0].slot);
   pf_start(ids.data(), plan.rows, 0, {}, -1, &plan);
+  pf_run_->merged_all_last = all_last;
   pf_members_.clear();
   for (const pfm::Lane &l : plan.lanes) pf_members_.push_back(l.slot);
 }
@@ -1837,18 +1887,21 @@ void Model::pf_finish_merged() {
   head_->wait();
   pf_mark(4);
   if (dflash_) {  // every member's rows into the drafter's context (the rows' features were captured per lane)
-    std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
-    k::PairRowsWire pw[kMaxCards];
-    for (int c = 0; c < nc_; ++c) {
-      Card &Kc = *cards_[static_cast<size_t>(c)];
-      pw[c] = Kc.pf.pw;
-      pw[c].split = false;
-      pw[c].send = nullptr;
-      lend[static_cast<size_t>(c)] = {Kc.pf.xa, Kc.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
-    }
+    const bool keep = pf_dfctx_keep_merged(dfx_, R.merged_all_last);
     for (const PfRun::Lane &ln : R.members) {
-      dflash_->prefill_ctx(ln.m, ln.pos, ln.slot, lend, pf_pair_parity_, ln.r0);
+      const int skip = pf_dfctx_skip(dfx_, ln.m, dflash_->ring_tokens());
+      if (skip > 0) {
+        ++dfx_stats_.ring_calls;
+        dfx_stats_.ring_rows_skipped += skip;
+      }
+      const int parity = pf_pair_parity_;
       pf_pair_parity_ ^= 1;
+      if (keep) {
+        df_kept_.push_back(DfKept{.m = ln.m - skip, .row0 = ln.r0 + skip, .slot = ln.slot, .parity = parity, .pos0 = ln.pos + skip, .call_pos0 = ln.pos});
+        ++dfx_stats_.kept;
+      } else {
+        df_ctx_pass(ln.m - skip, ln.pos + skip, ln.slot, parity, ln.r0 + skip, ln.pos);
+      }
     }
     pf_mark(6);
   }

@@ -21,6 +21,7 @@
 // the states and scratch are allocated first; the hot-expert count is what the live free VRAM
 // leaves after them and the reserve. Cold experts stay in pinned host memory, read in place.
 #pragma once
+#include "xenithium/arch/qwen38/pf_exact.hpp"
 #include "xenithium/arch/qwen38/pf_merge.hpp"
 
 #include <array>
@@ -741,6 +742,16 @@ class Model {
   // ModelOptions::gdn_scan from the next prefill call on (a probe switch for gates that cut prompts
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
+  // The DFlash context pass switches (pf_exact.hpp PfDfCtx; XEN_PF_DFLASH_CTX read at load).
+  // set_prefill_dfctx switches them from the next prompt call on (a kept pass is queued first) and returns what applies
+  // on this load (pf_dfctx_effective: a DFlash drafter, not a calibration load). Not while a split prompt call is pending.
+  // drafter_ctx_flush() queues any kept pass(es) now (no-op when none is kept): the model calls it at the start of
+  // everything that queues device work or touches a slot's ring; callers that read the ring directly call it first.
+  PfDfCtx set_prefill_dfctx(const PfDfCtx &want);
+  const PfDfCtx &prefill_dfctx() const { return dfx_; }
+  const PfDfCtxStats &prefill_dfctx_stats() const { return dfx_stats_; }
+  void drafter_ctx_flush();
+  bool drafter_ctx_kept() const { return !df_kept_.empty(); }
   // Image input. Prompt ids >= the vocabulary name image rows of the store (arch::VisionStore): prefill calls map them
   // for the device (encoding images on first use) and the embedding gathers read those rows; the PLE n-grams see the
   // image token there. nullptr = text only. Throws when the store has no image rows on one of the model's cards.
@@ -1329,6 +1340,18 @@ class Model {
     sycl::event tok;
   } fetched_;
   int32_t *fetch_tok_ = nullptr;  // pinned [kPickMaxRows], the picks copy
+  // XEN_PF_DFLASH_CTX in effect (pf_exact.hpp PfDfCtx), and the pass(es) kept past a call's pick
+  // (pf_finish / pf_finish_merged -> drafter_ctx_flush).
+  PfDfCtx dfx_;
+  PfDfCtxStats dfx_stats_;
+  struct DfKept {
+    int m = 0, row0 = 0, slot = 0, parity = 0;
+    int64_t pos0 = 0, call_pos0 = 0;
+  };
+  std::vector<DfKept> df_kept_;
+  // One DFlash prefill_ctx pass over rows [row0, row0 + m) at positions [pos0, pos0 + m) of a call starting at call_pos0
+  // (queued at once or by drafter_ctx_flush; preserves host-staged split sum path).
+  void df_ctx_pass(int m, int64_t pos0, int slot, int parity, int row0, int64_t call_pos0);
 };
 
 }  // namespace xenithium::arch::qwen38

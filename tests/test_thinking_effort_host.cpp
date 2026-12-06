@@ -9,6 +9,7 @@
 
 #include "../tools/server/options.hpp"
 #include "xenithium/serve/options.hpp"
+#include "xenithium/server/chat_request.hpp"
 #include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -58,6 +59,7 @@ int main() {
       {R"({"reasoning_effort":"none"})", -1, "none -> no budget"},
       {R"({"reasoning_effort":"off"})", -1, "off -> no budget"},
       {R"({"reasoning_effort":"false"})", -1, "false -> no budget"},
+      {R"({"reasoning_effort":false})", -1, "JSON false -> no budget"},
       {R"({"reasoning_effort":"0"})", -1, "\"0\" -> no budget"},
       {R"({"reasoning_effort":0})", -1, "0 -> no budget"},
       {R"({"reasoning_effort":"disabled"})", -1, "disabled -> no budget"},
@@ -66,10 +68,13 @@ int main() {
       {R"({"reasoning":{"effort":"medium"}})", 2048, "Hermes alias reasoning.effort=medium -> 2048"},
       {R"({"reasoning":{"effort":"Max"}})", 12288, "alias is lower-cased"},
       {R"({"reasoning":{"effort":"none"}})", -1, "alias none -> no budget"},
+      {R"({"reasoning":{"effort":"off"}})", -1, "alias off -> no budget"},
+      {R"({"reasoning":{"effort":"OFF"}})", -1, "alias OFF (upper-case) -> no budget"},
       {R"({"reasoning":{"effort":"bogus"}})", 8192, "alias with an unknown value is ignored -> default"},
       {R"({"reasoning":{"effort":"low"},"reasoning_effort":"high"})", 4096, "the top-level field wins over the alias"},
       {R"({"chat_template_kwargs":{"reasoning_effort":"low"}})", 512, "chat_template_kwargs.reasoning_effort=low -> 512"},
       {R"({"chat_template_kwargs":{"reasoning_effort":"off"}})", -1, "chat_template_kwargs effort off -> no budget"},
+      {R"({"chat_template_kwargs":{"reasoning_effort":false}})", -1, "chat_template_kwargs effort JSON false -> no budget"},
       {R"({"reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"low"}})", 4096, "top level beats kwargs"},
       {R"({"reasoning_effort":"high","thinking_token_budget":300})", 300, "the request's own thinking_token_budget wins"},
       {R"({"thinking_token_budget":-1})", -1, "a negative own budget = none"},
@@ -77,6 +82,22 @@ int main() {
   for (const C &c : cases) expect(budget(t, c.body) == c.want, std::string(c.what) + " (" + c.body + ")");
   expect(budget(t, R"({"reasoning_effort":"high"})", true) == -1, "enable_thinking=false -> no budget");
   expect(budget(t, R"({"thinking_token_budget":50})", true) == 50, "enable_thinking=false: the request's own budget is still passed (the engine ignores it: no open block)");
+
+  // chat_reasoning_options: "off" alias and JSON false both switch enable_thinking off (and override enable_thinking=true)
+  auto check_off = [&](const char *body, const char *what) {
+    json::Value v;
+    std::string e;
+    expect(json::parse(body, v, &e), std::string("parse ") + what);
+    xenithium::text::ChatOptions opt;
+    json::Value alias;
+    const json::Value *et = sv::chat_reasoning_options(v, v.get_object("chat_template_kwargs"), opt, alias);
+    expect(et && et->is_bool() && !et->b, std::string("chat_reasoning_options: ") + what + " -> enable_thinking=false");
+  };
+  check_off(R"({"reasoning":{"effort":"off"}})", "reasoning.effort=off");
+  check_off(R"({"reasoning":{"effort":"OFF"}})", "reasoning.effort=OFF");
+  check_off(R"({"reasoning_effort":false})", "reasoning_effort=false");
+  check_off(R"({"reasoning_effort":false,"chat_template_kwargs":{"enable_thinking":true}})", "reasoning_effort=false overrides enable_thinking=true");
+  check_off(R"({"chat_template_kwargs":{"reasoning_effort":false,"enable_thinking":true}})", "kwargs reasoning_effort=false overrides enable_thinking=true");
 
   sv::ThinkingTable nodef;
   expect(sv::parse_thinking_table("low=100,high=900", nodef, err) && nodef.def == -1 && sv::thinking_table_engine_default(nodef) == 900, "no default entry: engine default = the largest entry");

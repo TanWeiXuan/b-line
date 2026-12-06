@@ -38,8 +38,9 @@ inline bool thinking_effort_off(const std::string &e) {
   return e == "none" || e == "off" || e == "false" || e == "0" || e == "disabled";
 }
 
+// "off" counts too ({"reasoning":{"effort":"off"}} was ignored, so the request ran with thinking on).
 inline bool thinking_alias_effort_ok(const std::string &e) {
-  return e == "none" || e == "minimal" || e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max" || e == "ultra";
+  return e == "none" || e == "off" || e == "minimal" || e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max" || e == "ultra";
 }
 
 // "minimal=512,low=512,...,default=8192". false + err on a malformed entry.
@@ -89,6 +90,7 @@ inline std::string request_effort(const json::Value &r, bool *alias_used = nullp
   if (const json::Value *top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
     if (top->is_string()) return thinking_lower_trim(top->str);
     if (top->is_number() && top->num == 0) return "0";
+    if (top->is_bool() && !top->b) return "false";  // JSON false is off (chat_reasoning_options agrees)
     return "?";  // a defined but odd value: the template decides; no table entry will match
   }
   if (const json::Value *rs = r.get_object("reasoning"))
@@ -100,6 +102,7 @@ inline std::string request_effort(const json::Value &r, bool *alias_used = nullp
     if (const json::Value *e = kw->get("reasoning_effort"); e && !e->is_null()) {
       if (e->is_string()) return thinking_lower_trim(e->str);
       if (e->is_number() && e->num == 0) return "0";
+      if (e->is_bool() && !e->b) return "false";
       return "?";
     }
   return "";

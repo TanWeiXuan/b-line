@@ -36,7 +36,8 @@ inline const json::Value *chat_reasoning_options(const json::Value &r, const jso
   }
   if (opt.reasoning_effort && !opt.reasoning_effort->is_null()) {
     const Value *ev = opt.reasoning_effort;
-    const bool off = ev->is_string() ? thinking_effort_off(thinking_lower_trim(ev->str)) : (ev->is_number() && ev->num == 0);
+    const bool off = ev->is_string() ? thinking_effort_off(thinking_lower_trim(ev->str))
+                                     : ((ev->is_number() && ev->num == 0) || (ev->is_bool() && !ev->b));
     if (off) et = &kFalse;
   }
   return et;

@@ -80,7 +80,7 @@ struct Q38Target final : DfCheckTarget {
 }  // namespace
 
 int cmd_dflash38(const std::string &model, const std::string &dflash, const std::string &ppl, int prompt_len, int prompts, int generate, int depth, int64_t context,
-                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift) {
+                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift, int tap) {
   if (model.empty() || dflash.empty() || ppl.empty() || depth < 1 || depth > 7) {
     std::fprintf(stderr, "dflash: --model DIR --dflash DIR --ppl F are required; --depth 1..7\n");
     return 2;
@@ -136,6 +136,7 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.dflash_tree_seqs = g_dflash_tree_seqs;
   if (g_dflash_tree_temp > 0) mo.dflash_tree_temp = g_dflash_tree_temp;
   mo.dflash_feat_shift = shift;
+  mo.dflash_feat_tap = tap;
   if (reserve_gib >= 0) mo.reserve_gib = reserve_gib;
   if (!hot_rank.empty()) {
     const auto c = q38::Config::parse(xenithium::model::ModelConfig::load(model));

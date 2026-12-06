@@ -22,6 +22,20 @@ xenithium_test(bench LIBS xenithium_bench)  # the benchmark tool: decoders, corp
 xenithium_test(quant-host LIBS xenithium_quant)
 xenithium_test(route-record LIBS xenithium_model)  # the hot-expert ranking recorded while serving
 xenithium_test(placement LIBS xenithium_model)  # the live expert exchange's policy
+xenithium_test(kv-spill-host LIBS xenithium_model)  # Tier-2 KV spill: save -> the RAM tier gives it up -> byte-identical reload, the --kv-spill-gib cap, the atomic (.tmp + fsync + rename) write, a restart over the directory
+xenithium_test(kv-spill-async-host LIBS xenithium_model Threads::Threads)  # c137x: the batched KV-image copy plan (byte order = c135x page by page), the slice-by-8 CRC, the background record writer (XEN_SPILL_ASYNC)
+xenithium_test(thinking-budget-host TIMEOUT 120 LIBS xenithium_serve)  # --thinking-budget: the cutoff closes a runaway reasoning block with the encoded --thinking-end-str, drops its pending drafts, keeps the KV state consistent and leaves a non-empty answer; budget 0 and a self-closed block are untouched; the flag / XEN_THINKING_BUDGET parse and the negative-budget exit 2
+target_sources(xenithium-test-thinking-budget-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)  # the gate drives the server's own command line (server_cli::parse)
+xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # c113x: the per-effort thinking budget table (vLLM B70_THINKING_BUDGET), reasoning.effort alias, own thinking_token_budget, --thinking-budget-table
+target_sources(xenithium-test-thinking-effort-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(repetition-host LIBS xenithium_serve)  # c171: the n-gram repetition stop (vLLM B70-0010): spec, request field, exact trigger point, --repetition-detection / XEN_REPETITION_DETECTION
+target_sources(xenithium-test-repetition-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(drafter-tap-env-host LIBS xenithium_serve)  # q38-tap: --drafter-feat-tap / --drafter-feat-shift and their XEN_DRAFTER_FEAT_TAP / _SHIFT fallbacks (the flag wins, a bad value exits 2)
+target_sources(xenithium-test-drafter-tap-env-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(markup-guard-host LIBS xenithium_serve)  # q38-sec: request text such as <|im_end|> / <think> never becomes a control token (encode_guarded, Jinja + built-in spans, production template, 17 c178 cases, --markup-guard / XEN_MARKUP_GUARD)
+target_sources(xenithium-test-markup-guard-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call (c108x): the lane planner, its refusals, and a toy hybrid model run merged vs solo bit for bit
+xenithium_test(transport-host LIBS xenithium_util)  # inter-card transport policy (XEN_P2P_MODE, XEN_SPIN_BACKOFF) and Linux sysfs PCIe switch/root-port topology detection (fake sysfs trees)
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels
@@ -30,6 +44,8 @@ xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http, 
 target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(qwen38-mrope-host LIBS xenithium_model xenithium_pack)  # qwen38 M-RoPE (c109x): the reference's positions / cos / sin / rotations, the prep kernel's row choice, the chunk state
+target_compile_definitions(xenithium-test-qwen38-mrope-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 

@@ -19,6 +19,9 @@ xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_mo
 # A chat-format golden from the engine's Jinja interpreter over a checkpoint's chat template (or --check one).
 xenithium_tool(xenithium-gen-chat-golden HOST SOURCES gen_chat_golden/main.cpp LIBS xenithium_model xenithium_text)
 
+# c113x: a chat request -> the prompt text and token ids the server builds, offline (the template parity check against vLLM).
+xenithium_tool(xenithium-render-tokens HOST SOURCES render_tokens/main.cpp LIBS xenithium_model xenithium_text)
+
 # The interactive launcher (scripts/launch.sh, docs/launcher.md): server.env settings, model pick, launch and live
 # status. Host only, no curses: its own terminal layer. A library so tests/test_launch.cpp links the same code.
 add_library(xenithium_launch STATIC launch/term.cpp launch/settings.cpp launch/proc.cpp launch/gpu.cpp launch/chat.cpp launch/bench.cpp launch/job.cpp launch/app.cpp)

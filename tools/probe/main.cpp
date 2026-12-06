@@ -168,7 +168,7 @@ struct Options {
   std::string pf_sweep;  // model: --rows pf, prefill calls of these row counts timed
   std::string mtp, drafts_ref;  // mtp: the drafter checkpoint, mtp-ref --drafts-out records
   int prompt_len = 0, depth = 3, mtp_kv_bytes = 2;
-  int prompts = 0, dflash_shift = 0;
+  int prompts = 0, dflash_shift = 0, dflash_tap = 0;
   // model35: --spec N speculative tokens per prompt with the MTP drafter; --mtp-dense-bytes its
   // matrices (1 int8, 2 bf16); --mtp-vocab its draft vocabulary (0 = the target's lm_head); --mtp-kv-bytes its KV when
   // given (else the model's default, int8)
@@ -1894,6 +1894,7 @@ int main(int argc, char **argv) {
     else if (a == "--prompt-len") o.prompt_len = v;
     else if (a == "--prompts") o.prompts = v;
     else if (a == "--dflash-shift") o.dflash_shift = v;
+    else if (a == "--dflash-tap") o.dflash_tap = v;
     else if (a == "--depth") o.depth = v;
     else if (a == "--mtp-kv-bytes") o.mtp_kv_bytes = v, o.mtp_kv_bytes_set = true;
     else if (a == "--spec") o.spec = v;
@@ -2010,7 +2011,7 @@ int main(int argc, char **argv) {
                            o.pf_sweep);
     if (cmd == "dflash")
       return cmd_dflash38(o.model, g_dflash, o.ppl, o.prompt_len, o.prompts, o.generate > 0 ? o.generate : 256, o.depth, o.context, o.graphs, o.hot_rank, o.reserve,
-                          o.threads, o.dflash_shift);
+                          o.threads, o.dflash_shift, o.dflash_tap);
     if (cmd == "mtp")
       return cmd_mtp_run(o.model, o.mtp, o.ppl, o.prompt_len, o.generate, o.depth, o.drafts_ref, o.context, o.graphs, o.hot_rank, o.reserve, o.threads, o.mtp_kv_bytes,
                          o.pf_prompt_len, o.pf_only, o.pf_chunk);

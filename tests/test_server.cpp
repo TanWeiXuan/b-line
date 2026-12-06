@@ -719,6 +719,53 @@ class FakeModel final : public core::StepModel {
     shared_pages_.resize(hist_.size(), 0);
     shared_pages_[static_cast<size_t>(s)] = 0;
   }
+  // Tier-2 spill (c108x): a record store in memory. spill_enabled = the model's store is open; spill_kv_fail = kv_spill
+  // writes nothing (a failed commit). A snapshot record holds the slot's history and tier, a KV record the slot's rows.
+  bool spill_enabled = false, spill_kv_fail = false;
+  struct SpRec {
+    std::vector<int32_t> hist, rows;
+    int tier = -1;
+  };
+  std::map<uint64_t, SpRec> sp_recs;
+  uint64_t sp_seq = 0;
+  int sp_snap_writes = 0, sp_kv_writes = 0, sp_restores = 0, sp_drops = 0, sp_misses = 0;
+  bool spill_on() const override { return spill_enabled; }
+  uint64_t snap_spill(int s, int id) override {
+    const FSnap &f = fsnaps.at(static_cast<size_t>(id));
+    if (!f.used || f.slot != s) ++errors, ++snap_errors;
+    sp_recs[++sp_seq] = {f.hist, {}, f.tier};
+    ++sp_snap_writes;
+    return sp_seq;
+  }
+  uint64_t kv_spill(int s, int64_t tokens) override {
+    if (spill_kv_fail) return 0;
+    auto r = rows_of(s);
+    r.resize(static_cast<size_t>(tokens), -1);
+    sp_recs[++sp_seq] = {{}, std::move(r), -1};
+    ++sp_kv_writes;
+    return sp_seq;
+  }
+  bool kv_restore(int s, uint64_t key, int64_t tokens) override {
+    const auto it = sp_recs.find(key);
+    if (it == sp_recs.end() || kv_held_tokens(s) < tokens) return ++sp_misses, false;
+    rows_of(s) = it->second.rows;
+    return true;
+  }
+  bool snap_restore_disk(int s, uint64_t key) override {
+    const auto it = sp_recs.find(key);
+    if (it == sp_recs.end()) return ++sp_misses, false;
+    hist_.at(static_cast<size_t>(s)) = it->second.hist;
+    begun_[static_cast<size_t>(s)] = true;
+    chk_.resize(hist_.size(), -1);
+    chk_[static_cast<size_t>(s)] = static_cast<int64_t>(it->second.hist.size());
+    clean(s);
+    ++sp_restores;
+    return true;
+  }
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override {
+    if (kv_key != 0 && sp_recs.erase(kv_key)) ++sp_drops;
+    if (snap_key != 0 && sp_recs.erase(snap_key)) ++sp_drops;
+  }
   int max_held = 0, kv_misses = 0;
   // KV lending (qwen38-like): lend_keep > 0 = a slot holding more than lend_keep tokens keeps lent experts
   // out; a reservation lends experts back when the pool's held tokens would pass lend_limit; idle_work counts calls.
@@ -1298,7 +1345,7 @@ class FakeModel final : public core::StepModel {
   }
 };
 
-struct Collect final : core::EventSink {
+struct Collect : core::EventSink {
   std::mutex mu;
   std::condition_variable cv;
   std::map<uint64_t, std::vector<int32_t>> toks;
@@ -1684,6 +1731,164 @@ void test_join_step() {
 }
 
 // One prefill call for several waiting prompts (BatchConfig:prefill_merge).
+// c108x: the qwen38 profile of the merged call (lanes of 64..128 rows, no padding, 16 members, 1,280 rows): 64 prompts of 79
+// rows arrive while one request decodes. Costs scaled down 10x from the measured 37 ms + 0.23 ms per row and 38 ms a step.
+struct StampedCollect final : Collect {
+  std::vector<std::chrono::steady_clock::time_point> t1;  // request 1's event times
+  void on_events(const core::Event *e, size_t n) override {
+    const auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < n; ++i)
+      if (e[i].id == 1) t1.push_back(now);
+    Collect::on_events(e, n);
+  }
+};
+
+void test_prefill_merge_qwen38() {
+  constexpr int kN = 64, kLen = 79;
+  struct Run {
+    double ms = 0, max_gap_ms = 0;
+    int calls = 0;
+    bool same = true;
+    int errors = 0, merged_members = 0;
+    std::map<uint64_t, std::vector<int32_t>> toks;
+    int rotated = 0;
+    size_t max_group = 0;  // the most members of one merged call
+  };
+  auto run = [&](bool merge, bool with_cancel, double group_ms = 0, double burst_ms = 150) {
+    FakeModel fm(kN + 2, 8192, 2048, 211);
+    fm.rows_max = kN + 2;
+    fm.pf_us_fixed = 3700;
+    fm.pf_us_row = 23;
+    fm.step_us = 3800;
+    fm.split_layers = 8;
+    if (merge) {
+      fm.merge_max = 16, fm.merge_rows = 1280, fm.merge_pad = 1, fm.merge_min = 64, fm.merge_seg_max = 128;
+    }
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_stall_ms = 0;
+    bc.pf_burst_min = 4;
+    bc.pf_burst_ms = burst_ms;  // (scaled: 1,500 ms live at the default 150)
+    bc.pf_group_ms = group_ms;  // c109x: 0 = off
+    bc.prefill_merge = 16;
+    core::BatchEngine e(fm, bc);
+    StampedCollect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    dp.ignore_eos = true;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 1;
+    const size_t mark = c.t1.size();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kN; ++i) e.submit(100 + static_cast<uint64_t>(i), prompt_of(20 + i, kLen), p);
+    if (with_cancel) e.cancel(100 + 7);  // a member cancelled while its group waits / runs
+    const size_t want = static_cast<size_t>(kN - (with_cancel ? 1 : 0));
+    for (int w = 0; w < 20000; ++w) {
+      size_t done = 0;
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        for (int i = 0; i < kN; ++i) done += !c.toks[100 + static_cast<uint64_t>(i)].empty();
+      }
+      if (done >= want) break;
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    Run r;
+    r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::vector<std::chrono::steady_clock::time_point> ts;
+    {
+      std::lock_guard<std::mutex> lk(c.mu);
+      ts = c.t1;
+    }
+    for (size_t i = std::max<size_t>(mark, 1); i < ts.size(); ++i)
+      r.max_gap_ms = std::max(r.max_gap_ms, std::chrono::duration<double, std::milli>(ts[i] - ts[i - 1]).count());
+    e.cancel(1);
+    c.wait(want + 1);
+    e.stop();
+    r.merged_members = fm.merge_members;
+    for (const auto &g : fm.merge_log) r.max_group = std::max(r.max_group, g.size());
+    r.calls = fm.merge_calls + (kN - fm.merge_members);  // merged calls + the arrivals that ran alone
+    r.errors = fm.errors + fm.merge_stale;
+    r.toks = c.toks;
+    return r;
+  };
+  const Run off = run(false, false), on = run(true, false);
+  std::printf("  qwen38 merge: last first token %.0f ms (off, %d calls) vs %.0f ms (on, %d calls of up to 16); decoder's longest gap %.0f vs %.0f ms (scaled 10x)\n", off.ms, off.calls, on.ms,
+              on.calls, off.max_gap_ms, on.max_gap_ms);
+  expect(off.errors == 0 && on.errors == 0, "qwen38 merge: no model misuse");
+  expect(off.calls >= kN && on.calls <= 5 && on.merged_members >= 48, "qwen38 merge: 64 prompts of 79 rows take at most 5 prefill calls (off: " + std::to_string(off.calls) + ", on: " + std::to_string(on.calls) + ")");
+  bool same = true;
+  for (int i = 0; i < kN; ++i) same = same && on.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+  expect(same, "qwen38 merge: every request's tokens == the same request with merging off");
+  expect(on.ms < off.ms * 0.55, "qwen38 merge: the last first token comes in under 55% of the unmerged time (" + std::to_string(on.ms) + " vs " + std::to_string(off.ms) + " ms)");
+  expect(on.max_gap_ms <= off.max_gap_ms * 0.75 + 5, "qwen38 merge: the decoder's longest gap is not longer than unmerged (" + std::to_string(on.max_gap_ms) + " vs " + std::to_string(off.max_gap_ms) + " ms)");
+  // c109x pf_group_ms: a burst's merged call stops at the predicted time (the sum of its members' lone calls), so no call runs
+  // the whole 16: more, smaller calls, the same tokens, and the decoder's longest gap does not grow.
+  {
+    const Run cap = run(true, false, 60);
+    bool same_cap = true;
+    for (int i = 0; i < kN; ++i) same_cap = same_cap && cap.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+    std::printf("  qwen38 merge, group cap 60 ms: largest call %zu members (uncapped %zu), %d calls (uncapped %d); last first token %.0f ms (uncapped %.0f, merging off %.0f)\n",
+                cap.max_group, on.max_group, cap.calls, on.calls, cap.ms, on.ms, off.ms);
+    expect(cap.errors == 0, "qwen38 merge group cap: no model misuse");
+    expect(same_cap, "qwen38 merge group cap: every request's tokens == merging off");
+    expect(on.max_group >= 12, "qwen38 merge group cap: uncapped, a call carries a full group (" + std::to_string(on.max_group) + ")");
+    expect(cap.max_group >= 2 && cap.max_group < on.max_group && cap.calls > on.calls, "qwen38 merge group cap: smaller merged calls, more of them (" + std::to_string(cap.max_group) + " members, " + std::to_string(cap.calls) + " calls)");
+    // (the first tokens of a capped run arrive spread over the calls, not together, so the uncapped gap between first tokens is not the bound to hold)
+    expect(cap.ms < off.ms * 1.05, "qwen38 merge group cap: the last first token is not later than unmerged (" + std::to_string(cap.ms) + " vs " + std::to_string(off.ms) + " ms)");
+  }
+  // c111x: a burst budget that covers the whole admission (scaled 10x: 250 ms = 2,500 live; group cap 25 ms = 250 live): the 64 prompts run
+  // straight through with no decode stretch between the groups. Same tokens as merging off; the last first token is not later than with the
+  // 600 ms-live budget (60 scaled), whose decode stretches it removes.
+  {
+    const Run cap = run(true, false, 25, 60), straight = run(true, false, 25, 250);
+    bool same_straight = true;
+    for (int i = 0; i < kN; ++i) same_straight = same_straight && straight.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+    std::printf("  qwen38 straight burst: last first token %.0f ms (600 ms-live budget %.0f, merging off %.0f); decoder's longest gap %.0f vs %.0f ms; calls %d vs %d\n",
+                straight.ms, cap.ms, off.ms, straight.max_gap_ms, cap.max_gap_ms, straight.calls, cap.calls);
+    expect(straight.errors == 0 && cap.errors == 0, "qwen38 straight burst: no model misuse");
+    expect(same_straight, "qwen38 straight burst: every request's tokens == merging off");
+    expect(straight.ms <= cap.ms * 1.05 + 3, "qwen38 straight burst: the last first token is not later than with the short budget (" + std::to_string(straight.ms) + " vs " + std::to_string(cap.ms) + " ms)");
+  }
+  const Run can = run(true, true);
+  bool others = can.errors == 0;
+  for (int i = 0; i < kN; ++i)
+    if (i != 7) others = others && can.toks.count(100 + static_cast<uint64_t>(i)) && can.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+  expect(others, "qwen38 merge: cancelling one member leaves the others' tokens intact");
+  // the bounds: a 129-row and a 63-row prompt are not mergeable and run alone, with the same tokens
+  {
+    FakeModel fm(8, 8192, 2048, 211);
+    fm.split_layers = 8;
+    fm.merge_max = 16, fm.merge_rows = 1280, fm.merge_pad = 1, fm.merge_min = 64, fm.merge_seg_max = 128;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_merge = 16;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 4;
+    const int lens[4] = {63, 129, 80, 90};
+    for (int i = 0; i < 4; ++i) e.submit(static_cast<uint64_t>(i + 1), prompt_of(40 + i, lens[i]), p);
+    e.start(&c);
+    c.wait(4);
+    e.stop();
+    expect(fm.errors == 0 && fm.merge_members <= 2, "qwen38 merge: prompts of 63 and 129 rows are not in a merged call (" + std::to_string(fm.merge_members) + " members)");
+  }
+}
+
 void test_prefill_merge() {
   const int V = kVocab;
   auto solo_of = [&](int seed, int len, int max_tokens, int depth) {
@@ -2514,6 +2719,97 @@ void test_batch_engine() {
     expect(c.toks[2] == solo_long && c.toks[3] == solo_mid, "batch engine: budgeted prefill + decode interleaving == each alone");
     expect(fm.errors == 0, "batch engine: no slot misuse with the prefill budget");
   }
+  // c107 LOSS 2: burst admission (BatchConfig::pf_burst_min). Many short prompts arrive while one request decodes: without
+  // the burst the loop runs one prefill call per decode step; with it the calls run back to back for at most pf_burst_ms,
+  // the last first token comes sooner, every request's tokens are the same, and a decode step still comes at least every
+  // pf_burst_ms (+ one call).
+  {
+    constexpr int kN = 14;  // arrivals
+    std::vector<std::vector<int32_t>> solo(kN);
+    for (int i = 0; i < kN; ++i) {  // each alone
+      FakeModel fm(1, 8192, 256, V);
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 1;  // (the fake plain step takes at most 4 sequences: the arrivals end at their first token)
+      e.submit(1, prompt_of(20 + i, 80), p);
+      c.wait(1);
+      e.stop();
+      solo[static_cast<size_t>(i)] = c.toks[1];
+    }
+    struct Run {
+      double ms = 0;
+      int max_run = 0;  // the most prefill calls between two decode steps
+      bool same = true;
+      int errors = 0;
+    };
+    auto run = [&](int burst_min, double burst_ms) {
+      FakeModel fm(kN + 1, 8192, 256, V);
+      fm.rows_max = kN + 1;
+      fm.pf_us_fixed = 2000;  // 2 ms + 0.02 ms per row: an 80-row call takes 3.6 ms
+      fm.pf_us_row = 20;
+      fm.step_us = 2000;
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      bc.prefill_stall_ms = 6;
+      bc.pf_burst_min = burst_min;
+      bc.pf_burst_ms = burst_ms;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams dp;
+      dp.temperature = 0;
+      dp.max_tokens = 1 << 20;
+      e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+      while (true) {
+        {
+          std::lock_guard<std::mutex> lk(c.mu);
+          if (!c.toks[1].empty()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 1;  // (the fake plain step takes at most 4 sequences: the arrivals end at their first token)
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kN; ++i) e.submit(100 + static_cast<uint64_t>(i), prompt_of(20 + i, 80), p);
+      while (true) {  // the last arrival's first token
+        bool all = true;
+        {
+          std::lock_guard<std::mutex> lk(c.mu);
+          for (int i = 0; i < kN; ++i) all &= !c.toks[100 + static_cast<uint64_t>(i)].empty();
+        }
+        if (all) break;
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+      Run r;
+      r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      e.cancel(1);
+      c.wait(kN + 1);
+      e.stop();
+      for (int i = 0; i < kN; ++i) r.same &= c.toks[100 + static_cast<uint64_t>(i)] == solo[static_cast<size_t>(i)];
+      int run_len = 0, last_steps = -1;
+      for (const auto &pc : fm.pf_log) {
+        if (pc.slot == 0) continue;
+        if (pc.steps_before == last_steps) ++run_len;
+        else run_len = 1, last_steps = pc.steps_before;
+        r.max_run = std::max(r.max_run, run_len);
+      }
+      r.errors = fm.errors;
+      return r;
+    };
+    const Run base = run(0, 0), burst = run(4, 30);
+    std::printf("  burst admission: last first token %.0f ms (off) vs %.0f ms (on); most calls between two steps %d vs %d\n", base.ms, burst.ms, base.max_run, burst.max_run);
+    expect(base.same && burst.same, "batch engine: burst admission: every arrival's tokens == the request alone");
+    expect(base.errors == 0 && burst.errors == 0, "batch engine: burst admission: no slot misuse");
+    expect(base.max_run <= 1 && burst.max_run >= 3, "batch engine: burst admission runs prefill calls back to back (" + std::to_string(burst.max_run) + " between two steps, off: " + std::to_string(base.max_run) + ")");
+    expect(burst.max_run <= 14, "batch engine: burst admission is bounded by pf_burst_ms (" + std::to_string(burst.max_run) + " calls between two steps)");
+    expect(burst.ms < base.ms * 0.8, "batch engine: burst admission brings the last first token sooner (" + std::to_string(burst.ms) + " vs " + std::to_string(base.ms) + " ms)");
+  }
   // prefill calls in parts while a request decodes: decode steps between the parts, the
   // same tokens as whole calls, a cancel mid-call aborts it
   {
@@ -3068,12 +3364,14 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+  std::vector<bool> reasoning;  // the SamplingParams::reasoning_open of each submit (the thinking budget arms on it)
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      reasoning.push_back(p.reasoning_open);
     }
     stub.submit(id, std::move(prompt), p);
   }
@@ -3181,12 +3479,14 @@ struct FakeMedia final : xenithium::server::MediaHook {
 };
 
 // A message that quotes a placeholder's text (a pasted chat log, engine source) next to a real image: the quote is read
-// as text, the image fills the template's placeholder; a request without media keeps the tokenizer's plain encoding.
+// as text, the image fills the template's placeholder. With markup_guard on (default), quoted added tokens stay text
+// without media too; with markup_guard off (--markup-guard 0), upstream's encode_placeholder_literals_as_text handles
+// the media case while a request without media keeps the tokenizer's plain encoding.
 template <class Body>
 void test_placeholder_literals(const std::string &base, RecEngine &rec, const FakeMedia &media, const text::Tokenizer &tok,
-                               const text::ChatFormat &chat, const std::string &img_obj, Body body) {
+                               const text::ChatFormat &chat, const std::string &img_obj, Body body, bool guarded) {
   const std::string quote = "Quoted: <|video_pad|> and <|image_pad|>, twice <|image_pad|>.";
-  {  // the tokenizer: spans read their bytes as text, no spans == encode(text)
+  if (guarded) {  // the tokenizer: spans read their bytes as text, no spans == encode(text)
     const text::Tokenizer::TextSpan spans[] = {{.begin = 8, .end = 21}, {.begin = 26, .end = 39}};
     const auto plain = tok.encode(quote), as_text = tok.encode(quote, spans);
     const bool same = tok.encode(quote, {}) == plain;
@@ -3209,10 +3509,10 @@ void test_placeholder_literals(const std::string &base, RecEngine &rec, const Fa
   for (int32_t t : got) image_ids += t >= img0 && t < img0 + 1000;
   const auto pads = std::count(got.begin(), got.end(), media.pad) + std::count(got.begin(), got.end(), media.vpad);
   const std::string text = tok.decode(got, false);
+  const std::string mode = guarded ? "guarded" : "unguarded";
   expect(st == 200 && pads == 0 && image_ids > 0 && text.find(quote) != std::string::npos && text.find("reads <|image_pad|> tokens") != std::string::npos,
-         "server: an image beside text quoting <|image_pad|> / <|video_pad|> (message and tool text): the quotes stay text, the image fills its part (" +
+         "server (" + mode + "): an image beside text quoting <|image_pad|> / <|video_pad|> (message and tool text): the quotes stay text, the image fills its part (" +
              std::to_string(st) + ", " + std::to_string(pads) + " placeholder ids left)");
-  // no media: the prompt is the tokenizer's plain encoding of the render, quotes parsed as before
   int st2 = 0;
   const std::string req = R"({"messages":[{"role":"user","content":")" + quote + R"("}],"max_tokens":4})";
   post(base + "/v1/chat/completions", req, &st2);
@@ -3220,9 +3520,19 @@ void test_placeholder_literals(const std::string &base, RecEngine &rec, const Fa
   json::parse(req, parsed);
   text::ChatOptions opt;
   opt.images = true;
+  std::vector<text::TextSpan> dsp;
+  const auto guard_texts = tok.added_texts();
+  if (guarded) opt.spans = &dsp, opt.guard = &guard_texts;
   std::string rendered, err;
   chat.render(*parsed.get("messages"), nullptr, opt, rendered, err);
-  expect(st2 == 200 && last_prompt() == tok.encode(rendered), "server: text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
+  const auto want = guarded ? tok.encode_guarded(rendered, dsp) : tok.encode(rendered);
+  const auto p2 = last_prompt();
+  const auto pads2 = std::count(p2.begin(), p2.end(), media.pad) + std::count(p2.begin(), p2.end(), media.vpad);
+  if (guarded)
+    expect(st2 == 200 && p2 == want && pads2 == 0,
+           "server (guarded): text quoting a placeholder without media stays ordinary text (" + std::to_string(st2) + ", " + std::to_string(pads2) + " pads)");
+  else
+    expect(st2 == 200 && p2 == want, "server (unguarded): text quoting a placeholder without media is encoded as before (" + std::to_string(st2) + ")");
 }
 
 void test_images(const std::string &tokdir) {
@@ -3344,7 +3654,16 @@ void test_images(const std::string &tokdir) {
     post(r.base + "/v1/chat/completions", body("{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}"), &st3);
     expect(st3 == 400, "server: a video the hook refuses gets 400 (" + std::to_string(st3) + ")");
   }
-  test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body);
+  test_placeholder_literals(r.base, rec, media, tok, *chat, img_obj, body, true);
+  {  // --markup-guard 0: exercises upstream's encode_placeholder_literals_as_text fallback directly
+    core::StubEngine stub_u(sc);
+    RecEngine rec_u(stub_u);
+    FakeMedia media_u;
+    media_u.pad = media.pad, media_u.vpad = media.vpad, media_u.vs = vs, media_u.ve = ve;
+    Running ru;
+    start_server(ru, rec_u, tok, chat.get(), 0, {}, 2, &media_u, kVocab, nullptr, [](xenithium::server::Config &c) { c.markup_guard = false; });
+    test_placeholder_literals(ru.base, rec_u, media_u, tok, *chat, img_obj, body, false);
+  }
   // http(s) image URLs, fetched by the server (a local file server; the fetcher's own gate is test-fetch)
   FileServer files({{"/c.png", png}});
   const std::string url = "http://127.0.0.1:" + std::to_string(files.port());
@@ -3798,6 +4117,77 @@ void test_prefix_mark(const std::string &tokdir) {
   expect(ok, "server: a chat request's prefix mark is its last <|im_start|> (" + std::to_string(got.empty() ? -2 : got[0].second) + " of " + std::to_string(want) +
                  "; status " + std::to_string(st1) + " / " + std::to_string(st2) + ", " + std::to_string(got.size()) + " submits, token " + std::to_string(ims) +
                  "), a completion has none");
+}
+
+// c107 LOSS 1: the server must hand the engine reasoning_open = true for a thinking chat request (text or image), false for
+// enable_thinking:false and for /v1/completions. parse_sampling() starts from the model defaults, so a flag set before it was lost.
+void test_reasoning_wiring(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 8192;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  const std::string png = [] {
+    std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+  }();
+  const std::string data = "data:image/png;base64," + xenithium::util::base64_encode(png);
+  const std::string img_obj = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" + data + "\"}}";
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  FakeMedia media;
+  media.pad = tok.token_id("<|image_pad|>");
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab);
+  auto last = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    return rec.reasoning.empty() ? -1 : (rec.reasoning.back() ? 1 : 0);
+  };
+  int st = 0;
+  post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}", &st);
+  expect(st == 200 && last() == 1, "server: a thinking chat request reaches the engine with reasoning_open (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":[" + img_obj + ",{\"type\":\"text\",\"text\":\"hi\"}]}],\"max_tokens\":8}", &st);
+  expect(st == 200 && last() == 1, "server: an image chat request reaches the engine with reasoning_open (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"chat_template_kwargs\":{\"enable_thinking\":false}}", &st);
+  expect(st == 200 && last() == 0, "server: enable_thinking:false leaves reasoning_open off (" + std::to_string(last()) + ")");
+  post(r.base + "/v1/completions", "{\"prompt\":\"hi\",\"max_tokens\":8}", &st);
+  expect(st == 200 && last() == 0, "server: /v1/completions leaves reasoning_open off (" + std::to_string(last()) + ")");
+  r.srv->stop();
+  r.th.join();
+  stub.stop();
+
+  // end to end over the batch engine: a model that never closes its reasoning is cut at the budget and then answers
+  {
+    FakeModel fm(2, 4096, 16, kVocab);
+    core::BatchConfig bc;
+    bc.model.name = "fake";
+    bc.eos_ids = {-1};
+    bc.log_interval_s = 0;
+    bc.thinking_budget = 8;
+    bc.thinking_end = tok.token_id("</think>");
+    bc.thinking_close = tok.encode("done thinking.</think>");
+    core::BatchEngine be(fm, bc);
+    Running r2;
+    start_server(r2, be, tok, chat.get());
+    int st2 = 0;
+    const auto v = post(r2.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":64}", &st2);
+    const uint64_t cuts = be.stats().thinking_cuts;
+    expect(st2 == 200 && cuts == 1, "server: the thinking budget cuts a chat request over HTTP (cuts " + std::to_string(cuts) + ", status " + std::to_string(st2) + ")");
+    (void)v;
+    r2.srv->stop();
+    r2.th.join();
+    be.stop();
+  }
 }
 
 void test_server(const std::string &tokdir) {
@@ -4567,6 +4957,82 @@ PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, boo
   return res;
 }
 
+// c108x: the engine's Tier-2 path with a fake store: prime A, a different prompt B takes the only slot (A is spilled), A
+// again continues from the record (cached_tokens > 0, start at the snapshot, the output equal to a cold prefill).
+struct SpillRun {
+  std::vector<int32_t> a1, b, a2;
+  int64_t cached2 = -1;
+  core::Stats st;
+  int sp_snap_writes = 0, sp_kv_writes = 0, sp_restores = 0, sp_drops = 0, sp_left = 0, errors = 0, sp_misses = 0;
+  bool ok = true;
+};
+
+SpillRun spill_run(bool spill, bool kv_fail) {
+  SpillRun res;
+  FakeModel fm(1, 1024, 16, kVocab);
+  fm.pool_pages = 64;
+  fm.snap_cap = 16;
+  fm.spill_enabled = spill;
+  fm.spill_kv_fail = kv_fail;
+  core::BatchConfig bc;
+  bc.eos_ids = {0};
+  bc.log_interval_s = 0;
+  bc.prefix_cache = true;
+  bc.prefix_min_tokens = 16;
+  bc.prefix_mark_min = 16;
+  if (spill) bc.kv_spill_dir = "/nonexistent-fake-store";
+  bc.kv_spill_min_tokens = 32;
+  core::BatchEngine e(fm, bc);
+  Collect c;
+  e.start(&c);
+  auto go = [&](uint64_t id, const std::vector<int32_t> &p, size_t want) {
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.ignore_eos = true;
+    sp.max_tokens = 10;
+    sp.prefix_mark = static_cast<int32_t>(p.size()) - 3;
+    e.submit(id, p, sp);
+    if (!c.wait(want, 30)) res.ok = false;
+    std::lock_guard<std::mutex> lk(c.mu);
+    return c.toks[id];
+  };
+  const auto A = prompt_of(5, 90), B = prompt_of(6, 90);
+  res.a1 = go(1, A, 1);
+  res.b = go(2, B, 2);
+  auto A2 = A;  // turn 2 of A: its prompt, its reply, a new user message (the newest snapshot stands inside it)
+  A2.insert(A2.end(), res.a1.begin(), res.a1.end());
+  const auto more = prompt_of(7, 20);
+  A2.insert(A2.end(), more.begin(), more.end());
+  res.a2 = go(3, A2, 3);
+  {
+    std::lock_guard<std::mutex> lk(c.mu);
+    const auto it = c.cached.find(3);
+    if (it != c.cached.end() && it->second.size() == 1) res.cached2 = it->second[0];
+  }
+  e.stop();
+  res.st = e.stats();
+  res.sp_snap_writes = fm.sp_snap_writes, res.sp_kv_writes = fm.sp_kv_writes, res.sp_restores = fm.sp_restores, res.sp_drops = fm.sp_drops;
+  res.sp_left = static_cast<int>(fm.sp_recs.size());
+  res.sp_misses = fm.sp_misses;
+  res.errors = fm.errors;
+  return res;
+}
+
+void test_spill_engine() {
+  const SpillRun cold = spill_run(false, false), hot = spill_run(true, false), bad = spill_run(true, true);
+  expect(cold.ok && hot.ok && bad.ok, "spill: every request ends");
+  expect(hot.sp_snap_writes >= 1 && hot.sp_kv_writes >= 1, "spill: the evicted sequence was written (" + std::to_string(hot.sp_snap_writes) + " snapshot, " + std::to_string(hot.sp_kv_writes) + " KV records)");
+  expect(hot.sp_restores == 1 && hot.st.spill_restores == 1, "spill: A came back from the store (restores " + std::to_string(hot.sp_restores) + ", engine saves " + std::to_string(hot.st.spill_saves) + ", engine restores " + std::to_string(hot.st.spill_restores) + ", misses " + std::to_string(hot.sp_misses) + ", prefix queries " + std::to_string(hot.st.prefix_queries) + ")");
+  expect(hot.cached2 > 0 && cold.cached2 <= 0, "spill: the resumed request reports cached tokens (" + std::to_string(hot.cached2) + " vs " + std::to_string(cold.cached2) + " cold)");
+  expect(hot.st.prefix_hits > 0 && hot.st.spill_skipped_tokens == static_cast<uint64_t>(hot.cached2), "spill: prefix_hits and spill_skipped_tokens count the restored position");
+  expect(hot.a2 == cold.a2 && hot.a1 == cold.a1 && hot.b == cold.b, "spill: every output == the engine without the tier");
+  expect(hot.sp_drops >= 2, "spill: the consumed record's files were dropped (" + std::to_string(hot.sp_drops) + ")");
+  expect(hot.errors == 0 && bad.errors == 0, "spill: no model misuse");
+  // a KV image that did not commit: no index entry, no leaked snapshot record, a cold prefill
+  expect(bad.sp_restores == 0 && bad.cached2 <= 0 && bad.a2 == cold.a2, "spill: a failed KV write resumes nothing and the output is the cold one");
+  expect(bad.sp_left == 0 || bad.sp_drops >= 1, "spill: the snapshot record of a failed KV write was dropped");
+}
+
 void test_prefix_cache() {
   struct Case {
     const char *name;
@@ -5146,17 +5612,20 @@ int main() {
   test_early_events();
   test_join_step();
   test_prefill_merge();
+  test_prefill_merge_qwen38();
   test_kv_pool();
   test_kv_lend_park();
   test_yarn_tiers();
   test_prefix_cache();
   test_prefix_policy();
   test_prefill_fit();
+  test_spill_engine();
   test_warm_up();
   test_constraint(dir);
   test_server(dir);
   test_prefix_mark(dir);
   test_context_error(dir);
+  test_reasoning_wiring(dir);
   test_images(dir);
   test_responses(dir);
   test_responses_tools(dir);

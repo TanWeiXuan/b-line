@@ -187,4 +187,4 @@ void dflash_check(DfCheckTarget &m, const std::string &target_dir, const std::ve
                   const std::function<void(bool, const std::string &)> &check);
 // dflash38.cpp: the DFlash 2 drafter on qwen38 (spec greedy == plain greedy, acceptance, timing)
 int cmd_dflash38(const std::string &model, const std::string &dflash, const std::string &ppl, int prompt_len, int prompts, int generate, int depth, int64_t context,
-                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift);  // rank.cpp: a hot-expert ranking (XRC1) for a MoE checkpoint
+                 bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int shift, int tap = 0);  // rank.cpp: a hot-expert ranking (XRC1) for a MoE checkpoint

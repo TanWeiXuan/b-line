@@ -492,6 +492,15 @@ GdnEvents gdn_rows(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, cons
   return ev;
 }
 
+sycl::event gdn_rows_qkvz(sycl::queue &q, const GdnShape &s, int m, const bf16 *x, const GdnWeights &w, const GdnRowsScratch &sc) {
+  if (m < 1) throw std::invalid_argument("gdn_rows_qkvz: rows");
+  const bool w4q = w.qkvz4.w != nullptr;
+  const sycl::event e = w4q ? w4a16_gemm_pf(q, m, x, s.hidden, w.qkvz4.w, w.qkvz4.scales, sc.yq, w.qkvz.n, w.qkvz4.n, s.hidden)
+                            : pf_dense(q, m, w.qkvz, x, s.hidden, PfOut{sc.yq, nullptr, w.qkvz.n}, sc.a8.on());
+  if (sc.trace) sc.trace->add(static_cast<int>(GdnStage::projections), e);
+  return e;
+}
+
 GdnEvents gdn_rows_out(sycl::queue &q, const GdnShape &s, int m, const GdnWeights &w, const GdnRowsScratch &sc, const PairRowsWire *wire, int wire_parity,
                        bf16 *out) {
   if (m < 1) throw std::invalid_argument("gdn_rows_out: rows");

@@ -21,7 +21,7 @@ endforeach()
 
 # ---- host libraries --------------------------------------------------------------------------------------------------
 add_library(xenithium_util STATIC util/json.cpp util/http.cpp util/image.cpp util/image_png.cpp util/image_jpeg.cpp
-            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp)  # media URLs (https by the system's OpenSSL, loaded with dlopen)
+            util/fetch.cpp util/tls.cpp util/video.cpp util/cards.cpp util/transport.cpp)  # media URLs (https by the system's OpenSSL, loaded with dlopen)
 xenithium_host(xenithium_util)
 target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
@@ -43,6 +43,7 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/vision.cpp
+  model/kv_spill.cpp  # the Tier-2 KV spill store (plain file I/O; include/xenithium/model/kv_spill.hpp)
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)

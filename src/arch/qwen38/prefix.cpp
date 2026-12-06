@@ -88,6 +88,7 @@ int Model::snap_save(int slot) {
     if (!r.host[c]) r.host[c] = fab_.alloc_host(std::max<size_t>(snap_bytes(c), 4096));
   r.pos = sq.pos;
   r.rope_delta = sq.rope_delta;
+  r.mrope_d = sq.mrope_d;
   r.gdn_par = sq.gdn_par;
   r.ple = sq.ple_ctx;
   r.used = true;
@@ -117,23 +118,27 @@ void Model::snap_free(int id) {
   snaps_[static_cast<size_t>(id)].used = false;  // the host buffers stay; a later copy queues behind the last (in order)
 }
 
-void Model::snap_restore(int slot, int id) {
-  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
-  if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
-  if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a restore with the slot's prefill call pending");
-  SnapRec &r = snaps_[static_cast<size_t>(id)];
+void Model::snap_apply(int slot, SnapRec &r) {
   if (kv_held_tokens(slot) < r.pos) throw std::logic_error("qwen38 model: the slot holds no pages for the snapshot's positions");
   if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows are replaced with the snapshot's rings
   snap_copy(slot, r, false);
   Seq &sq = seqs_[static_cast<size_t>(slot)];
   sq = Seq{};
   sq.pos = r.pos;
+  sq.mrope_d = r.mrope_d;
   sq.rope_delta = r.rope_delta;  // the snapshot's YaRN tier (the engine restores a tier's snapshots in that tier only)
   sq.gdn_par = r.gdn_par;
   sq.last_rows = 0;  // as after a prefill call: committed, nothing to replay
   sq.ple_ctx = r.ple;
   sq.pf_committed = true;
   batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
+}
+
+void Model::snap_restore(int slot, int id) {
+  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  if (id < 0 || id >= static_cast<int>(snaps_.size()) || !snaps_[static_cast<size_t>(id)].used) throw std::invalid_argument("qwen38 model: no such snapshot");
+  if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a restore with the slot's prefill call pending");
+  snap_apply(slot, snaps_[static_cast<size_t>(id)]);
 }
 
 void Model::snap_fork(int dst, int src, int id) {

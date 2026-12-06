@@ -21,6 +21,7 @@
 // the states and scratch are allocated first; the hot-expert count is what the live free VRAM
 // leaves after them and the reserve. Cold experts stay in pinned host memory, read in place.
 #pragma once
+#include "xenithium/arch/qwen38/pf_merge.hpp"
 
 #include <array>
 #include <cstdint>
@@ -48,6 +49,7 @@
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/model/placement.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -107,6 +109,9 @@ inline constexpr int kPfFourLaneRows = 2048;
 inline constexpr int kPfMoeTwoCallRows = 2560;
 inline constexpr int kPfLaneAlign = 64;
 inline constexpr int kPfLanesMax = 4;  // (a card's split buffers are wired per lane)
+// c108x: the lanes a MERGED call (one lane per sequence, pf_merge.hpp) is wired for; lanes past kPfLanesMax get split
+// buffers sized for pfm::kSegMax rows and exist only with XEN_QWEN38_PF_MERGE=1 (Model::pf_lane_bufs_).
+inline constexpr int kPfLaneBufs = pfm::kMaxLanes;
 // Prompt-call graphs (ModelOptions::prefill_graphs). Calls of fewer than kPfGraphMaxRows rows only: from there the
 // split sums' copies run on the side queue beside the kernels (sends, lanes), and a graph replays its branches one
 // after another (measured: the copies in series cost what the replay saves at 128-256 rows, more above). A call
@@ -237,6 +242,10 @@ struct ModelOptions {
   // right after layer id + 1's attention mixer combined it), 1 = one layer earlier (after layer id's attention mixer).
   // The checkpoint's features are completed, zero-based layer outputs: 0.
   int dflash_feat_shift = 0;
+  // What a feature holds: 0 = the mean of the 4 hyper-connection streams (SGLang PR 45142's capture), 1 = the attention
+  // input of the capture layer (its hyper-connection mixer's learned mix of the 4 streams, what that layer's attention
+  // reads; with shift 0 the mix of layer id + 1: TensorFold's FLASHNEXT tap 6, more drafts accepted on Qwen4)
+  int dflash_feat_tap = 0;
   // Both drafters: with dflash_dir AND mtp_dir set, the DFlash drafter drafts steps of fewer than mtp_from sequences
   // and the MTP layer steps of mtp_from or more; each step also feeds the other drafter (DFlash drafting: MTP's pass 1
   // writes its KV over the verified rows; MTP drafting: the verified rows go into DFlash's context, deferred), so
@@ -499,6 +508,41 @@ class Model {
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
   bool live_ok(int slot) const;
+  // ---- Tier-2 KV spillover (--kv-spill-dir / --kv-spill-gib; model/kv_spill.hpp, src/arch/qwen38/kv_spill.cpp) ----
+  // The store under the RAM tier above: what the batch engine gives up (a parked sequence's KV pages, a preempted
+  // request's state, an evicted cache entry) goes to a directory on NVMe and comes back when the same conversation
+  // returns, instead of its whole prompt being prefilled again. Off by default: with the store closed none of these run.
+  // Opens the store (created when missing; a directory under /dev/shm is refused). Non-fatal: on false the server runs
+  // without Tier-2. err carries the refusal, or on success a one-line note on the cap it applied.
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  bool spill_on() const { return spill_.is_open(); }
+  const std::string &spill_dir() const { return spill_.dir(); }
+  uint64_t spill_disk_bytes() const { return spill_.stats().bytes; }  // what the directory holds now
+  uint64_t spill_evictions() const { return spill_.stats().evictions; }  // records the cap or the record bound removed
+  // The snapshot's bytes (its PLE n-gram context, then every card's pieces in snap_pieces order) to the store: the
+  // record's key, 0 = nothing written. The live snapshot is left alone: releasing the RAM it holds is the prefix
+  // cache's own, and spilling the same state again rewrites the file rather than leaking one.
+  uint64_t spill_snapshot(int id);
+  // The record comes back and the slot stands at its position as after snap_restore (the caller reserved the pages its
+  // positions need). false = gone (the cap took it, a torn or rotted file, another card count): the cold prefill runs.
+  bool spill_load_snapshot(uint64_t key, int slot);
+  // The slot's KV page image of positions [0, tokens), page by page in LOGICAL order (no physical page numbers in a
+  // record: a resume writes the bytes into whatever pages the destination slot holds); and back onto a slot whose pages
+  // the caller reserved. The keys, and false = gone. c138x: snap_key = the snapshot record the image belongs to (the
+  // store keeps or evicts the two together, and the save stops once that record is gone); 0 = none.
+  uint64_t spill_kv(int slot, int64_t tokens, uint64_t snap_key = 0);
+  bool spill_load_kv(uint64_t key, int slot, int64_t tokens);
+  // A record the engine has consumed leaves the store: its bytes live on a slot, and the room is the cap's again.
+  // c138x: a record the background writer still holds is cancelled (never committed, nothing waits for it); a committed
+  // one leaves the catalog now and its file is unlinked on the writer's commit thread.
+  void spill_drop(uint64_t kv_key, uint64_t snap_key);
+  // c138x: the store holds record `key` (waited for when the writer still holds it).
+  bool spill_has(uint64_t key) const;
+  // c137x: the background writer (XEN_SPILL_ASYNC=1) drained and stopped, its staging chunks and the bounce released
+  // (the destructor, and spill_init before it starts again).
+  void spill_close();
+  // c137x: until the background writer is done with record `key` (no-op without the writer or for a record it is not holding).
+  void spill_wait(uint64_t key) const;
   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
   // capacity is exceeded.
   void step(const int32_t *tokens, int rows);
@@ -561,6 +605,23 @@ class Model {
   // OTHER slots may run; nothing else may (no other prefill, no step on this slot). prefill_abort()
   // drops a pending call (the slot's state is then undefined: begin_sequence before reuse).
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
+  // c108x: ONE call for several sequences (core::StepModel::prefill_begin_many), behind XEN_QWEN38_PF_MERGE=1 (off:
+  // prefill_merge_max() == 1 and the engine never merges). One lane per sequence on the rows-by-owner path (pf_merge.hpp):
+  // GDN / QSA / PLE state stays per slot, the MoE reads the experts once for every lane's rows. Text only, 4 cards (TP4),
+  // DFlash or no drafter (not the MTP layer), 64..128 rows a sequence. After the call prefill_member_row(slot) = the
+  // slot's row of the call's one head (tokens(n)[row] / logits(n)).
+  struct PrefillSeg {
+    int slot = 0;
+    const int32_t *tokens = nullptr;
+    int n = 0;
+    int32_t next = -1;
+  };
+  int prefill_merge_rows() const;  // 0: this load's calls take one sequence
+  int prefill_merge_max() const;
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const;
+  void prefill_begin(const PrefillSeg *segs, int count);
+  int prefill_member_row(int slot) const;
+  int prefill_members() const { return static_cast<int>(pf_members_.size()); }  // the last call's sequences
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
   void prefill_abort();
@@ -846,7 +907,8 @@ class Model {
   void dec_feature(int c, int rows, int feature);  // a drafter feature (the streams' mean) into the step's features
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
-  void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
+  void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after, const pfm::Plan *merged = nullptr);
+  void pf_finish_merged();    // c108x: the head over one row per member, the DFlash context per member, each slot's state
   void pf_layers(int count);  // the next `count` layers of the pending call
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
@@ -890,6 +952,7 @@ class Model {
   void pf_ple_rows();                            // the pending call's PLE rows on the host, once (as the PLE layer is next)
   void pf_owner_state();                         // every card gets every row of the chunk's state (the call's end)
   void pf_lane_mixers(int layer, PfMixer which); // per lane: its pending sum, the mixer on each card's own rows, the output shared
+  void pf_group_attention(int lane, int layer);  // c110x: a fused group's GDN / QSA (the group's members one after the other)
   void pf_lane_attention(int lane, int layer);   // GDN or QSA over the lane's rows; its sum stays pending
   void pf_lanes_moe(int lane0, int count, int layer);  // one MoE call over `count` lanes' rows; each lane's sum stays pending
   // The lane's pending sum, each card's own rows (false: none pending). into null: its two launches a card
@@ -998,6 +1061,9 @@ class Model {
   PleSet ps_;
   std::vector<std::unique_ptr<Card>> cards_;
   uint16_t *ple_pinned_ = nullptr;  // the step's PLE rows, bf16 [4][E]
+  std::vector<int64_t> ple_ids_;    // reused host scratch for verify_batch PLE n-gram ids
+  std::vector<int64_t> ple_path_ids_;
+  std::vector<uint8_t> ple_codes_;  // reused host scratch for verify_batch raw PLE codes
   PfTrace *pf_trace_ = nullptr;
   MtpPrefill mtp_pf_ = MtpPrefill::rows;
   std::vector<int32_t> *mtp_pf_picks_ = nullptr;
@@ -1074,6 +1140,7 @@ class Model {
   struct SnapRec {
     int64_t pos = 0;
     int64_t rope_delta = 0;  // the sequence's YaRN tier (Seq::rope_delta)
+    int64_t mrope_d = 0;     // Seq::mrope_d
     int gdn_par = 0;
     kernels::PleContext ple;
     bool used = false;
@@ -1085,11 +1152,27 @@ class Model {
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
+  // The body of snap_restore: the record's bytes onto the slot and its host state applied. spill_load_snapshot uses it
+  // with a record read from NVMe, snap_restore with one of snaps_.
+  void snap_apply(int slot, SnapRec &r);
+  // Tier-2 spill: one card's KV page buffers (base, bytes per page) in the fork's order, and the store (c138x: it hands
+  // out the record keys, above every key in its directory) with the one pinned buffer its device copies go through.
+  std::vector<std::pair<void *, size_t>> spill_page_bufs(int c) const;
+  model::KvSpill spill_;
+  void *spill_bounce_ = nullptr;
+  // c137x: the batched copies' bounce size (XEN_SPILL_BOUNCE_MIB, 64; c135x's 4 MiB with XEN_SPILL_BATCH=0), and the
+  // background writer with its pinned staging chunks (XEN_SPILL_ASYNC=1, XEN_SPILL_STAGE_MIB). Declared after spill_:
+  // the writer's thread uses the store, so it stops (its destructor) before the store goes.
+  size_t spill_bounce_bytes_ = 0;
+  bool spill_batch_ = true;
+  model::KvSpillWriter spill_writer_;
+  std::vector<void *> spill_stage_;
   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
   // One sequence slot's host state.
   struct Seq {
     int64_t pos = 0;
     int64_t rope_delta = 0;           // its YaRN tier's first rope table row (records' kSegRope; 0 = the last tier)
+    int64_t mrope_d = 0;              // c109x M-RoPE delta (<= 0, after images): its text rows' table row is pos + rope_delta + mrope_d
     int last_rows = 0;                // rows committed by its previous step (the GDN accept count)
     int gdn_par = 0;                  // its GDN parity (window / pending log); flips per step and chunk
     kernels::PleContext ple_ctx;      // its n-gram context (advances at commit)
@@ -1109,6 +1192,17 @@ class Model {
   // calibration
   size_t calib_stride_ = 0;
   uint8_t *calib_region_[kMaxCards] = {};
+  // c109x XEN_QWEN38_MROPE=1 (with --vision): image rows rope by their 3-D positions (arch/qwen38/mrope.hpp)
+  bool mrope_on_ = false;
+  int mrope_sec_[3] = {11, 11, 10};
+  std::vector<uint16_t> rope_host_;     // the 1-D rope table's rows [cap][64] (the final tier)
+  std::vector<uint16_t> pf_rope_host_;  // the started chunk's rope rows
+  void pf_rope_rows(const int32_t *ids, int m);
+  bool pf_fused_ = false;                    // c110x: XEN_QWEN38_PF_FUSED=1 (with PF_MERGE): a merged call runs in a few group lanes
+  int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
+  bool pf_merge_ = false;                    // c108x: XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
+  int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for
+  std::vector<int> pf_members_;              // the last call's slots in head-row order
   bool pf_skip_ple_ = false;                 // pf_start: skip the host PLE rows (a calib layer that is not the PLE layer)
   // image input (set_vision). The mapped ids' host buffers: a chunk's (pf_start), the drafter's next tokens
   // (mtp_prefill_rows), the slice drafter's; each is rewritten only after the copies from it ran (pf_finish waits)
@@ -1130,6 +1224,7 @@ class Model {
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
+  bool df_feat_xa_ = false;  // features = the capture layer's attention input (xa), not the streams' mean
   float *df_part_[kMaxCards] = {}, *df_ykv_[kMaxCards] = {};
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;

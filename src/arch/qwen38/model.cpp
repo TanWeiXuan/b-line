@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "xenithium/arch/qwen38/model.hpp"
 
 #include <algorithm>
@@ -219,6 +220,14 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
   else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);  // 
+  if (fab.host_staged()) {  // this branch has no XEN_PLE_RESIDENT: the rows are read through the page cache
+    if (fab.host_tuning().ple_overlap)
+      std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s with XEN_HOST_PLE_OVERLAP=1: overlapping PLE read with early layers (spin_backoff=%u)\n",
+                   util::p2p_mode_name(fab.p2p_mode()), fab.spin_backoff());
+    else
+      std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s: publishing PLE rows before step submit (no GPU PCIe spin-polling on them)\n",
+                   util::p2p_mode_name(fab.p2p_mode()));
+  }
   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
@@ -253,6 +262,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   tier_base_.push_back(0);
   tier_limit_.push_back(cap_);
   tier_factor_.push_back(yarn.factor);
+  // c109x: M-RoPE for image rows (the table rows of the final tier are the 1-D positions; tiers shift rows, so not with them)
+  if (const char *mv = util::env_value("XEN_QWEN38_MROPE"); mv && std::string(mv) == "1") {
+    if (tier_limit_.size() == 1) {
+      mrope_on_ = true;
+      if (cfg_.mrope_section.size() == 3)
+        for (int i = 0; i < 3; ++i) mrope_sec_[i] = cfg_.mrope_section[static_cast<size_t>(i)];
+      rope_host_.assign(rope_h.begin(), rope_h.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(rope_h.size(), static_cast<size_t>(cap_) * k::kQsaRopeRow)));
+    } else {
+      std::fprintf(stderr, "qwen38 model: XEN_QWEN38_MROPE=1 ignored (YaRN tiers shift the rope table)\n");
+    }
+  }
   for (int c = 0; c < nc_; ++c) {
     auto card = std::make_unique<Card>();
     Card &K = *card;
@@ -281,6 +301,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.pw.inbox);
     }
     K.pw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.spin_backoff = fab.spin_backoff();
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
     const auto msh = ms_.shape_of(c);
@@ -305,6 +326,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.mw.inbox);
     }
     K.mw.error = static_cast<uint32_t *>(dev(64));
+    K.mw.spin_backoff = fab.spin_backoff();
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
     K.gsc.core = static_cast<bf16 *>(dev(R8 * gsh.val_w() * 2));
@@ -363,11 +385,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       const int regions = static_cast<int>(qs_.layers.size()) + 1;
       kv_pair_region_words_ = k::qsa_pair_words(static_cast<int>(R8), qsh.hq());
       sc.pend = static_cast<float *>(dev(k::qsa_pair_floats(static_cast<int>(R8), qsh.hq()) * 4));
-      sc.pair.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, kv_pair_region_words_ * regions * 4));
+      sc.pair.inbox = static_cast<uint32_t *>(fab.alloc_pair_mailbox(static_cast<size_t>(c), static_cast<size_t>(c ^ 1), kv_pair_region_words_ * regions * 4));
       K.mem.push_back(sc.pair.inbox);
       for (int g = 0; g < regions; ++g) k::qsa_pair_init(q, sc.pair.inbox + kv_pair_region_words_ * g, static_cast<int>(R8), qsh.hq());
       sc.pair.error = K.pw.error;
       sc.pair.rows_max = static_cast<int>(R8);
+      sc.pair.spin_backoff = fab.direct_peer(static_cast<size_t>(c), static_cast<size_t>(c ^ 1)) ? 0u : fab.spin_backoff();
     }
     // PLE
     const auto &psh = ps_.shape;
@@ -389,9 +412,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.pf.xm = static_cast<bf16 *>(dev(rows * H * 2));
       K.pf.ym = static_cast<bf16 *>(dev(rows * H * 2));
       K.pf.ids = static_cast<int32_t *>(dev(rows * 4));
+      if (mrope_on_) K.pf.rope_rows = static_cast<bf16 *>(dev(rows * 64 * 2));
       calib_tmp_[c] = static_cast<float *>(dev(rows * static_cast<size_t>(hs_.shape.streams) * 4));  // 
       K.pf.words = static_cast<int32_t *>(dev((rows / 4 + 1) * k::kSegRec * 4));
-      K.pf.lane_words = static_cast<int32_t *>(dev((rows / 4 + 1 + kPfLanesMax) * k::kSegRec * 4));  // (a lane's last slice may be short)
+      K.pf.lane_words = static_cast<int32_t *>(dev((rows / 4 + 1 + kPfLaneBufs) * k::kSegRec * 4));  // (a lane's last slice may be short)
       K.pf.hc.xn = static_cast<bf16 *>(dev(rows * W * 2));
       K.pf.hc.s = static_cast<bf16 *>(dev(rows * static_cast<size_t>(hs_.shape.lowrank) * 2));
       K.pf.hc.gate = static_cast<float *>(dev(rows * W * 4));
@@ -454,6 +478,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
           K.mem.push_back(K.pf.mw.inbox);
         }
         K.pf.mw.error = K.mw.error;
+        K.pf.mw.spin_backoff = fab.spin_backoff();
       }
       {
         const auto gsh = gs_.shape_of(c);
@@ -488,24 +513,50 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         }
         K.pf.pw.error = K.pw.error;
         K.pf.pw.bf16 = opt.prefill_wire_bf16;
+        K.pf.pw.spin_backoff = fab.spin_backoff();
         if (nc_ > 1) {  // TP1 has no split sum; TP4: a quarter per card
           // the split sum: the other cards' parts of a chunk's partial, and the flag lines
           K.pf.split.rows_max = R;
           K.pf.split.n_max = H;
           K.pf.split.cards = nc_;
           K.pf.split.card = c;
-          K.pf.split.recv = static_cast<float *>(dev(k::pair_split_recv_elems(R, H, nc_) * 4));
-          K.pf.split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
-          K.mem.push_back(K.pf.split.flags);
-          q.memset(K.pf.split.flags, 0, k::kPairSplitFlagBytes);
-          K.pf.flag_lines[0] = K.pf.split.flags;
-          if (opt.prefill_graphs) {  // the prompt-call graphs' flag sets, one aligned slice each
-            constexpr size_t kSetStride = 4096;
-            static_assert(k::kPairSplitFlagBytes <= kSetStride);
-            auto *sets = static_cast<std::byte *>(fab.alloc_mailbox(c, kSetStride * kPfGraphsMax));
-            K.mem.push_back(sets);
-            q.memset(sets, 0, kSetStride * kPfGraphsMax);
-            for (int i = 0; i < kPfGraphsMax; ++i) K.pf.flag_lines[1 + i] = reinterpret_cast<uint32_t *>(sets + kSetStride * static_cast<size_t>(i));
+          K.pf.split.spin_backoff = fab.spin_backoff();
+          if (fab.host_staged()) {
+            // Host-staged: recv stays null (partials stage in SplitHost::part); one shared 512-byte host flag block
+            // per set (owned by cards_[0]->mem, aliased across all ranks) eliminates all peer BAR flag writes.
+            K.pf.split.recv = nullptr;
+            if (c == 0) {
+              auto *f0 = static_cast<uint32_t *>(fab.alloc_host(std::max<size_t>(k::kPairSplitHostFlagBytes, 4096)));
+              K.mem.push_back(f0);
+              std::memset(f0, 0, std::max<size_t>(k::kPairSplitHostFlagBytes, 4096));
+              K.pf.flag_lines[0] = f0;
+              if (opt.prefill_graphs) {
+                constexpr size_t kSetStride = 4096;
+                static_assert(k::kPairSplitHostFlagBytes <= kSetStride);
+                auto *sets = static_cast<std::byte *>(fab.alloc_host(kSetStride * kPfGraphsMax));
+                K.mem.push_back(sets);
+                std::memset(sets, 0, kSetStride * kPfGraphsMax);
+                for (int i = 0; i < kPfGraphsMax; ++i)
+                  K.pf.flag_lines[1 + i] = reinterpret_cast<uint32_t *>(sets + kSetStride * static_cast<size_t>(i));
+              }
+            } else {
+              for (int i = 0; i <= kPfGraphsMax; ++i) K.pf.flag_lines[i] = cards_[0]->pf.flag_lines[i];
+            }
+            K.pf.split.flags = K.pf.flag_lines[0];
+          } else {
+            K.pf.split.recv = static_cast<float *>(dev(k::pair_split_recv_elems(R, H, nc_) * 4));
+            K.pf.split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
+            K.mem.push_back(K.pf.split.flags);
+            q.memset(K.pf.split.flags, 0, k::kPairSplitFlagBytes);
+            K.pf.flag_lines[0] = K.pf.split.flags;
+            if (opt.prefill_graphs) {  // the prompt-call graphs' flag sets, one aligned slice each
+              constexpr size_t kSetStride = 4096;
+              static_assert(k::kPairSplitFlagBytes <= kSetStride);
+              auto *sets = static_cast<std::byte *>(fab.alloc_mailbox(c, kSetStride * kPfGraphsMax));
+              K.mem.push_back(sets);
+              q.memset(sets, 0, kSetStride * kPfGraphsMax);
+              for (int i = 0; i < kPfGraphsMax; ++i) K.pf.flag_lines[1 + i] = reinterpret_cast<uint32_t *>(sets + kSetStride * static_cast<size_t>(i));
+            }
           }
           K.pf.split.error = K.pw.error;
           if (opt.prefill_wire_bf16) {  // the bf16 wire's stage (the peer's rows converted before the copy)
@@ -538,11 +589,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         if (qsh.kv_ways() > 1) {  // the split's merge states and mailbox for a call's rows (lanes by row offset)
           const int RR = static_cast<int>(rr);
           r.pend = static_cast<float *>(dev(k::qsa_pair_floats(RR, qsh.hq()) * 4));
-          r.pair.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::qsa_pair_words(RR, qsh.hq()) * 4));
+          r.pair.inbox = static_cast<uint32_t *>(fab.alloc_pair_mailbox(static_cast<size_t>(c), static_cast<size_t>(c ^ 1), k::qsa_pair_words(RR, qsh.hq()) * 4));
           K.mem.push_back(r.pair.inbox);
           k::qsa_pair_init(q, r.pair.inbox, RR, qsh.hq());
           r.pair.error = K.pw.error;
           r.pair.rows_max = RR;
+          r.pair.spin_backoff = fab.direct_peer(static_cast<size_t>(c), static_cast<size_t>(c ^ 1)) ? 0u : fab.spin_backoff();
         }
       }
       {
@@ -579,38 +631,116 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         cards_[static_cast<size_t>(c)]->pf.split.flags_of[d] = cards_[static_cast<size_t>(d)]->pf.split.flags;
       }
   }
+  pf_merge_ = util::env_flag("XEN_QWEN38_PF_MERGE") && nc_ == kMaxCards && ms_.shape.tp;
+  pf_fused_ = pf_merge_ && util::env_flag("XEN_QWEN38_PF_FUSED");
+  if (const char *fl = util::env_value("XEN_QWEN38_PF_FUSED_LANES")) pf_fused_lanes_ = std::clamp(std::atoi(fl), 0, pfm::kMaxGroups);
+  if (pf_fused_) std::fprintf(stderr, "qwen38 model: XEN_QWEN38_PF_FUSED=1: merged prefill calls run in %s group lanes\n", pf_fused_lanes_ ? std::to_string(pf_fused_lanes_).c_str() : "1");
+  pf_lane_bufs_ = pf_merge_ ? kPfLaneBufs : kPfLanesMax;
   // The split sums' buffers per prefill lane. Lane 0 is pf.split; each later lane has its own recv and
   // flag lines (and bf16 stage), because its copies are in flight while the lane before it computes.
-  for (int c = 0; c < nc_ && nc_ > 1; ++c) {
-    Card &K = *cards_[static_cast<size_t>(c)];
-    auto &q = fab.compute(c);
-    auto zeroed = [&](size_t bytes) {
-      void *ptr = fab.alloc(static_cast<size_t>(c), bytes);
-      q.memset(ptr, 0, bytes);
-      K.mem.push_back(ptr);
-      return ptr;
+  // In host-staged mode, cards_[0]->pf owns one SplitHost per lane (double-buffered host-pinned part & share buffers
+  // plus one shared 512 B host flag block per lane/sel); device recv is skipped.
+  if (nc_ > 1 && fab.host_staged()) {
+    Card &K0 = *cards_[0];
+    auto host_zeroed = [&](size_t bytes) {
+      bytes = std::max<size_t>(bytes, 4096);
+      void *p = fab.alloc_host(bytes);
+      K0.mem.push_back(p);
+      std::memset(p, 0, bytes);
+      return p;
     };
-    K.pf.lane[0] = K.pf.split;
-    for (int j = 1; j < kPfLanesMax; ++j) {
-      k::PairSplit &s = K.pf.lane[j];
-      s = K.pf.split;
-      s.recv = static_cast<float *>(zeroed(k::pair_split_recv_elems(s.rows_max, s.n_max, nc_) * sizeof(float)));
-      s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
-      K.mem.push_back(s.flags);
-      q.memset(s.flags, 0, k::kPairSplitFlagBytes);
-      if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(k::pair_split_stage_elems(s.rows_max, s.n_max, nc_) * sizeof(bf16)));
+    const size_t W = static_cast<size_t>(hs_.shape.width());
+    const size_t state_row = W * sizeof(bf16) + static_cast<size_t>(head_->lora_ld()) * sizeof(float) + static_cast<size_t>(H) * sizeof(bf16);
+    const size_t gdn_row = static_cast<size_t>(H) + sizeof(float) +
+                           static_cast<size_t>(nc_) * static_cast<size_t>(gs_.shape_of(0).ab_n()) * sizeof(float) +
+                           static_cast<size_t>(H) * sizeof(bf16);
+    const size_t moe_row = static_cast<size_t>(H) * sizeof(bf16) + static_cast<size_t>(cfg_.topk) * 8;
+    const size_t share_row = std::max({state_row, gdn_row, moe_row});
+    const size_t sel_row = static_cast<size_t>(k::kQsaTopBlocks) * sizeof(int32_t) + sizeof(int32_t);
+
+    uint32_t *lane_flags[kPfLaneBufs] = {};
+    uint32_t *sel_flags[kPfLaneBufs] = {};
+    lane_flags[0] = K0.pf.flag_lines[0];
+    for (int j = 0; j < pf_lane_bufs_; ++j) {
+      const int rows_j = j >= kPfLanesMax ? pfm::kSegMax : K0.pf.split.rows_max;
+      auto sh = std::make_unique<k::SplitHost>();
+      const size_t part_bytes = k::pair_split_host_part_elems(rows_j, H, nc_) * sizeof(float);
+      for (int sl = 0; sl < k::SplitHost::kSlots; ++sl)
+        for (int s = 0; s < nc_; ++s) sh->part[sl][s] = static_cast<float *>(host_zeroed(part_bytes));
+      sh->share_bytes = static_cast<size_t>(rows_j) * share_row + 512;
+      for (int sl = 0; sl < k::SplitHost::kSlots; ++sl) sh->share[sl] = host_zeroed(sh->share_bytes);
+      K0.pf.split_host[j] = std::move(sh);
+      if (j >= 1) lane_flags[j] = static_cast<uint32_t *>(host_zeroed(k::kPairSplitHostFlagBytes));
+
+      if (nc_ == kMaxCards) {
+        auto selh = std::make_unique<k::SplitHost>();
+        selh->share_bytes = static_cast<size_t>(rows_j) * sel_row + 256;
+        for (int sl = 0; sl < k::SplitHost::kSlots; ++sl) selh->share[sl] = host_zeroed(selh->share_bytes);
+        K0.pf.sel_host[j] = std::move(selh);
+        sel_flags[j] = static_cast<uint32_t *>(host_zeroed(k::kPairSplitHostFlagBytes));
+      }
     }
-    for (int j = 0; j < kPfLanesMax && nc_ == kMaxCards; ++j) {  // the selection's flag lines (copies only: no recv)
-      k::PairSplit &s = K.pf.sel[j];
-      s = K.pf.lane[j];
-      s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
-      K.mem.push_back(s.flags);
-      q.memset(s.flags, 0, k::kPairSplitFlagBytes);
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(c);
+      auto zeroed_dev = [&](size_t bytes) {
+        void *ptr = fab.alloc(static_cast<size_t>(c), bytes);
+        q.memset(ptr, 0, bytes);
+        K.mem.push_back(ptr);
+        return ptr;
+      };
+      K.pf.split.host = K0.pf.split_host[0].get();
+      K.pf.lane[0] = K.pf.split;
+      for (int j = 1; j < pf_lane_bufs_; ++j) {
+        k::PairSplit &s = K.pf.lane[j];
+        s = K.pf.split;
+        if (j >= kPfLanesMax) s.rows_max = pfm::kSegMax;
+        s.recv = nullptr;
+        s.flags = lane_flags[j];
+        s.host = K0.pf.split_host[j].get();
+        if (s.bf16) s.stage = static_cast<bf16 *>(zeroed_dev(k::pair_split_stage_elems(s.rows_max, s.n_max, nc_) * sizeof(bf16)));
+      }
+      for (int j = 0; j < pf_lane_bufs_ && nc_ == kMaxCards; ++j) {
+        k::PairSplit &s = K.pf.sel[j];
+        s = K.pf.lane[j];
+        s.flags = sel_flags[j];
+        s.host = K0.pf.sel_host[j].get();
+      }
+      q.wait();
     }
-    q.wait();
+  } else {
+    for (int c = 0; c < nc_ && nc_ > 1; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      auto &q = fab.compute(c);
+      auto zeroed = [&](size_t bytes) {
+        void *ptr = fab.alloc(static_cast<size_t>(c), bytes);
+        q.memset(ptr, 0, bytes);
+        K.mem.push_back(ptr);
+        return ptr;
+      };
+      K.pf.lane[0] = K.pf.split;
+      for (int j = 1; j < pf_lane_bufs_; ++j) {
+        k::PairSplit &s = K.pf.lane[j];
+        s = K.pf.split;
+        if (j >= kPfLanesMax) s.rows_max = pfm::kSegMax;  // a merged call's lane carries one short prompt: a smaller recv / stage
+        s.recv = static_cast<float *>(zeroed(k::pair_split_recv_elems(s.rows_max, s.n_max, nc_) * sizeof(float)));
+        s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
+        K.mem.push_back(s.flags);
+        q.memset(s.flags, 0, k::kPairSplitFlagBytes);
+        if (s.bf16) s.stage = static_cast<bf16 *>(zeroed(k::pair_split_stage_elems(s.rows_max, s.n_max, nc_) * sizeof(bf16)));
+      }
+      for (int j = 0; j < pf_lane_bufs_ && nc_ == kMaxCards; ++j) {  // the selection's flag lines (copies only: no recv)
+        k::PairSplit &s = K.pf.sel[j];
+        s = K.pf.lane[j];
+        s.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
+        K.mem.push_back(s.flags);
+        q.memset(s.flags, 0, k::kPairSplitFlagBytes);
+      }
+      q.wait();
+    }
   }
   for (int c = 0; c < nc_ && nc_ > 1; ++c)
-    for (int j = 1; j < kPfLanesMax; ++j) {
+    for (int j = 1; j < pf_lane_bufs_; ++j) {
       k::PairSplit &s = cards_[static_cast<size_t>(c)]->pf.lane[j];
       if (nc_ == 2) {
         s.peer_recv = cards_[static_cast<size_t>(1 - c)]->pf.lane[j].recv;
@@ -622,13 +752,24 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       }
     }
   for (int c = 0; c < nc_ && nc_ == kMaxCards; ++c)
-    for (int j = 0; j < kPfLanesMax; ++j)
+    for (int j = 0; j < pf_lane_bufs_; ++j)
       for (int d = 0; d < nc_; ++d) cards_[static_cast<size_t>(c)]->pf.sel[j].flags_of[d] = cards_[static_cast<size_t>(d)]->pf.sel[j].flags;
   if (nc_ == kMaxCards) {  // the four-card wires (TP4): every card's inbox in each, by the host
+    const bool pair_dir = fab.pair_direct_peer();
     k::WireQuad dq, mq, rq, mrq;  // decode pair / decode MoE / rows pair / rows MoE inboxes
     for (int c = 0; c < nc_; ++c) {
-      const Card &K = *cards_[static_cast<size_t>(c)];
-      dq.inbox[c] = K.pw.inbox, mq.inbox[c] = K.mw.inbox, rq.inbox[c] = K.pf.pw.inbox, mrq.inbox[c] = K.pf.mw.inbox;
+      Card &K = *cards_[static_cast<size_t>(c)];
+      const size_t sc = static_cast<size_t>(c);
+      dq.inbox[sc] = K.pw.inbox, mq.inbox[sc] = K.mw.inbox, rq.inbox[sc] = K.pf.pw.inbox, mrq.inbox[sc] = K.pf.mw.inbox;
+      if (pair_dir) {
+        dq.hop1_inbox[sc] = static_cast<uint32_t *>(fab.alloc_pair_mailbox(sc, sc ^ 1, k::pair_wire_words(H, 2) * 4));
+        K.mem.push_back(dq.hop1_inbox[sc]);
+        k::pair_wire_init(fab.compute(c), H, dq.hop1_inbox[sc], 2).wait();
+        const size_t mw_hop1_words = 2ull * k::kMoeRows * static_cast<size_t>(H);
+        mq.hop1_inbox[sc] = static_cast<uint32_t *>(fab.alloc_pair_mailbox(sc, sc ^ 1, mw_hop1_words * 4));
+        K.mem.push_back(mq.hop1_inbox[sc]);
+        fab.compute(c).fill(mq.hop1_inbox[sc], k::kMoeMailEmpty, mw_hop1_words).wait();
+      }
     }
     for (int c = 0; c < nc_; ++c) {
       Card &K = *cards_[static_cast<size_t>(c)];
@@ -661,6 +802,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!opt.dflash_dir.empty() && !opt.calib) {
     if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: the DFlash drafter needs expert TP (its prompt context comes from the many-row prefill)");
     if (opt.dflash_feat_shift < 0 || opt.dflash_feat_shift > 1) throw std::invalid_argument("qwen38 model: dflash_feat_shift 0 or 1");
+    if (opt.dflash_feat_tap < 0 || opt.dflash_feat_tap > 1) throw std::invalid_argument("qwen38 model: dflash_feat_tap 0 or 1");
+    df_feat_xa_ = opt.dflash_feat_tap == 1;
     arch::DFlashOptions dop;
     dop.dense_bytes = opt.dflash_dense_bytes;
     dop.threads = opt.threads;
@@ -937,6 +1080,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
 Model::~Model() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
+  spill_close();  // c137x: the background spill writer drains and stops before any pinned buffer goes
   if (xpl_) {
     for (int c = 0; c < nc_; ++c) fab_.copy(static_cast<size_t>(c)).wait();
     std::fprintf(stderr, "qwen38: expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
@@ -1041,6 +1185,10 @@ void Model::pf_gdn_owner_init() {
       if (gs_.w[c][l].qkvz4.w || gs_.w[c][l].qkvz.kind != k::DenseKind::i8) return;  // an int4 qkvz reads bf16 x
   const int H = cfg_.hidden, abn = gs_.shape_of(0).ab_n(), vh = gs_.shape_of(0).vh();
   const size_t rows = static_cast<size_t>(opt_.prefill_chunk) + 4, head = static_cast<size_t>(vh) * H;
+  const auto free_host = [this](void *p) { if (p) fab_.release(p); };
+  std::unique_ptr<void, decltype(free_host)> bounce(
+      fab_.all_direct_peer() ? nullptr : fab_.alloc_host(2 * head * sizeof(bf16)), free_host);
+  auto *bounce_bf16 = static_cast<bf16 *>(bounce.get());
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto &q = fab_.compute(c);
@@ -1057,11 +1205,19 @@ void Model::pf_gdn_owner_init() {
     for (int l : gs_.layers) {
       auto *w = static_cast<bf16 *>(fab_.alloc(static_cast<size_t>(c), nc_ * 2 * head * sizeof(bf16)));
       K.mem.push_back(w);
-      for (int s = 0; s < nc_; ++s) {  // card s's a | b, copied on card s's queue
+      for (int s = 0; s < nc_; ++s) {  // card s's a | b: direct peer copy if allowed, else bounced via host-pinned RAM
         const k::GdnWeights &from = gs_.w[s][l];
-        auto &cq = fab_.compute(s);
-        cq.memcpy(w + (2 * s) * head, from.a, head * sizeof(bf16));
-        cq.memcpy(w + (2 * s + 1) * head, from.b, head * sizeof(bf16));
+        if (s != c && !fab_.direct_peer(static_cast<size_t>(s), static_cast<size_t>(c))) {
+          auto &sq = fab_.compute(s);
+          sq.memcpy(bounce_bf16, from.a, head * sizeof(bf16));
+          sq.memcpy(bounce_bf16 + head, from.b, head * sizeof(bf16));
+          sq.wait_and_throw();
+          q.memcpy(w + (2 * s) * head, bounce_bf16, 2 * head * sizeof(bf16)).wait_and_throw();
+        } else {
+          auto &cq = fab_.compute(s);
+          cq.memcpy(w + (2 * s) * head, from.a, head * sizeof(bf16));
+          cq.memcpy(w + (2 * s + 1) * head, from.b, head * sizeof(bf16));
+        }
       }
       K.pf.gx_w[static_cast<size_t>(l)] = w;
     }
@@ -1074,7 +1230,7 @@ void Model::pf_gdn_owner_init() {
 // waits for the copy's flag, so the call waits out the owner's split-sum limit (measured: the four-card warm-up's
 // first 4,096-token call took ~52 s; with the buffers ready the whole warm-up took 3.3 s).
 void Model::pf_ready_peer_targets() {
-  if (nc_ < 2) return;
+  if (nc_ < 2 || fab_.host_staged()) return;
   for (int c = 0; c < nc_; ++c) {
     const Card::Pf &P = cards_[static_cast<size_t>(c)]->pf;
     // the split sums' receive buffers (lane 0 is pf.split's), then the sums' back copies (ya, ym) and the owners'
@@ -1535,7 +1691,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // run (the PLE layer's kernels::ple_wait_rows waits for them).
   int32_t tokens[Head::kRows];
   const int heads = ple_tab_->heads();
-  std::vector<int64_t> ple_ids(static_cast<size_t>(rows) * heads);
+  ple_ids_.resize(static_cast<size_t>(rows) * heads);
   for (int i = 0, r0 = 0; i < ns; r0 += segs[static_cast<size_t>(i)].rows, ++i) {
     const auto &g = segs[static_cast<size_t>(i)];
     int64_t toks[Head::kRows];
@@ -1545,19 +1701,19 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     }
     if (!g.parent) {
       kernels::PleContext ctx = seqs_[static_cast<size_t>(g.slot)].ple_ctx;
-      ple_tab_->ids(toks, g.rows, ctx, ple_ids.data() + static_cast<size_t>(r0) * heads);
+      ple_tab_->ids(toks, g.rows, ctx, ple_ids_.data() + static_cast<size_t>(r0) * heads);
       continue;
     }
     // a tree row's n-gram ids from its path (the root .. the row), its last row's
-    std::vector<int64_t> path_ids(static_cast<size_t>(Head::kRows) * heads);
+    ple_path_ids_.resize(static_cast<size_t>(Head::kRows) * heads);
     for (int r = 0; r < g.rows; ++r) {
       int64_t pt[Head::kRows];
       int n = 0;
       for (int x = r; x >= 0; x = g.parent[x]) ++n;
       for (int x = r, i = n - 1; x >= 0; x = g.parent[x], --i) pt[i] = g.tokens[x];
       kernels::PleContext ctx = seqs_[static_cast<size_t>(g.slot)].ple_ctx;
-      ple_tab_->ids(pt, n, ctx, path_ids.data());
-      std::copy_n(path_ids.data() + static_cast<size_t>(n - 1) * heads, heads, ple_ids.data() + static_cast<size_t>(r0 + r) * heads);
+      ple_tab_->ids(pt, n, ctx, ple_path_ids_.data());
+      std::copy_n(ple_path_ids_.data() + static_cast<size_t>(n - 1) * heads, heads, ple_ids_.data() + static_cast<size_t>(r0 + r) * heads);
     }
   }
   const uint32_t ple_n = ++ple_seq_;
@@ -1572,7 +1728,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     const Seq &sq = seqs_[static_cast<size_t>(segs[static_cast<size_t>(i)].slot)];
     int32_t *w = seg_words_ + i * k::kSegRec;
     w[k::kSegPos] = static_cast<int32_t>(sq.pos);
-    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta);  // its YaRN tier's table rows (qsa.hpp)
+    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta + sq.mrope_d);  // its YaRN tier's table rows (qsa.hpp) + the M-RoPE delta
     w[k::kSegAccept] = sq.last_rows;
     amax = std::max(amax, sq.last_rows);
     w[k::kSegParity] = sq.gdn_par;
@@ -1606,34 +1762,45 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // tree core (replay).
   const bool tree_kind = drafts_trees() && sr >= 2 && dflash_->drafts_trees_at(tree_step_seqs(ns));
   const int sk = seg_key(code, amax > k::kGdnRows, amax <= 1, any_tree || tree_kind, replay || tree_kind);
-  if (t_.replayed)
-    run_graph(rows, sk, need);
-  else
-    submit_step(rows, sk, static_cast<int>(need));
-  const auto t2 = std::chrono::steady_clock::now();
-  {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
+  // Host-staged transport default: read & publish PLE rows BEFORE submitting the step so ple_wait_rows succeeds on its
+  // first uncached load with zero GPU PCIe spin-polling. With XEN_HOST_PLE_OVERLAP=1 (or in peer mode), overlap the
+  // read after step submit while GPUs run embed + layer 0 (ple_wait_rows polls host RAM with XEN_SPIN_BACKOFF).
+  const bool ple_before_submit = fab_.host_staged() && !fab_.host_tuning().ple_overlap;
+  auto read_ple = [&]() -> std::exception_ptr {
+    const auto tp0 = std::chrono::steady_clock::now();
     std::exception_ptr err;
     try {
-      std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
-      ple_tab_->read(ple_ids.data(), rows, codes.data());
-      ple_tab_->dequant(codes.data(), rows, ple_pinned_);
+      ple_codes_.resize(ple_ids_.size() * ple_tab_->row_bytes());
+      ple_tab_->read(ple_ids_.data(), rows, ple_codes_.data());
+      ple_tab_->dequant(ple_codes_.data(), rows, ple_pinned_);
     } catch (...) {
       err = std::current_exception();
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     __atomic_store_n(&ple_words_[16], ple_n, __ATOMIC_RELEASE);
-    t_.ple_read = since_ms(t2);
-    if (err) {
-      head_->wait();
-      std::rethrow_exception(err);
-    }
+    t_.ple_read = since_ms(tp0);
+    return err;
+  };
+  // (a failed read still publishes its rows, the step still runs and ends, then the error follows: as in peer mode)
+  std::exception_ptr ple_err;
+  if (ple_before_submit) ple_err = read_ple();
+  const auto t_sub = std::chrono::steady_clock::now();
+  if (t_.replayed)
+    run_graph(rows, sk, need);
+  else
+    submit_step(rows, sk, static_cast<int>(need));
+  const auto t2 = std::chrono::steady_clock::now();
+  if (!ple_before_submit) ple_err = read_ple();
+  if (ple_err) {
+    head_->wait();
+    std::rethrow_exception(ple_err);
   }
   head_->wait();
   for (int c = 0; c < nc_; ++c)
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
       throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
-  t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  t_.submit = std::chrono::duration<double, std::milli>(t2 - (ple_before_submit ? t_sub : t1)).count();
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
   exchange_tick();  // the live expert exchange's next stage (between steps: nothing reads a blob now)
@@ -1699,36 +1866,54 @@ struct Model::DecMixer {
 
 void Model::dec_owner_init() {
   const int H = cfg_.hidden, W = hs_.shape.width();
-  // one use's mailbox of `words` on every card, emptied
-  auto mailboxes = [&](size_t words) {
+  const bool staged = fab_.host_staged();
+  const bool pair_dir = fab_.pair_direct_peer();
+  const util::HostTransportTuning &tune = fab_.host_tuning();
+  // one use's mailbox of `words` on every card, emptied (+ optional compact intra-RC pair_inbox when pair_direct_peer)
+  auto mailboxes = [&](size_t words, size_t pair_words) {
     k::OwnerMail mail;
     for (int c = 0; c < nc_; ++c) {
-      auto *inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(static_cast<size_t>(c), words * sizeof(uint32_t)));
-      cards_[static_cast<size_t>(c)]->mem.push_back(inbox);
+      const size_t sc = static_cast<size_t>(c);
+      auto *inbox = static_cast<uint32_t *>(fab_.alloc_mailbox(sc, words * sizeof(uint32_t)));
+      cards_[sc]->mem.push_back(inbox);
       k::owner_mail_init(fab_.compute(c), inbox, words).wait();
-      mail.inbox[static_cast<size_t>(c)] = inbox;
+      mail.inbox[sc] = inbox;
+      if (pair_dir && pair_words > 0) {
+        auto *pinbox = static_cast<uint32_t *>(fab_.alloc_pair_mailbox(sc, sc ^ 1, pair_words * sizeof(uint32_t)));
+        cards_[sc]->mem.push_back(pinbox);
+        k::owner_mail_init(fab_.compute(c), pinbox, pair_words).wait();
+        mail.pair_inbox[sc] = pinbox;
+      }
     }
     return mail;
   };
-  const k::OwnerMail attn_sum = mailboxes(k::owner_sum_words(H)), moe_sum = mailboxes(k::owner_sum_words(H));
-  const k::OwnerMail xa = mailboxes(k::owner_share_words(H)), xm = mailboxes(k::owner_share_words(H)), out = mailboxes(k::owner_share_words(H)),
-                     feat = mailboxes(k::owner_share_words(H)), res = mailboxes(k::owner_share_words(W)),
-                     sel = mailboxes(k::owner_share_words(2 * k::kQsaTopBlocks));  // sel rows as bf16 pairs
+  const k::OwnerMail attn_sum = mailboxes(k::owner_sum_words(H), k::owner_sum_pair_words(H)),
+                     moe_sum = mailboxes(k::owner_sum_words(H), k::owner_sum_pair_words(H));
+  const k::OwnerMail xa = mailboxes(k::owner_share_words(H), k::owner_share_pair_words(H)),
+                     xm = mailboxes(k::owner_share_words(H), k::owner_share_pair_words(H)),
+                     out = mailboxes(k::owner_share_words(H), k::owner_share_pair_words(H)),
+                     feat = mailboxes(k::owner_share_words(H), k::owner_share_pair_words(H)),
+                     res = mailboxes(k::owner_share_words(W), k::owner_share_pair_words(W)),
+                     sel = mailboxes(k::owner_share_words(2 * k::kQsaTopBlocks), k::owner_share_pair_words(2 * k::kQsaTopBlocks));  // sel rows as bf16 pairs
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     auto on_card = [&](k::OwnerMail mail) {
       mail.card = c;
       return mail;
     };
-    auto share = [&](const k::OwnerMail &mail) { return k::OwnerShare{on_card(mail), K.pw.error, K.pw.wait_cycles}; };
+    auto share = [&](const k::OwnerMail &mail) {
+      k::OwnerShare s{on_card(mail), K.pw.error, K.pw.wait_cycles};
+      s.spin_backoff = fab_.spin_backoff();
+      return s;
+    };
     K.own.pw = K.pw;
     K.own.pw.owner = on_card(attn_sum);
     K.own.mw = K.mw;
     K.own.mw.owner = on_card(moe_sum);
     K.own.xa = share(xa), K.own.xm = share(xm), K.own.out = share(out), K.own.feat = share(feat), K.own.res = share(res), K.own.sel = share(sel);
   }
-  // The copy path (kernels::OwnerFlags; steps of kOwnerCopyMinRows rows and more): per use every card's flag lines
-  // (mailbox memory) and its count line, zeroed.
+  // The copy path (kernels::OwnerFlags; peer: from kOwnerCopyMinRows / kOwnerShareCopyMinRows; host-staged: from 4 rows,
+  // or 12 / 24 rows with XEN_HOST_SMALL_MAIL=1).
   auto zeroed = [&](int c, size_t bytes, bool mailbox = false) {
     bytes = std::max<size_t>(bytes, 4096);
     void *p = mailbox ? fab_.alloc_mailbox(static_cast<size_t>(c), bytes) : fab_.alloc(static_cast<size_t>(c), bytes);
@@ -1739,35 +1924,77 @@ void Model::dec_owner_init() {
   auto flags = [&]() {
     std::array<k::OwnerFlags, k::kWireCardsMax> fl{};
     std::array<uint32_t *, k::kWireCardsMax> lines{};
-    for (int c = 0; c < nc_; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
+    if (staged) {
+      auto *shared = static_cast<uint32_t *>(zeroed(0, k::kOwnerCopyLineBytes, true));
+      for (int c = 0; c < nc_; ++c) lines[static_cast<size_t>(c)] = shared;
+    } else {
+      for (int c = 0; c < nc_; ++c) lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
+    }
     for (int c = 0; c < nc_; ++c) {
       fl[static_cast<size_t>(c)].lines = lines;
       fl[static_cast<size_t>(c)].count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes));
+      fl[static_cast<size_t>(c)].host_staged = staged;
+      fl[static_cast<size_t>(c)].spin_backoff = fab_.spin_backoff();
+      fl[static_cast<size_t>(c)].fused_wait = staged && tune.flag_wait;
     }
     return fl;
   };
   // Every share's copy path: the mixer outputs xa / xm, the final mixer's output, the residual streams and the drafter
-  // features. The buffers are named per call (share_into). Writing into a peer's buffer is safe by the step's order,
-  // which puts an owner sum - it completes only after every peer sent its partials, i.e. ran its readers of the buffer
-  // that come before that sum - between two shares into one buffer:
-  //   xa (xm)  a card's next share into it follows its attention (MoE) owner sum of the layer, and a peer sends those
-  //            partials after its kernels that read xa (xm);
-  //   ya       a drafter feature (dec_feature) is read by its capture before the layer's attention sum, and the next
-  //            feature is layers later;
-  //   res      the share before the PLE block is read by every card's PLE launch, ahead of the next layer's sums; the
-  //            share at the step's end is read by the head and the drafter, ahead of the next step's first sums;
-  //   out      the final mixer's output, read by lm_head, ahead of the next step's first sums.
-  for (k::OwnerShare Card::Own::*use : {&Card::Own::xa, &Card::Own::xm, &Card::Own::out, &Card::Own::res, &Card::Own::feat}) {
+  // features (plus QSA sel in host-staged mode, using a double-buffered host-pinned stage per use).
+  auto arm_share = [&](k::OwnerShare Card::Own::*use, int n_max) {
     const auto fl = flags();
-    for (int c = 0; c < nc_; ++c) (cards_[static_cast<size_t>(c)]->own.*use).copy.flags = fl[static_cast<size_t>(c)];
-  }
-  // The owner sums: every card's receive buffer of the use; the MoE's also takes its rows' fp32 sums (MoeScratch::acc).
+    bf16 *stage = nullptr;
+    if (staged) {
+      const size_t bytes = 2ull * k::kPairRows * static_cast<size_t>(n_max) * sizeof(bf16);
+      stage = static_cast<bf16 *>(fab_.alloc_host(bytes));
+      cards_[0]->mem.push_back(stage);
+      std::memset(stage, 0, bytes);
+    }
+    for (int c = 0; c < nc_; ++c) {
+      auto &cp = (cards_[static_cast<size_t>(c)]->own.*use).copy;
+      cp.flags = fl[static_cast<size_t>(c)];
+      if (staged) {
+        cp.host_stage = stage;
+        cp.host_n_max = n_max;
+        cp.min_rows = util::owner_share_copy_min_rows(staged, tune.small_mail);
+      }
+    }
+  };
+  arm_share(&Card::Own::xa, H);
+  arm_share(&Card::Own::xm, H);
+  arm_share(&Card::Own::out, H);
+  arm_share(&Card::Own::res, W);
+  arm_share(&Card::Own::feat, H);
+  if (staged) arm_share(&Card::Own::sel, 2 * k::kQsaTopBlocks);
+  // The owner sums: every card's receive buffer of the use (host-pinned stage when host_staged, plus compact intra-RC
+  // pair_recv when pair_direct_peer); the MoE's also takes its rows' fp32 sums (MoeScratch::acc).
   auto sum_copy = [&]() {
     std::array<k::OwnerSumCopy, k::kWireCardsMax> cp{};
     const auto fl = flags();
-    std::array<float *, k::kWireCardsMax> recv{};
-    for (int c = 0; c < nc_; ++c) recv[static_cast<size_t>(c)] = static_cast<float *>(zeroed(c, k::owner_sum_copy_elems(H) * sizeof(float)));
-    for (int c = 0; c < nc_; ++c) cp[static_cast<size_t>(c)].recv = recv, cp[static_cast<size_t>(c)].flags = fl[static_cast<size_t>(c)];
+    std::array<float *, k::kWireCardsMax> recv{}, pair_recv{};
+    const size_t recv_bytes = k::owner_sum_copy_elems(H) * sizeof(float);
+    const size_t pr_bytes = k::owner_sum_pair_copy_elems(H) * sizeof(float);
+    for (int c = 0; c < nc_; ++c) {
+      const size_t sc = static_cast<size_t>(c);
+      recv[sc] = static_cast<float *>(fab_.alloc_stage(sc, recv_bytes));
+      cards_[sc]->mem.push_back(recv[sc]);
+      fab_.compute(c).memset(recv[sc], 0, recv_bytes).wait();
+      if (pair_dir) {
+        pair_recv[sc] = static_cast<float *>(fab_.alloc_pair_mailbox(sc, sc ^ 1, pr_bytes));
+        cards_[sc]->mem.push_back(pair_recv[sc]);
+        fab_.compute(c).memset(pair_recv[sc], 0, pr_bytes).wait();
+      }
+    }
+    for (int c = 0; c < nc_; ++c) {
+      const size_t sc = static_cast<size_t>(c);
+      cp[sc].recv = recv;
+      if (pair_dir) cp[sc].pair_recv = pair_recv;
+      cp[sc].flags = fl[sc];
+      if (staged) {
+        cp[sc].min_rows = util::owner_sum_copy_min_rows(staged, tune.small_mail);
+        cp[sc].batch_copy = tune.batch_copy;
+      }
+    }
     return cp;
   };
   const auto attn_copy = sum_copy(), moe_copy = sum_copy();
@@ -1779,12 +2006,20 @@ void Model::dec_owner_init() {
   }
   // Every buffer the peers' copies land in, mapped on them now: a step's first copy into an unmapped one stalls until
   // the owner's wait times out (Fabric::ready_for_peer_copies).
-  for (int c = 0; c < nc_; ++c) {
-    const size_t sc = static_cast<size_t>(c);
-    const Card &K = *cards_[sc];
-    const k::HcState &st = head_->state(c);
-    const std::array<void *, 8> targets{K.xa, K.xm, K.ya, head_->card(c).out, st.res[0], st.res[1], attn_copy[sc].recv[sc], moe_copy[sc].recv[sc]};
-    fab_.ready_for_peer_copies(sc, targets);
+  if (!staged) {
+    for (int c = 0; c < nc_; ++c) {
+      const size_t sc = static_cast<size_t>(c);
+      const Card &K = *cards_[sc];
+      const k::HcState &st = head_->state(c);
+      const std::array<void *, 8> targets{K.xa, K.xm, K.ya, head_->card(c).out, st.res[0], st.res[1], attn_copy[sc].recv[sc], moe_copy[sc].recv[sc]};
+      fab_.ready_for_peer_copies(sc, targets);
+    }
+  } else if (pair_dir) {
+    for (int c = 0; c < nc_; ++c) {
+      const size_t sc = static_cast<size_t>(c);
+      const std::array<void *, 2> targets{attn_copy[sc].pair_recv[sc], moe_copy[sc].pair_recv[sc]};
+      fab_.ready_for_peer_copies(sc, targets);
+    }
   }
 }
 
@@ -1883,6 +2118,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         // the rows are published by the host while the first layers run (verify_batch)
         k::PleWait pw;
         pw.want = ple_words_, pw.word = ple_words_ + 16, pw.error = ple_words_ + 32 + 16 * c;
+        pw.spin_backoff = fab_.spin_backoff();
         const auto w = k::ple_wait_rows(q, pw, rows, ps_.shape.emb, reinterpret_cast<const bf16 *>(ple_pinned_), K.ple_sc.emb);
         auto e = k::ple_decode(q, ps_.shape, rows, nullptr, ps_.w[c], K.ple_st, K.seg, K.ple_sc, st.residual(), 0, k::kSegRec, seg_rows, tree);
         e.up = w;
@@ -1892,8 +2128,12 @@ void Model::submit_step(int rows, int seg_key, int bound) {
       const auto he = dec_mixer(c, rows, {blk, &hs_.attn[c][l], K.xa, &K.own.xa, pair_parity_});
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
-      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0)  // a drafter feature (the mixer combined the block)
-        dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
+      if (dflash_ && df_feat_at_[static_cast<size_t>(l)] >= 0) {  // a drafter feature (the mixer combined the block)
+        if (df_feat_xa_)  // the attention input: every row on every card once the mixer (and its owner share) ran
+          dflash_->capture(c, q, df_feat_at_[static_cast<size_t>(l)], K.xa, rows, dflash_->step_features(c));
+        else
+          dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
+      }
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);
       if (cfg_.full_attention[l]) {
         k::QsaStep qst{K.seg, bound, k::kSegRec, seg_rows};
@@ -2003,7 +2243,12 @@ int Model::graphs_alive() const {
 }
 
 int Model::graph_room(bool all) {
-  constexpr double kRoom = kGraphRoomMiB;
+  // XEN_GRAPH_ROOM_MIB (default kGraphRoomMiB): the free VRAM on the tighter card below which new graphs replace old ones
+  static const double kRoom = [] {
+    const char *e = std::getenv("XEN_GRAPH_ROOM_MIB");
+    const double v = e && *e ? std::atof(e) : 0.0;
+    return v > 0 ? v : static_cast<double>(kGraphRoomMiB);
+  }();
   const double f0 = vram_free_mib();
   if (!all && (f0 < 0 || f0 >= kRoom)) return 0;
   // A destroyed graph's memory goes back to the driver's pool, which the next recording reuses, not to what sysman
@@ -2046,6 +2291,8 @@ int Model::graph_room(bool all) {
                  kRoom, f0, alive, graph_keep_);
   if (all) std::fprintf(stderr, "qwen38: graphs: a recording failed (%.0f MiB free): all %d evicted, %d kept from here\n", f0, n, graph_keep_);
   graphs_evicted_ += n;
+  static const bool ev_log = util::env_flag("XEN_PF_LOG");
+  if (ev_log && n > 0) std::fprintf(stderr, "graph-evict %d (all %d), %d alive, %.0f MiB free on the tighter card\n", n, all ? 1 : 0, graphs_alive(), f0);
   return n;
 }
 
@@ -2118,6 +2365,11 @@ void Model::record_step_graph(int rows, int seg_rows, int64_t bound) {
     }
     graphs_->map.emplace(key, std::move(e));
     t_.record = since_ms(t0);
+    static const bool rec_log = util::env_flag("XEN_PF_LOG");  // c111x: a graph recorded during serving costs a step's time or more
+    if (rec_log)
+      std::fprintf(stderr, "graph-record at %.1f rows %d seg %d bound %lld took %.1f ms (alive %d, evicted %lld)\n",
+                   std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), rows, seg_rows, static_cast<long long>(bound), t_.record, graphs_alive() + 1,
+                   static_cast<long long>(graphs_evicted_));
     ++graphs_n_;
     graphs_ms_ += t_.record;
   }
@@ -2555,6 +2807,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
     k::MoeCpuLink &lk = cpu_link_[c];
     lk.mail = mail, lk.x = xh, lk.y = yh, lk.state = state, lk.min_rows = std::max(1, o.min_rows), lk.wait_cycles = cycles;
     lk.min_cold = std::max(1, o.min_cold);
+    lk.spin_backoff = fab_.spin_backoff();
     cores += (c ? ", " : "") + (po.first_core >= 0 ? "cores " + std::to_string(po.first_core) + "-" + std::to_string(po.first_core + threads - 1) : std::string("unpinned"));
   }
   cpu_on_ = true;

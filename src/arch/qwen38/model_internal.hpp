@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/mrope.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/residual/hc.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
@@ -70,6 +71,7 @@ struct Model::Card {
     float *lora[2] = {nullptr, nullptr}; // [rows][head lora_ld]
     bf16 *xa = nullptr, *ya = nullptr, *xm = nullptr, *ym = nullptr;  // [rows][hidden]
     int32_t *ids = nullptr;              // [rows] token ids
+    bf16 *rope_rows = nullptr;           // [rows][64] M-RoPE rope rows of a chunk with image ids (XEN_QWEN38_MROPE; null when off)
     int32_t *words = nullptr;            // [slices][kSegRec]: a segment record per 4-row slice (rows.hpp)
     int32_t *lane_words = nullptr;  // the same per lane, each lane's slices from its own first row
     kernels::HcRowsScratch hc;           // the many-row HC mixers' scratch
@@ -78,10 +80,13 @@ struct Model::Card {
     kernels::GdnRowsScratch gdn;         // the many-row GDN
     kernels::PairRowsWire pw;            // chunk-sized two-card sums (GDN, QSA)
     kernels::PairSplit split;            // the same sums split over the cards, from 64 rows
-    kernels::PairSplit lane[kPfLanesMax];  // the split per lane (its own recv and flag lines; lane 0 = split)
+    kernels::PairSplit lane[kPfLaneBufs];  // the split per lane (its own recv and flag lines; lane 0 = split)
     // the QSA selection shared by owner rows, a flag line of its own per lane (on the lane's line, a peer's next write
     // could land before this card read the out projection's flag value: a wait on == seq)
-    kernels::PairSplit sel[kPfLanesMax];
+    kernels::PairSplit sel[kPfLaneBufs];
+    // Host-staged PairSplit staging controls (cards_[0] owns them when Fabric::host_staged(); null in peer mode).
+    std::unique_ptr<kernels::SplitHost> split_host[kPfLaneBufs];
+    std::unique_ptr<kernels::SplitHost> sel_host[kPfLaneBufs];
     // The split sums' flag lines (pf.split's): [0] the launches' (the lines pf.split names at load), [1 + i] prompt-call
     // graph flag set i (Model::pf_flag_set). A recorded graph replays its sequence numbers, so it owns its lines: a
     // line then only ever holds that graph's numbers (or 0), and its first wait never matches the line's old value.
@@ -240,6 +245,7 @@ struct Model::PfRun {
   int slot = 0;
   int64_t pos0 = 0;
   int gp0 = 0;
+  bool mrope_rows = false;     // c109x: this chunk's QSA prep takes Pf::rope_rows (it holds image ids)
   std::vector<kernels::HcState> cs;  // the chunk's HC state per card
   int start_cur[kMaxCards] = {}, start_lcur[kMaxCards] = {};
   int l = 0;                   // the next layer
@@ -257,6 +263,8 @@ struct Model::PfRun {
   // Model::pf_layers_owner: the call's rows by owner, in lanes. Empty: every card holds every row.
   struct Lane {
     int r0 = 0, m = 0;         // the call's rows [r0, r0 + m)
+    int slot = 0;              // the slot whose state the lane's rows run on (a merged call: one slot per lane)
+    int64_t pos = 0;           // absolute position of the lane's first row
     int w0 = 0;                // its first slice record in Pf::lane_words
     int gp0 = 0;               // the slot's GDN parity as the lane's rows start (each lane commits as a call does)
     int pend_kind = -1;        // the module sum the lane's next mixer combines: -1 none, 0 GDN, 1 QSA, 2 MoE
@@ -264,6 +272,13 @@ struct Model::PfRun {
     uint32_t share_seq = 0;    // the lane's last share's
   };
   std::vector<Lane> lanes;
+  bool merged = false;         // c108x: one lane per sequence (Model::prefill_begin(PrefillSeg *, count))
+  // c110x PF_FUSED: the lanes above are GROUPS of members (pfm::fuse); `members` are the per-prompt lanes (empty unless merged: then
+  // the lanes themselves are the members) and groups[j] names lane j's member range.
+  bool fused = false;
+  std::vector<Lane> members;
+  std::vector<pfm::Group> groups;
+  pfm::Plan plan;
   int moe_lanes = 1;           // the lanes one MoE call spans (pf_lanes_moe)
   // The MoE input by owner (W4A8 blocks): each row's owner routes it and quantises it to int8 after its MLP mixer, and
   // shares the routing and the int8 row instead of the bf16 one (pf_lane_mixers, kernels::moe_rows_route).

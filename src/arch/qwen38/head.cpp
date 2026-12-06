@@ -50,8 +50,11 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
     k.scratch = dev(kernels::pick_scratch_bytes(vpc_));
     if (C > 1) {
       k.wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), 4096));
+      if (fab.pair_direct_peer())
+        k.wire.hop1_inbox = static_cast<uint32_t *>(fab.alloc_pair_mailbox(static_cast<size_t>(c), static_cast<size_t>(c ^ 1), 4096));
       k.wire.step = static_cast<int32_t *>(dev(4));
       k.wire.error = static_cast<uint32_t *>(dev(4));
+      k.wire.spin_backoff = fab.spin_backoff();
     }
   }
   ids_host_ = static_cast<int32_t *>(fab.alloc_host(4096));
@@ -69,11 +72,12 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg) : fab_
     q.memset(k.s, 0, static_cast<size_t>(kRows) * R * 2);
     q.memset(k.out, 0, static_cast<size_t>(kRows) * H * 2);
     if (C > 1) {
-      k.wire.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
-      if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop
+      k.wire.peer_inbox = k.wire.hop1_inbox ? cards_[static_cast<size_t>(c ^ 1)].wire.hop1_inbox : cards_[static_cast<size_t>(c ^ 1)].wire.inbox;
+      if (C == 4) k.wire.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].wire.inbox;  // the second hop (cross-RC host-staged in hybrid topo)
       static_assert(kernels::kPickWireWords4 * 4 <= 4096, "the pick inbox holds both hops' regions");
       std::vector<uint32_t> empty(1024, kernels::kMailEmpty);
       q.memcpy(k.wire.inbox, empty.data(), 4096);
+      if (k.wire.hop1_inbox) q.memcpy(k.wire.hop1_inbox, empty.data(), 4096);
       q.memset(k.wire.step, 0, 4);
       q.memset(k.wire.error, 0, 4);
     }
@@ -85,7 +89,7 @@ Head::~Head() {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();
   for (Card &k : cards_)
     for (void *p : {(void *)k.st.res[0], (void *)k.st.res[1], (void *)k.st.lora[0], (void *)k.st.lora[1], (void *)k.xn, (void *)k.s, (void *)k.gate, (void *)k.out, (void *)k.logits,
-                    (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.step, (void *)k.wire.error})
+                    (void *)k.tokens, k.scratch, (void *)k.wire.inbox, (void *)k.wire.hop1_inbox, (void *)k.wire.step, (void *)k.wire.error})
       if (p) fab_.release(p);
   if (ids_host_) fab_.release(ids_host_);
 }

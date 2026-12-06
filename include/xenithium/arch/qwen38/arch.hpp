@@ -28,6 +28,7 @@ struct Config {
   int q_heads = 0, kv_heads = 0, head_dim = 0;
   double partial_rotary = 0;  // fraction of head_dim that is rotated
   double rope_theta = 0;
+  std::vector<int> mrope_section;  // rope_parameters.mrope_section (t, h, w frequencies), empty when absent
   std::string output_gate;    // "sigmoid"
   int idx_heads = 0, idx_kv_heads = 0, idx_head_dim = 0;
   int idx_compress = 0;       // tokens per compressed key block

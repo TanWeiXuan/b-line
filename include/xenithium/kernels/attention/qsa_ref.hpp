@@ -60,6 +60,15 @@ QsaYarnBounds qsa_yarn_bounds(int rot_dim, double theta, int64_t orig, double be
 QsaYarn qsa_yarn_for(int64_t context, int64_t trained);
 std::vector<uint16_t> qsa_rope_table(int64_t positions, int rot_dim, double theta, const QsaYarn &y);
 inline constexpr int kQsaRopeRow = kQsaRot;  // bf16 per position
+// The rope row the prep kernel takes (host and kernel share this): `row` >= 0 and rows set: rows[row]; else the table row pos + rdelta.
+template <class T>
+constexpr const T *qsa_prep_rope_row(const T *table, int rdelta, const T *rows, int row, int pos) {
+  return rows && row >= 0 ? rows + static_cast<size_t>(row) * kQsaRopeRow : table + static_cast<size_t>(pos + rdelta) * kQsaRopeRow;
+}
+// The call row whose rope row a compressed key of block b takes (the block's first token), -1 when that token is before the
+// call (pos0 = the segment's first position, rbase = its first row): the table row b x 4 + rdelta then.
+constexpr int qsa_key_rope_row(int b, int pos0, int rbase) { return b * kQsaCompress >= pos0 ? rbase + b * kQsaCompress - pos0 : -1; }
+
 
 // ---- host reference ----------------------------------------------------------------------------
 // gemma RMSNorm then NeoX rope over the first 64 dims, on bf16 values; out bf16 values.

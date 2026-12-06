@@ -51,6 +51,8 @@ Config Config::parse(const ModelConfig &mc) {
   c.partial_rotary = ModelConfig::need_num(t, "partial_rotary_factor");
   const json::Value &rope = ModelConfig::need(t, "rope_parameters");
   c.rope_theta = ModelConfig::need_num(rope, "rope_theta");
+  if (rope.get("mrope_section"))
+    for (const int64_t v : ModelConfig::need_ints(rope, "mrope_section")) c.mrope_section.push_back(as_int(v, "mrope_section"));
   c.output_gate = ModelConfig::need_str(t, "output_gate_type");
   c.idx_heads = as_int(ModelConfig::need_int(t, "indexer_n_heads"), "indexer_n_heads");
   c.idx_kv_heads = as_int(ModelConfig::need_int(t, "indexer_kv_heads"), "indexer_kv_heads");

@@ -72,6 +72,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 #include <sycl/sycl.hpp>
 
@@ -98,6 +99,10 @@ struct QsaShape {
   float eps = 1e-6f;
   QsaKv kv = QsaKv::i8;
   QsaKvSplit split = QsaKvSplit::heads;
+  // c109x (XEN_QWEN38_MROPE): [call rows][kQsaRopeRow] bf16 (cos 32 | sin 32) rope rows the prep kernel uses instead of the table for the
+  // call's q / k / indexer-q rows and the compressed keys of blocks starting inside the call (qsa_prep_rope_row); null = the table
+  // (the kernel's bits are then unchanged).
+  const qsa_bf16 *rope_rows = nullptr;
   int hq() const { return q_heads / cards; }   // this card's q heads (the ones whose output it gates and projects)
   // this card's kv heads: kv_heads / cards, or (TP4: 2 kv heads over 4 cards) one kv head that
   // cards / kv_heads cards hold alike (cards 2k and 2k + 1 hold kv head k, each with half its q heads)
@@ -182,6 +187,7 @@ struct QsaPairMail {
   uint32_t *error = nullptr;       // device word, 1 after a timed-out wait
   uint64_t wait_cycles = 11200000000ull;  // >= 4 s at 2.8 GHz (a prefill call's partner may still be selecting)
   int rows_max = 0;                // rows per parity
+  uint32_t spin_backoff = 0;       // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t qsa_pair_words(int rows_max, int hq);
 size_t qsa_pair_floats(int rows_max, int hq);  // QsaScratch::pend
@@ -324,9 +330,19 @@ struct QsaRowsScratch {
   QsaPairMail pair{};
   int pair_parity = 0;
 };
+// c110x PF_FUSED: one member of a fused group: its rows [rel, rel + m) of the call, its first slice record (words, word_stride
+// as qsa_rows') and its first position. A group's members are contiguous, in the cache, and each ends within kQsaTopBlocks
+// blocks (no score / select launch, which are tied to one segment).
+struct QsaMember {
+  int rel = 0, m = 0;
+  const int32_t *words = nullptr;
+  int64_t pos0 = 0;
+};
+// With `mem` non-empty the call's m rows are the members' rows: the projections, the pair combine and the o stage run once over
+// all m rows, the rest per member (pos0 / words / bound are then ignored). The same bits as a call per member.
 QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const qsa_bf16 *x, const QsaWeights &w, const QsaCache &c, const qsa_bf16 *rope,
                    const int32_t *words, int word_stride, int64_t pos0, const QsaScratch &sc, const QsaRowsScratch &rs, const PairRowsWire *wire,
-                   int wire_parity, qsa_bf16 *out, std::optional<int64_t> bound = std::nullopt);
+                   int wire_parity, qsa_bf16 *out, std::optional<int64_t> bound = std::nullopt, std::span<const QsaMember> mem = {});
 
 // Prefill-only experimental native XMX score: 8 queries x 16 keys,
 // with BF16 operands, FP32 accumulation and no post-scale. The caller

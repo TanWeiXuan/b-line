@@ -33,7 +33,7 @@ sycl::event core_launch(sycl::queue &q, const GdnShape &s, int rows, const bf16 
 
 size_t gdn_S_elems(const GdnShape &s) { return static_cast<size_t>(s.vh()) * s.v_dim * s.k_dim; }
 size_t gdn_win_elems(const GdnShape &s) { return 3ull * s.conv_ch(); }
-size_t gdn_tree_S_elems(const GdnShape &s) { return static_cast<size_t>(kMaxRows) * gdn_S_elems(s); }
+size_t gdn_tree_S_elems(const GdnShape &s, int rows) { return static_cast<size_t>(rows) * gdn_S_elems(s); }
 
 sycl::event gdn_state_reset(sycl::queue &q, const GdnShape &s, const GdnState &st) {
   q.memset(st.S, 0, gdn_S_elems(s) * sizeof(float));
@@ -50,7 +50,7 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   // a 16-row log's segments / replays past 8 rows run the 16-row tree core: records only
   if (st.log_rows == kGdnWideRows && (!st.seg || !st.tree_S)) throw std::invalid_argument("gdn_decode: a 16-row log runs on records with tree_S");
   if (rows < 1 || rows > kMaxRows || (!st.seg && rows > st.log_rows) || st.accept_max > st.log_rows)
-    throw std::invalid_argument("gdn_decode: rows 1..log_rows per sequence, 1..32 per step");
+    throw std::invalid_argument("gdn_decode: rows 1..log_rows per sequence, 1.." + std::to_string(kMaxRows) + " per step");
   if (s.k_dim != kD || s.v_dim != kD || s.k_heads % s.cards || s.v_heads % s.cards || s.v_heads % s.k_heads || s.hidden % 64)
     throw std::invalid_argument("gdn_decode: head dims must be 128, heads must split over the cards, hidden % 64 == 0");
   if (w.qkvz.n < s.qkvz_n() || w.qkvz.k != s.hidden || w.out.n != s.hidden || w.out.k != s.val_w() || !w.a || !w.b || !w.conv || !w.a_log ||

@@ -365,7 +365,7 @@ size_t df_attn_part_floats(int rows, int seg_rows, int hq, int window) {
 sycl::event df_attn(sycl::queue &q, int rows, int seg_rows, const int32_t *rec, int hq, int hkv, const df_bf16 *qb, const df_bf16 *kb, const df_bf16 *vb,
                     const DfRing &ring, int window, float *part, df_bf16 *out, bool causal) {
   const int sr = seg_rows > 0 ? seg_rows : rows, segs = (rows + sr - 1) / sr, grp = hq / hkv;
-  if (rows < 1 || hkv < 1 || hq % hkv || grp > kDfMaxGroup || sr > kMaxRows || window < 2 || ring.ring < window + kMaxRows || ring.hkv != hkv)
+  if (rows < 1 || hkv < 1 || hq % hkv || grp > kDfMaxGroup || sr > kMaxRows || window < 2 || ring.ring < window + sr || ring.hkv != hkv)
     throw std::invalid_argument("df_attn: shape");
   if (ring.ring % 16 == 0 && attn_al64(kb) && attn_al64(vb) && attn_al64(ring.k) && attn_al64(ring.v))
     return attn_e(q, rows, sr, rec, hq, hkv, qb, kb, vb, ring, window, out, causal);

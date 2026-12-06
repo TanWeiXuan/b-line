@@ -86,7 +86,7 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
 PleEvents ple_decode(sycl::queue &q, const PleShape &s, int rows, const ple_bf16 *emb_host, const PleWeights &w, const PleState &st,
                      const int32_t *pos, const PleScratch &sc, ple_bf16 *res, int kv_ks, int rec_stride, int seg_rows, bool tree) {
   const int S = s.streams, H = s.hidden, C = s.width(), KV = s.kv_n();
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("ple_decode: rows must be 1..8");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("ple_decode: rows must be 1.." + std::to_string(kMaxRows));
   const int gate_n = gate_items(H);
   if (!gate_n) throw std::invalid_argument("ple_decode: no gate work-group shape for this hidden size");
   if (!w.kv.valid() || w.kv.n < KV || w.kv.k != s.emb) throw std::invalid_argument("ple_decode: kv weights do not match the shape");

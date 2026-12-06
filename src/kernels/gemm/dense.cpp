@@ -398,6 +398,12 @@ sycl::event dense_gemm_m4(sycl::queue &q, const bf16 *x, const DenseWeights &w, 
 
 sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (rows < 1 || rows > kMaxShape) throw std::invalid_argument("dense_gemm: rows 1.." + std::to_string(kMaxShape) + ", got " + std::to_string(rows));
+  // 65-128 rows: split into 64 rows + the remainder. 64 * w.k bf16 is always 64-byte aligned, so both halves use the
+  // 2D-load C body with bit-exact outputs and zero extra ESIMD kernels or register pressure.
+  if (rows > kStepRows64) {
+    dense_gemm(q, kStepRows64, x, w, y, ksplit);
+    return dense_gemm(q, rows - kStepRows64, x + static_cast<size_t>(kStepRows64) * w.k, w, y + static_cast<size_t>(kStepRows64) * w.n, ksplit);
+  }
   // 33-64 rows in the C form at 64 rows (one weight read); else (i2, a k split above 16, an unaligned x) two
   // launches, rows 0-31 then the rest at its own shape. Each row's bits are its 8-row bits either way.
   if (rows > kStepRows32 && w.valid() && w.kind != DenseKind::i2 && a2d_ok(x)) {

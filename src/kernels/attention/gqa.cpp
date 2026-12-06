@@ -973,7 +973,7 @@ sycl::event gqa_lora_qkv(sycl::queue &q, int m, const bf16 *x, const GqaWeights 
 
 GqaEvents gqa_decode(sycl::queue &q, const GqaShape &s, int rows, const bf16 *x, const GqaWeights &w, const GqaCache &c, const bf16 *rope,
                      const GqaStep &step, const GqaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("gqa_decode: rows 1..32");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("gqa_decode: rows 1.." + std::to_string(kMaxRows));
   if (s.q_heads % s.kv_heads || s.q_heads % s.cards || s.kv_heads % s.cards || s.hidden % 64)
     throw std::invalid_argument("gqa_decode: heads must split over the cards and kv heads, hidden % 64 == 0");
   if (!gqa_weights_ok(s, w)) throw std::invalid_argument("gqa_decode: weight shapes do not match the shape");

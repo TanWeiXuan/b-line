@@ -107,7 +107,7 @@ struct GdnState {
   float *tree_S = nullptr;
 };
 size_t gdn_S_elems(const GdnShape &s);
-size_t gdn_tree_S_elems(const GdnShape &s);  // GdnState:tree_S (kMaxRows saved states of this card's heads)
+size_t gdn_tree_S_elems(const GdnShape &s, int rows = kMaxRows);  // GdnState:tree_S (rows saved states of this card's heads)
 size_t gdn_win_elems(const GdnShape &s);
 // Zero S and both windows (a fresh sequence; set *accept = 0 for its first step).
 sycl::event gdn_state_reset(sycl::queue &q, const GdnShape &s, const GdnState &st);

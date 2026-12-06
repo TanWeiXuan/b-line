@@ -134,14 +134,12 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
   st.lcur ^= 1;
   st.lora_ld = w.down.n;
   if (path != HcPath::unfused) {
-    // 33-64 rows (the MTP layer over a 64-row step, which is not split by owner) as two up + mix
-    // launches of rows 0-31 and the rest: each row's operations are its own (the same bits)
-    if (rows > kStepRows32) {
-      const size_t h = kStepRows32;
-      hc_up_mix(q, s, kStepRows32, lora, w.down.n, w.up, sc.xn, o, up_ksplit);
-      e.up = hc_up_mix(q, s, rows - kStepRows32, lora + h * w.down.n, w.down.n, w.up, sc.xn + h * s.width(), o + h * s.hidden, up_ksplit);
-    } else {
-      e.up = hc_up_mix(q, s, rows, lora, w.down.n, w.up, sc.xn, o, up_ksplit);
+    // Steps wider than 32 rows (e.g. the MTP layer over a 64- or 128-row step, which is not split by owner) run in
+    // 32-row chunks: each row's operations are independent, so the bits are identical.
+    for (int r = 0; r < rows; r += kStepRows32) {
+      const int n = std::min(kStepRows32, rows - r);
+      const size_t off = static_cast<size_t>(r);
+      e.up = hc_up_mix(q, s, n, lora + off * w.down.n, w.down.n, w.up, sc.xn + off * s.width(), o + off * s.hidden, up_ksplit);
     }
   } else {
     if (!sc.s || !sc.gate) throw std::invalid_argument("hc_mixer: the unfused path needs s and gate scratch");

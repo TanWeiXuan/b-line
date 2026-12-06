@@ -1353,7 +1353,7 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_decode: rows 1..8");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_decode: rows 1.." + std::to_string(kMaxRows));
   check_heads(s, "qsa_decode");
   if (s.hidden % 64) throw std::invalid_argument("qsa_decode: hidden % 64 == 0");
   if (w.qkv.n < s.qkv_n() || w.qkv.k != s.hidden || w.idx.n < s.idx_n() || w.idx.k != s.hidden || w.o.n != s.hidden || w.o.k != s.o_k() ||
@@ -1389,7 +1389,7 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
 
 QsaEvents qsa_store(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                     const QsaStep &step, const QsaScratch &sc, int qkv_ks) {
-  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_store: rows 1..8");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("qsa_store: rows 1.." + std::to_string(kMaxRows));
   if (w.qkv.n < s.qkv_n() || w.qkv.k != s.hidden || w.idx.n < s.idx_n() || w.idx.k != s.hidden || !w.q_norm || !w.k_norm || !w.iq_norm || !w.ik_norm)
     throw std::invalid_argument("qsa_store: weight shapes do not match the shape");
   if (c.max_tokens % kQsaPage || c.max_tokens > kQsaMaxTokens || step.pos_bound < rows || step.pos_bound > c.max_tokens)

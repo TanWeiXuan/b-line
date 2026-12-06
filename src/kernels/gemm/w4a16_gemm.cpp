@@ -447,7 +447,12 @@ int w4a16_min_items() { return g_min_items; }
 
 sycl::event w4a16_gemm_rows(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, float *c, int n, int k,
                             int ksplit) {
-  if (rows < 1 || rows > kStepRows32) throw std::invalid_argument("w4a16_gemm_rows: rows 1..32");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("w4a16_gemm_rows: rows 1.." + std::to_string(kMaxRows));
+  if (rows > kStepRows32) {
+    w4a16_gemm_rows(q, kStepRows32, a, w_packed, scales, c, n, k, ksplit);
+    return w4a16_gemm_rows(q, rows - kStepRows32, a + static_cast<size_t>(kStepRows32) * k, w_packed, scales, c + static_cast<size_t>(kStepRows32) * n, n, k,
+                           ksplit);
+  }
   if (a8_rows(w_packed, n, k)) {  // A's codes into the device's scratch, then the W4A8 body
     int8_t *codes = nullptr;
     float *as = nullptr;
@@ -503,7 +508,12 @@ sycl::event glu_m(sycl::queue &q, int live, const bf16 *a, const uint8_t *w, con
 
 sycl::event w4a16_gemm_rows_swiglu(sycl::queue &q, int rows, const bf16 *a, const uint8_t *w_packed, const sycl::half *scales, const float *silu_tab,
                                    bf16 *h, int n_half, int k, int ksplit) {
-  if (rows < 1 || rows > kStepRows32) throw std::invalid_argument("w4a16_gemm_rows_swiglu: rows 1..32");
+  if (rows < 1 || rows > kMaxRows) throw std::invalid_argument("w4a16_gemm_rows_swiglu: rows 1.." + std::to_string(kMaxRows));
+  if (rows > kStepRows32) {
+    w4a16_gemm_rows_swiglu(q, kStepRows32, a, w_packed, scales, silu_tab, h, n_half, k, ksplit);
+    return w4a16_gemm_rows_swiglu(q, rows - kStepRows32, a + static_cast<size_t>(kStepRows32) * k, w_packed, scales, silu_tab,
+                                  h + static_cast<size_t>(kStepRows32) * n_half, n_half, k, ksplit);
+  }
   if (silu_tab && a8_rows(w_packed, 2 * n_half, k) && n_half % kW4Width == 0) {  // W4A8 decode
     int8_t *codes = nullptr;
     float *as = nullptr;

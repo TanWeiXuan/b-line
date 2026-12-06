@@ -60,21 +60,6 @@ inline esimd::simd<uint32_t, N> mail_take(uint32_t *slot, uint32_t empty, uint64
     while (!ok) {
       spin_pause(delay, spin_backoff);
       esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-      // When polling host-pinned memory (spin_backoff != 0) on a wide slot (> 64 B), probe the tail 16 B first so
-      // spinning work-items emit 1 PCIe Memory Read instead of 4-8 cache lines per iteration. Still validates every
-      // word via full block_load<N> once the tail word lands (or immediately if the tail already landed).
-      if constexpr (N > 16) {
-        static_assert(N % 4 == 0, "tail probe requires 16-byte alignment");
-        if (spin_backoff != 0u && static_cast<uint32_t>(got[N - 1]) == empty) {
-          constexpr auto kProbeUc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
-                                                      esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
-          const esimd::simd<uint32_t, 4> tail = esimd::block_load<uint32_t, 4>(slot + (N - 4), kProbeUc);
-          if (static_cast<uint32_t>(tail[3]) == empty) {
-            if (esimd::rdtsc() - t0 > wait_cycles) break;
-            continue;
-          }
-        }
-      }
       got = esimd::block_load<uint32_t, N>(slot, kUc);
       ok = !(got == empty).any();
       if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;

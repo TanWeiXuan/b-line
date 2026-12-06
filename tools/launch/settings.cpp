@@ -1441,6 +1441,23 @@ const char *brief_of(std::string_view key) {
        "`1`  coalesced small D2H copies and direct MoE host staging\n"
        "\n"
        "Output: the same bits as `peer`."},
+      {"XEN_VERIFY_FETCH",
+       "Queues a speculative decode step's picks and sampling-candidate tile readbacks behind the step graph (after PLE rows are published), collapsing three host waits into one.\n"
+       "\n"
+       "`empty` / `0`  separate host readbacks after the step (the default)\n"
+       "`1`  queue picks and candidate readbacks behind the step graph\n"
+       "\n"
+       "Gives (`1`): + decode speed (fewer host round trips per verify).\n"
+       "Takes (`1`): nothing.\n"
+       "Output: the same."},
+      {"XEN_STEP_TIMERS",
+       "Diagnostic: prints a speculative decode step's host-side timeline (gap, layout, verify prep/submit/PLE/wait, picks, candidates, sampling, publish, accept and drafter pass) every 512 steps.\n"
+       "\n"
+       "`empty` / `0`  off (the default)\n"
+       "`1`  print every 512 steps\n"
+       "\n"
+       "Takes: nothing measurable.\n"
+       "Output: the same."},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2514,6 +2531,16 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_HOST_BATCH_COPY", "Host-staged coalesced D2H & MoE direct stage", dg, Kind::Bool);
     s.diag = true;
     s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_VERIFY_FETCH", "Queue verify picks & candidate readbacks", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_STEP_TIMERS", "Speculative step host timeline log", dg, Kind::Bool);
+    s.diag = true;
     s.allow_empty = true;
   }
   return v;

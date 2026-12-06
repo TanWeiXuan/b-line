@@ -1031,8 +1031,17 @@ class FakeModel final : public core::StepModel {
   bool rich = false;
   int cand_T = 0, cand_calls = 0;
   int cand_tiles() const override { return cand_T; }
+  // XEN_VERIFY_FETCH (BatchConfig::verify_fetch): the T armed for the next verify (-1: none), the one the last
+  // verify took; a candidate read whose T is not the armed one counts in fetch_misses
+  int fetch_arm = -1, fetch_last = -1, fetch_arms = 0, fetch_misses = 0;
+  void fetch_after_verify(int T) override {
+    if (fetch_arm >= 0 || T < 0 || T > cand_T) ++errors;  // armed twice before a verify / a T the model does not serve
+    fetch_arm = T;
+    ++fetch_arms;
+  }
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
     ++cand_calls;
+    if (fetch_last >= 0 && T != fetch_last) ++fetch_misses;
     if (T < 1 || T > cand_T || vocab_ % 32) ++errors;
     const int half = vocab_ / 2, nt = half / 16, n = 2 * T * 16;
     ids.assign(static_cast<size_t>(rows) * n, 0);
@@ -1144,6 +1153,7 @@ class FakeModel final : public core::StepModel {
   }
   void verify(const std::vector<SpecSeg> &segs) override {
     many_pick_.clear();  // the head is the step's now
+    fetch_last = fetch_arm, fetch_arm = -1;
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
     for (const auto &g : segs) rows += g.rows, one += g.rows == 1;
@@ -1434,6 +1444,70 @@ void test_cands() {
     expect(calls[0] == 0 && calls[1] > 0 && full[1] < full[0],
            "cands: the candidate path served the eligible steps (" + std::to_string(calls[1]) + " calls; full-row fetches " + std::to_string(full[0]) + " -> " +
                std::to_string(full[1]) + "), depth " + std::to_string(depth));
+  }
+}
+
+// BatchConfig::verify_fetch (XEN_VERIFY_FETCH) arms StepModel::fetch_after_verify before every verify with the
+// candidates' T the step then reads (0: none), and changes no token; step_timers (XEN_STEP_TIMERS) changes no token either.
+void test_verify_fetch() {
+  const int V = 4096;
+  for (int depth : {0, 3, 7}) {
+    std::vector<std::map<uint64_t, std::vector<int32_t>>> out(3);
+    std::vector<int> arms(3), misses(3), verifies(3), cands(3);
+    for (int v = 0; v < 3; ++v) {  // 0: plain, 1: fetch, 2: fetch + timers
+      FakeModel fm(2, 4096, 16, V);
+      fm.rich = true;
+      fm.depth = depth;
+      if (depth == 7) fm.rows_max = 8;
+      fm.cand_T = 32;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = false;
+      bc.verify_fetch = v >= 1;
+      bc.step_timers = v == 2;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      size_t sent = 0;
+      for (int i = 0; i < 12; ++i) {
+        core::SamplingParams p;
+        if (i % 3 != 2) {  // sampled (top_k 20 / 5: the candidate path), and greedy every third
+          p.temperature = i % 3 == 0 ? 0.7f : 1.1f;
+          p.top_p = 0.95f;
+          p.top_k = i % 3 == 0 ? 20 : 5;
+          p.has_seed = true;
+          p.seed = 500 + static_cast<uint64_t>(i);
+        } else {
+          p.temperature = 0.0f;  // greedy
+        }
+        p.max_tokens = 48;
+        e.submit(static_cast<uint64_t>(1 + i), prompt_of(i, 7 + i % 4), p);
+        ++sent;
+        if (i % 2 == 1) c.wait(sent, 30);  // two at a time (steps of 1 and 2 sequences)
+      }
+      c.wait(sent, 30);
+      e.stop();
+      out[static_cast<size_t>(v)] = c.toks;
+      arms[static_cast<size_t>(v)] = fm.fetch_arms, misses[static_cast<size_t>(v)] = fm.fetch_misses, verifies[static_cast<size_t>(v)] = fm.verifies;
+      cands[static_cast<size_t>(v)] = fm.cand_calls;
+      expect(fm.errors == 0, "verify fetch: no model misuse (depth " + std::to_string(depth) + ", variant " + std::to_string(v) + ")");
+    }
+    std::string diff;
+    for (int v = 1; v < 3 && diff.empty(); ++v)
+      for (const auto &[id, t] : out[0])
+        if (out[static_cast<size_t>(v)].count(id) == 0 || out[static_cast<size_t>(v)].at(id) != t) {
+          diff = "; variant " + std::to_string(v) + " differs at request " + std::to_string(id) + " (" + std::to_string(t.size()) + " vs " +
+                 std::to_string(out[static_cast<size_t>(v)].count(id) ? out[static_cast<size_t>(v)].at(id).size() : 0) + " tokens)";
+          break;
+        }
+    expect(out[0].size() == 12 && out[0] == out[1] && out[0] == out[2],
+           "verify fetch: 12 requests (sampled top_k 20 / 5, greedy) give the same tokens with XEN_VERIFY_FETCH and XEN_STEP_TIMERS, depth " + std::to_string(depth) +
+               " (" + std::to_string(out[0].size()) + " / " + std::to_string(out[1].size()) + " / " + std::to_string(out[2].size()) + " requests" + diff + ")");
+    if (depth > 0)
+      expect(arms[0] == 0 && arms[1] == verifies[1] && arms[2] == verifies[2] && misses[1] == 0 && misses[2] == 0 && cands[1] > 0,
+             "verify fetch: armed before every verify (" + std::to_string(arms[1]) + " of " + std::to_string(verifies[1]) + "), off without it, the T of every candidate read (" +
+                 std::to_string(cands[1]) + " reads), depth " + std::to_string(depth));
   }
 }
 
@@ -5608,6 +5682,7 @@ int main() {
   test_sampler_fast();
   test_batch_engine();
   test_cands();
+  test_verify_fetch();
   test_tree_spec();
   test_early_events();
   test_join_step();

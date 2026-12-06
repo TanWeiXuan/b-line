@@ -31,6 +31,47 @@ HeadCands::~HeadCands() {
 
 int HeadCands::max_tiles() { return k::kHeadTilesMax; }
 
+void HeadCands::submit(const std::vector<const float *> &logits, int rows, int T) {
+  const size_t C = fab_.size();
+  if (logits.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadTilesMax) throw std::invalid_argument("HeadCands::submit: shape");
+  const int PT = k::head_select_parts(vpc_) * T;  // tiles per row and card
+  const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
+  ev_.assign(C, sycl::event{});
+  // every card's kernel first, then the copies (a device-to-host copy may hold the submitting thread until its queue
+  // drains: the other card's kernel is queued by then)
+  for (size_t c = 0; c < C; ++c) k::head_cand_tiles(fab_.compute(c), logits[c], vpc_, rows, vpc_, T, scratch_[c], tiles_[c], vals_[c]);
+  for (size_t c = 0; c < C; ++c) {
+    sycl::queue &q = fab_.compute(c);
+    q.memcpy(host_tiles_ + c * R * TM, tiles_[c], static_cast<size_t>(rows) * PT * 4);
+    ev_[c] = q.memcpy(host_vals_ + c * R * TM * 16, vals_[c], static_cast<size_t>(rows) * PT * 16 * 4);
+  }
+}
+
+int HeadCands::collect(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  const size_t C = fab_.size();
+  if (ev_.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadTilesMax) throw std::invalid_argument("HeadCands::collect: shape");
+  const int PT = k::head_select_parts(vpc_) * T;  // tiles per row and card
+  const size_t TM = static_cast<size_t>(k::kHeadTilesMax * k::head_select_parts(vpc_)), R = static_cast<size_t>(rows_);
+  const int n = static_cast<int>(C) * PT * 16;
+  ids.resize(static_cast<size_t>(rows) * n);
+  vals.resize(ids.size());
+  for (size_t c = 0; c < C; ++c) {
+    ev_[c].wait();
+    const int32_t *ht = host_tiles_ + c * R * TM;
+    const float *hv = host_vals_ + c * R * TM * 16;
+    for (int r = 0; r < rows; ++r) {
+      const size_t o = static_cast<size_t>(r) * n + c * static_cast<size_t>(PT) * 16;
+      k::bf16_round_floats(hv + static_cast<size_t>(r) * PT * 16, vals.data() + o, static_cast<size_t>(PT) * 16);
+      for (int i = 0; i < PT; ++i) {
+        const int32_t base = static_cast<int32_t>(c) * vpc_ + ht[static_cast<size_t>(r) * PT + i] * 16;
+        for (int j = 0; j < 16; ++j) ids[o + static_cast<size_t>(i) * 16 + j] = base + j;
+      }
+    }
+  }
+  ev_.clear();
+  return n;
+}
+
 int HeadCands::run(const std::vector<const float *> &logits, int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
   const size_t C = fab_.size();
   if (logits.size() != C || rows < 1 || rows > rows_ || T < 1 || T > k::kHeadTilesMax) throw std::invalid_argument("HeadCands::run: shape");

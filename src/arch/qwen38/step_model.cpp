@@ -38,11 +38,13 @@ std::vector<std::pair<int, int>> StepModelAdapter::conf_graph_layouts() const {
 }
 
 void StepModelAdapter::begin(int slot) {
+  m_.drop_fetched();
   m_.use_slot(slot);
   m_.begin_sequence();
 }
 
 void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+  m_.drop_fetched();
   m_.use_slot(slot);
   m_.prefill(tokens, n, {}, next);
   // the head ran on the call's last 4-row slice (counted from the call's first token)
@@ -50,12 +52,14 @@ void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t n
 }
 
 void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) {
+  m_.drop_fetched();
   m_.use_slot(slot);
   m_.prefill_begin(tokens, n, next);
   last_ = (n - 1) % kernels::kDecodeRows;
 }
 
 void StepModelAdapter::prefill_begin_many(const std::vector<PrefillSeg> &segs) {
+  m_.drop_fetched();
   std::vector<Model::PrefillSeg> s(segs.size());
   for (size_t i = 0; i < segs.size(); ++i) s[i] = Model::PrefillSeg{segs[i].slot, segs[i].tokens, segs[i].n, segs[i].next};
   m_.prefill_begin(s.data(), static_cast<int>(s.size()));
@@ -69,6 +73,7 @@ void StepModelAdapter::prefill_result(int slot) {
 }
 
 void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
+  m_.drop_fetched();
   m_.use_slot(slot);
   m_.prefill(
       tokens, n,
@@ -81,6 +86,7 @@ void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int3
 }
 
 void StepModelAdapter::prefill_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows) {
+  m_.drop_fetched();
   m_.use_slot(slot);
   m_.prefill(tokens, n, [&](int row0, int rows) { on_rows(row0, rows); }, next);
   last_ = (n - 1) % kernels::kDecodeRows;
@@ -109,6 +115,7 @@ void StepModelAdapter::row_logprobs(int rows, const int32_t *targets, int top_n,
 }
 
 bool StepModelAdapter::prefill_row_logprobs(int slot, const int32_t *tokens, int n, int32_t next, const int32_t *targets, int top_n, core::TokenLogprob *out) {
+  m_.drop_fetched();
   if (!rows_lp_ || !m_.pf_logprob_rows()) return false;
   m_.use_slot(slot);
   m_.prefill_logprobs(tokens, n, next, targets, std::clamp(top_n, 0, kernels::kLpMaxTop), lp_rec_, lp_xt_);
@@ -138,6 +145,7 @@ void StepModelAdapter::prefill_logits(std::vector<float> &row) {
 }
 
 std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int depth, int sequences) {
+  m_.drop_fetched();
   m_.use_slot(slot);
   const int seqs = std::max(1, sequences);
   if (!m_.mtp_drafts(seqs)) {  // the prompt is in the DFlash drafter's context; depth 0 drafts nothing
@@ -192,6 +200,7 @@ int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx) 
 }
 
 std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
+  m_.drop_fetched();
   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen38 adapter: one accept per verified segment");
   return m_.mtp_drafts(vsegs_) ? accept_mtp(a) : accept_dflash(a);
 }
@@ -283,6 +292,7 @@ void StepModelAdapter::step(const std::vector<int> &slots, const int32_t *tokens
 }
 
 void StepModelAdapter::picks(int rows, int32_t *out) {
+  if (m_.take_fetched_tokens(rows, out)) return;  // XEN_VERIFY_FETCH: copied behind the verify
   const auto t = m_.tokens(rows);
   std::copy(t.begin(), t.begin() + rows, out);
 }

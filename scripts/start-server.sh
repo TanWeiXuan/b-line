@@ -93,7 +93,7 @@ if [[ -n "${XEN_SPIN_BACKOFF:-}" ]]; then
   fi
   unset _sb
 fi
-for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY; do
+for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY XEN_VERIFY_FETCH XEN_STEP_TIMERS; do
   case "${!_k:-}" in
     ""|0|1) ;;
     *) echo "start-server: ${_k}=${!_k}: use 0 (the default, also when empty) or 1" >&2; exit 1 ;;

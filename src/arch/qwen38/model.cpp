@@ -1116,6 +1116,7 @@ Model::~Model() {
   if (ple_words_) fab_.release(ple_words_);
   if (seg_pin_) fab_.release(seg_pin_);
   if (lg_host_) fab_.release(lg_host_);
+  if (fetch_tok_) fab_.release(fetch_tok_);
   if (pf_ple_) fab_.release(pf_ple_);
   for (auto &r : snaps_)
     for (void *h : r.host)
@@ -1647,6 +1648,11 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int 
 }
 
 void Model::verify_batch(const std::vector<SeqRows> &segs) {
+  // XEN_VERIFY_FETCH: this verify's fetch (armed just before it), nothing from an earlier one
+  int fetch_T = fetch_arm_;
+  fetch_arm_ = -1;
+  fetched_ = Fetched{};
+  const auto t0 = std::chrono::steady_clock::now();
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs) throw std::invalid_argument("qwen38 model: 1..64 segments per step");
   const int sr = segs[0].rows;
@@ -1795,11 +1801,24 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
     head_->wait();
     std::rethrow_exception(ple_err);
   }
+  // XEN_VERIFY_FETCH: the picks (and the candidates) queued behind the step graph, after the PLE rows are out (a
+  // device-to-host copy may hold this thread until its queue drains: the cards must not wait on the host then); the
+  // wait below covers them (head_->wait() drains every card's compute queue).
+  if (fetch_T >= 0 && rows <= k::kPickMaxRows) {
+    if (!fetch_tok_) fetch_tok_ = static_cast<int32_t *>(fab_.alloc_host(std::max<size_t>(static_cast<size_t>(k::kPickMaxRows) * 4, 4096)));
+    if (fetch_T > HeadCands::max_tiles() || rows > Head::kRows) fetch_T = 0;  // (logits_cands' own limits: the caller reads them as before)
+    if (fetch_T > 0) cands_->submit(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, fetch_T);
+    fetched_.tok = fab_.compute(0).memcpy(fetch_tok_, head_->card(0).tokens, static_cast<size_t>(rows) * 4);
+    fetched_.rows = rows;
+    fetched_.T = fetch_T;
+  }
   head_->wait();
   for (int c = 0; c < nc_; ++c)
     if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
       throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
+  t_.prep = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  t_.ple_before = ple_before_submit;
   t_.submit = std::chrono::duration<double, std::milli>(t2 - (ple_before_submit ? t_sub : t1)).count();
   t_.wait = since_ms(t2);
   if (rec_ && rec_->due()) save_ranking();  // once a period, the step done (a ~0.1 MB copy + the file)
@@ -2692,6 +2711,19 @@ double Model::gpu_span_ms() const {
 
 std::vector<int32_t> Model::tokens(int rows) { return head_->tokens(0, rows); }
 
+bool Model::take_fetched_tokens(int rows, int32_t *out) {
+  if (fetched_.rows <= 0 || rows != fetched_.rows) return false;
+  fetched_.tok.wait();  // (the verify's wait covered it: returns at once)
+  std::memcpy(out, fetch_tok_, static_cast<size_t>(rows) * 4);
+  return true;
+}
+
+int Model::take_fetched_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
+  if (fetched_.rows <= 0 || rows != fetched_.rows || T != fetched_.T || T <= 0) return -1;
+  fetched_.T = 0;  // once: HeadCands' events go with it
+  return cands_->collect(rows, T, ids, vals);
+}
+
 void Model::logits(int rows, std::vector<float> &out) {
   // pinned host buffers and a vectorised rounding pass
   const int V = head_->vocab_per_card();
@@ -3090,6 +3122,7 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::D
     if (block > 0) block = static_cast<int>(std::min<int64_t>(block, cap_ - g.start));  // the block's positions < the capacity
   if (block < 2) block = 0;
   draft_ms_ = 0;
+  draft_wait_ms_ = 0;
   if (ctx_rows == 0 && block == 0) return std::vector<std::vector<int32_t>>(static_cast<size_t>(ns));
   // a pass holds 8 block rows: the segments go in groups of 8 / block, each with its own context rows
   const int g = block > 0 ? std::max(1, pass_rows() / block) : std::max(1, ctx_rows > 0 ? pass_rows() / ctx_rows : ns);  // a pass holds kPassRows rows
@@ -3098,6 +3131,7 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::D
     const int i1 = std::min(ns, i0 + g);
     auto part = dflash_->pass(std::vector<arch::DFlash::Seg>(segs.begin() + i0, segs.begin() + i1), ctx_rows, block, i0 * ctx_rows, tree_step_seqs(step_seqs));
     draft_ms_ += dflash_->draft_ms();
+    draft_wait_ms_ += dflash_->wait_ms();
     for (int i = i0; i < i1; ++i) {
       auto &v = part[static_cast<size_t>(i - i0)];
       if (static_cast<int>(v.size()) > depth) v.resize(static_cast<size_t>(std::max(0, depth)));
@@ -3162,6 +3196,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
   }
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   draft_ms_ = 0;
+  draft_wait_ms_ = 0;
   for (const auto &g : segs) note_tree(g.slot, 0, 0);  // a chain unless a tree pass below
   dflash_->save_step_features(total);
   auto run = [&](const std::vector<int> &grp, int d) {
@@ -3185,6 +3220,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
       dflash_->stage_step_features(map, static_cast<int>(i1 - i0) * R);
       auto res = dflash_->pass(part, R, block, 0, tree_step_seqs(ns));
       draft_ms_ += dflash_->draft_ms();
+      draft_wait_ms_ += dflash_->wait_ms();
       for (size_t a = i0; a < i1; ++a) {
         auto &v = out[static_cast<size_t>(grp[a])] = std::move(res[a - i0]);
         if (static_cast<int>(v.size()) > depth[static_cast<size_t>(grp[a])]) v.resize(static_cast<size_t>(depth[static_cast<size_t>(grp[a])]));

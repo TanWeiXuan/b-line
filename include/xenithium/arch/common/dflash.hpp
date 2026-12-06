@@ -235,6 +235,7 @@ class DFlash {
   int deferred_rows(int slot) const { return pend_.empty() ? 0 : pend_[static_cast<size_t>(slot)].n; }
   int flushes() const { return flushes_; }  // settle() passes run so far
   double draft_ms() const { return ms_; }
+  double wait_ms() const { return wait_ms_; }  // of the last pass's ms, waiting for the cards after its launch
   // profile: summed wall ms per stage over the passes so far (stage_names() order), passes counted; reset with clear_stages()
   static constexpr int kStages = 10;
   static const char *const *stage_names();
@@ -346,6 +347,7 @@ class DFlash {
   int head_n_ = 0, sub_k_ = 0, sub_s0_ = 0;
   std::vector<kernels::DraftNoiseRec> noise_;  // per slot (set_noise)
   double ms_ = 0;
+  double wait_ms_ = 0;
   // recorded pass graphs, per (segments, context rows, block rows, first context row, start parity)
   using GraphKey = std::tuple<int, int, int, int, int, int>;  // + the tree budget (0 = the chain)
   std::vector<std::vector<int>> tree_par_;  // per segment of the last pass

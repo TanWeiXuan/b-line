@@ -243,6 +243,22 @@ class StepModel {
   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
   // only its top_k (Sampler::cands_ok, no mask, no logprobs).
   virtual int cand_tiles() const { return 0; }
+  // XEN_VERIFY_FETCH: called right before verify(): that verify also queues its readbacks behind the step - the
+  // picks, and T > 0 the sampling candidates of T tiles (logits_cands' T) - so that the picks() and logits_cands(rows, T)
+  // right after it take them without another host round trip. The same values either way; a model may ignore it.
+  virtual void fetch_after_verify(int T) { (void)T; }
+  // XEN_STEP_TIMERS: the model's own host times of the last verify and of the drafter pass(es) after it, ms
+  // (ok = false: the model does not report them).
+  struct HostTimes {
+    bool ok = false;
+    double verify_prep = 0;    // verify: host work before the step's submission (records, PLE ids, KV pages)
+    double verify_submit = 0;  // its submission (graph replay)
+    double verify_ple = 0;     // the PLE rows read on the host while the step runs
+    double verify_wait = 0;    // waiting for the cards after the PLE rows (+ the readbacks queued behind it)
+    double pass = 0;           // the accept's drafter pass(es), from their words to the drafts read
+    double pass_wait = 0;      // of it: waiting for the cards
+  };
+  virtual HostTimes host_times() const { return {}; }
   virtual int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
     (void)rows, (void)T, (void)ids, (void)vals;
     return 0;
@@ -487,6 +503,12 @@ struct BatchConfig {
   // chance is learned per (draft position, the drafter's probability of it). Lossless: the rows only decide how many
   // drafts a verify can keep. false = off.
   bool conf_rows = false;
+  // env XEN_VERIFY_FETCH=1: a speculative step's readbacks - the picks and the sampling candidates - are queued
+  // behind its verify (StepModel::fetch_after_verify): one host wait per verify instead of three. Lossless: the same
+  // kernels, buffers and values. false = off (as before).
+  bool verify_fetch = false;
+  // env XEN_STEP_TIMERS=1: the speculative step's host timeline, printed per 512 steps (one sequence / more).
+  bool step_timers = false;
 };
 
 // A scratch request of the warm-up: its output is dropped.
@@ -840,6 +862,18 @@ class BatchEngine final : public Engine {
   // status line
   clock::time_point log_at_;
   clock::time_point last_step_end_;  // the last decode step's end (XEN_PF_LOG)
+  // XEN_STEP_TIMERS: a speculative step's host timeline, summed per class (0: one sequence, 1: more), printed per
+  // kStepTimerSteps steps of a class
+  struct StepTimerSums {
+    int steps = 0;
+    double gap = 0, layout = 0, verify = 0, picks = 0, cands = 0, sample = 0, publish = 0, accept = 0, tail = 0, total = 0;
+    double v_prep = 0, v_submit = 0, v_ple = 0, v_wait = 0, pass = 0, pass_wait = 0;
+    double rows = 0;
+  };
+  static constexpr int kStepTimerSteps = 512;
+  StepTimerSums st_sum_[2];
+  clock::time_point st_prev_end_{};  // the last speculative step's end (the gap between steps: the loop's own work)
+  void step_timers_add(int cls, const StepTimerSums &one);
   double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE: prefill time credit while others decode
   clock::time_point pf_loop_t_{};    // XEN_PREFILL_SHARE: when the previous loop decided
   std::vector<double> step_ms_;

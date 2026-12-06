@@ -382,9 +382,11 @@ struct ModelLoadStats {
 
 // Wall-clock pieces of the last step (host side), ms.
 struct StepTimes {
+  double prep = 0;      // host work before step submission (records, PLE ids, KV pages)
   double ple_read = 0;  // ids + NVMe rows + dequant
   double submit = 0;    // host submission of every launch
   double wait = 0;      // waiting for both cards after the submission
+  bool ple_before = false;  // PLE rows were read before step submission (host-staged default without overlap)
   bool replayed = false;  // the step ran as a recorded graph
   double record = 0;    // recording + finalizing a new graph (first use of a shape), ms
 };
@@ -675,6 +677,7 @@ class Model {
   // A depth per segment (0 = context only), after a verify of equal or unequal segments.
   std::vector<std::vector<int32_t>> dflash_after_commit(const std::vector<int> &keep, const int32_t *anchor, const std::vector<int> &depth);
   double draft_ms() const { return draft_ms_; }
+  double draft_wait_ms() const { return draft_wait_ms_; }  // of draft_ms(), waiting for the cards
   // Rows one sequence's segment of a verify may carry (kGdnRows; 8 with a DFlash drafter).
   int seg_rows_max() const { return seg_rows_max_; }
   int step_rows_cap() const { return step_cap_; }  // rows a step may carry (ModelOptions::step_rows_cap)
@@ -772,6 +775,14 @@ class Model {
   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
   // maximum (arch::HeadCands), ids / vals [rows][n], n = 2 x T x 16 returned; vals as logits().
   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  // XEN_VERIFY_FETCH: one host wait per verify. arm_fetch(T) before verify_batch: that verify queues the picks
+  // copy (and with T > 0 the candidate tiles' kernels and copies) behind the step graph on the compute queues after
+  // the PLE rows are published, and its own wait covers them. take_fetched_tokens / take_fetched_cands then hand them out
+  // without another host round trip; drop_fetched() clears them before any later call that reuses the head.
+  void arm_fetch(int T) { fetch_arm_ = T; }
+  bool take_fetched_tokens(int rows, int32_t *out);
+  int take_fetched_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals);
+  void drop_fetched() { fetched_ = Fetched{}; }
   // Log-softmax statistics of the head's current rows on the cards (kernels/head/logprob.hpp):
   // rec = [card][rows][kLpRec] records, xt[r] = the bf16 logit of targets[r] (+inf where < 0: no
   // target). The head's rows: the last step / verify, or a prefill slice inside on_rows. Waits.
@@ -1310,6 +1321,14 @@ class Model {
     sycl::event first, last;
   };
   std::vector<Mark> marks_;  // card 0, last step
+  double draft_wait_ms_ = 0;
+  // XEN_VERIFY_FETCH (arm_fetch): the armed T (-1: off for the next verify), what the last verify queued
+  int fetch_arm_ = -1;
+  struct Fetched {
+    int rows = 0, T = 0;
+    sycl::event tok;
+  } fetched_;
+  int32_t *fetch_tok_ = nullptr;  // pinned [kPickMaxRows], the picks copy
 };
 
 }  // namespace xenithium::arch::qwen38

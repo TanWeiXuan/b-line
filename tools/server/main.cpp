@@ -197,6 +197,8 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.conf_rows = o.conf_rows != 0;
+  bc.verify_fetch = xenithium::util::env_flag("XEN_VERIFY_FETCH");  // env only, off by default
+  bc.step_timers = xenithium::util::env_flag("XEN_STEP_TIMERS");
   // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): the closing string is encoded once here, with the
   // checkpoint's own tokenizer, so the engine injects tokens the model was trained on. Without either the closing
   // string's tokens or the block's own end token there is nothing to inject, and the engine leaves every request alone.

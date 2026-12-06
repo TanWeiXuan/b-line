@@ -173,7 +173,20 @@ class StepModelAdapter final : public core::StepModel {
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
   int cand_tiles() const override { return HeadCands::max_tiles(); }
-  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
+  int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override {
+    const int n = m_.take_fetched_cands(rows, T, ids, vals);  // XEN_VERIFY_FETCH: queued behind the verify
+    return n >= 0 ? n : m_.logits_cands(rows, T, ids, vals);
+  }
+  void fetch_after_verify(int T) override { m_.arm_fetch(std::max(0, T)); }
+  HostTimes host_times() const override {  // XEN_STEP_TIMERS
+    const StepTimes &t = m_.times();
+    HostTimes h;
+    h.ok = true;
+    h.verify_prep = t.prep, h.verify_submit = t.submit, h.verify_ple = t.ple_read;
+    h.verify_wait = t.ple_before ? t.wait : std::max(0.0, t.wait - t.ple_read);
+    h.pass = m_.draft_ms(), h.pass_wait = m_.draft_wait_ms();
+    return h;
+  }
   // The shared KV pool (ModelOptions::kv_pool_tokens); 0 with the fixed per-slot layout.
   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }

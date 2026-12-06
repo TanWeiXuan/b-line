@@ -953,6 +953,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       throw std::invalid_argument("dflash: pass slot / positions");
   const size_t C = cards_.size();
   const int rb = ns * block_rows;
+  wait_ms_ = 0;
   if (opt_.ctx_defer > 0) {  // the deferred context
     if (block_rows == 0) {   // context only: stash the rows, no pass
       const auto t0 = std::chrono::steady_clock::now();
@@ -1040,7 +1041,9 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
     par_ = it->second.end_par;
   }
+  const auto tw = std::chrono::steady_clock::now();
   for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
+  wait_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment

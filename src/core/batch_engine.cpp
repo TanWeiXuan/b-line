@@ -578,9 +578,25 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
     host |= r.host;
   }
+  // XEN_STEP_TIMERS: the step's host timeline (ms), summed per class and printed per kStepTimerSteps steps
+  const bool timers = cfg_.step_timers;
+  // XEN_VERIFY_FETCH: the verify queues its picks and candidates (the T the code below asks for) behind the
+  // step graph, one host wait instead of three
+  if (cfg_.verify_fetch) {
+    int T = 0;
+    if (host) {
+      std::vector<const Req *> hr;
+      for (int k = 0; k < N; ++k) hr.push_back(active_[dec[static_cast<size_t>(k)]].get());
+      T = cands_for(hr);
+    }
+    m_.fetch_after_verify(T);
+  }
+  const auto t_v0 = timers ? clock::now() : t_step;
   m_.verify(segs);
+  const auto t_v1 = timers ? clock::now() : t_step;
   std::vector<int32_t> dev(static_cast<size_t>(rows));
   m_.picks(rows, dev.data());
+  const auto t_pk = timers ? clock::now() : t_step;
   // when every host request reads only its top_k, each row's candidates (both cards' top T tiles) instead of the
   // whole rows; cn = candidates per row, 0 = full rows in logits_
   int cn = 0;
@@ -602,6 +618,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     }
     if (any_dlp) device_lps(lr, dev.data(), dlp);
   }
+  const auto t_cd = timers ? clock::now() : t_step;
   const auto V = static_cast<size_t>(m_.vocab());
   // every verify row of a sampled request is prepared at once (its kept set, as if the drafts before it were
   // accepted: the only case in which the chain below reads it) instead of one row after the other; the draws stay
@@ -764,6 +781,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     for (int k = 0; k < N; ++k)
       for (const LpLater &x : lp_later[static_cast<size_t>(k)]) evs[static_cast<size_t>(k)].logprobs[x.at] = std::move(lps[x.row]);
   }
+  const auto t_smp = timers ? clock::now() : t_step;
   // the drafts a segment's rows confirmed (a chain: the leading drafts equal to the tokens emitted at their rows;
   // a tree: the walked rows past the root)
   auto confirmed = [&](int k) {
@@ -936,6 +954,52 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     }
   }
   ++spec_steps_;
+  if (timers) {
+    const auto t_end = clock::now();
+    auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    StepTimerSums one;
+    one.steps = 1;
+    // the loop's own work between two speculative steps (a prefill call in between counts too: steps after a gap over
+    // 50 ms are left out of the gap)
+    const double g = st_prev_end_ == clock::time_point{} ? -1.0 : ms(st_prev_end_, t_step);
+    one.gap = g >= 0 && g < 50.0 ? g : 0.0;
+    one.layout = ms(t_step, t_v0);
+    one.verify = ms(t_v0, t_v1);
+    one.picks = ms(t_v1, t_pk);
+    one.cands = ms(t_pk, t_cd);
+    one.sample = ms(t_cd, t_smp);
+    one.publish = ms(t_smp, t_acc0);
+    one.accept = ms(t_acc0, t_acc1);
+    one.tail = ms(t_acc1, t_end);
+    one.total = ms(t_step, t_end) + one.gap;
+    one.rows = rows;
+    const StepModel::HostTimes h = m_.host_times();
+    if (h.ok) {
+      one.v_prep = h.verify_prep, one.v_submit = h.verify_submit, one.v_ple = h.verify_ple, one.v_wait = h.verify_wait;
+      one.pass = h.pass, one.pass_wait = h.pass_wait;
+    }
+    if (!recorded) step_timers_add(N == 1 ? 0 : 1, one);  // a step that recorded a graph is not timed
+    st_prev_end_ = t_end;
+  }
+}
+
+void BatchEngine::step_timers_add(int cls, const StepTimerSums &one) {
+  StepTimerSums &a = st_sum_[cls];
+  a.steps += one.steps;
+  a.gap += one.gap, a.layout += one.layout, a.verify += one.verify, a.picks += one.picks, a.cands += one.cands, a.sample += one.sample;
+  a.publish += one.publish, a.accept += one.accept, a.tail += one.tail, a.total += one.total, a.rows += one.rows;
+  a.v_prep += one.v_prep, a.v_submit += one.v_submit, a.v_ple += one.v_ple, a.v_wait += one.v_wait, a.pass += one.pass, a.pass_wait += one.pass_wait;
+  if (a.steps < kStepTimerSteps) return;
+  const double n = a.steps;
+  // host = the step's wall time minus the two waits for the cards (the verify's after its PLE rows, the pass's)
+  const double host = (a.total - a.v_wait - a.pass_wait) / n;
+  std::fprintf(stderr,
+               "step timers (XEN_STEP_TIMERS, %s, %d steps, %.1f rows, ms per step): total %.3f = between steps %.3f + layout %.3f + verify %.3f (prep %.3f, "
+               "submit %.3f, PLE %.3f, wait %.3f) + picks %.3f + cands %.3f + sample %.3f + publish %.3f + accept %.3f (pass %.3f, of it waiting %.3f) + "
+               "tail %.3f; host (total - the two waits) %.3f\n",
+               cls == 0 ? "1 sequence" : "2+ sequences", a.steps, a.rows / n, a.total / n, a.gap / n, a.layout / n, a.verify / n, a.v_prep / n, a.v_submit / n,
+               a.v_ple / n, a.v_wait / n, a.picks / n, a.cands / n, a.sample / n, a.publish / n, a.accept / n, a.pass / n, a.pass_wait / n, a.tail / n, host);
+  a = StepTimerSums{};
 }
 
 // Position j's acceptance given j - 1 accepted, per request (recent steps) and over every request

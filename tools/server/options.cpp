@@ -348,7 +348,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
-      {"--step-rows", "0|8|16|32|64", i32(o.step_rows)},
+      {"--step-rows", "0|8|16|32|64|128", i32(o.step_rows)},
       {"--seg-rows", "8|16", i32(o.seg_rows)},
       {"--draft-depths", "D1,D2,..", str(o.draft_depths)},
       {"--drafter-wide", "N", i32(o.drafter_wide)},
@@ -450,10 +450,10 @@ int validate(const serve::Options &o) {
     // 0 = the model's default (qwen35 32; qwen38 16, 64 on four cards); the checks below take qwen35's 32 (qwen38 reads no
     // seg rows or draft depths)
     const int step = o.step_rows_or(32);
-    // 64 (qwen38 on four cards: the model refuses it elsewhere)
-    if ((o.step_rows != 0 && o.step_rows != 8 && o.step_rows != 16 && o.step_rows != 32 && o.step_rows != 64) || (o.seg_rows != 8 && o.seg_rows != 16) ||
-        o.seg_rows > step)
-      return bad("--step-rows takes 0 (the model's default), 8, 16, 32 or 64, --seg-rows 8 or 16 (--seg-rows <= --step-rows)");
+    // 64 / 128 (qwen38 on four cards: the model refuses them elsewhere)
+    if ((o.step_rows != 0 && o.step_rows != 8 && o.step_rows != 16 && o.step_rows != 32 && o.step_rows != 64 && o.step_rows != 128) ||
+        (o.seg_rows != 8 && o.seg_rows != 16) || o.seg_rows > step)
+      return bad("--step-rows takes 0 (the model's default), 8, 16, 32, 64 or 128, --seg-rows 8 or 16 (--seg-rows <= --step-rows)");
     if (o.step_rows == 8 && o.slots > 8) return bad("--step-rows 8 holds at most 8 sequences a step: --slots 1..8");
     if (!serve::parse_draft_depths(o.draft_depths, dd)) return bad("--draft-depths takes up to 16 comma-separated drafts per sequence, each 0..15 (\"15,7,4,3\")");
     for (size_t i = 0; i < dd.size(); ++i) {
@@ -586,6 +586,15 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
     if (!given("--drafter-feat-shift"))
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_SHIFT")) o.drafter_feat_shift = bit(v);
+    // XEN_STEP_ROWS when --step-rows was not passed on the command line (CLI wins, including --step-rows 0).
+    // Raw getenv so "0" stays valid and non-integers / out-of-set values are refused cleanly by validate().
+    if (!given("--step-rows")) {
+      if (const char *v = std::getenv("XEN_STEP_ROWS"); v && v[0] != '\0') {
+        char *end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        o.step_rows = (end != v && *end == '\0' && n >= 0 && n <= 1024) ? static_cast<int>(n) : -1;
+      }
+    }
     // q38-sec: the markup guard the same way (on unless --markup-guard 0 or XEN_MARKUP_GUARD=0; unset or empty = on).
     // Raw getenv: env_value() reads "0" as unset, and "0" is this switch's off.
     if (o.markup_guard < 0) {

@@ -374,14 +374,15 @@ const char *brief_of(std::string_view key) {
        "The most rows one decode step runs over all streams. A row is one token being checked.\n"
        "\n"
        "`0`  the default: the model's. 32 on qwen35. qwen38: 64 on four cards, 16 on one or two\n"
+       "`128`  qwen38 on four cards only (opt-in): 16 and more streams use 128-row steps so speculative decoding stays on up to 64 streams\n"
        "`64`  qwen38 on four cards only: 9 and more streams guess deeper in one 64-row step\n"
        "`32`  6-16 streams guess deeper in one wider step\n"
        "`16`  narrow steps\n"
        "`8`  every step on the 8-row kernels; needs `XEN_SLOTS` 8 or fewer\n"
        "\n"
-       "Gives (wider): + tokens per second in all from about 6 streams. Few streams run the narrow steps either way.\n"
-       "Takes (wider): - VRAM for the step's buffers (`64`: about 0.4 GiB more per card, so a slightly smaller KV pool).\n"
-       "qwen38 on four cards: 1-5 streams run the 16-row steps, 6-8 streams the 32-row ones, 9 and more the 64-row ones.\n"
+       "Gives (wider): + tokens per second in all from about 6 streams (`128` keeps speculative decoding active at 64 streams and lets 16 streams draft deeper). Few streams run the narrow steps either way.\n"
+       "Takes (wider): - VRAM for the step's buffers (`64`: about 0.4 GiB more per card; `128`: extra per-card step buffers printed at start, slightly smaller KV pool).\n"
+       "qwen38 on four cards: 1-5 streams run the 16-row steps, 6-8 streams the 32-row ones, 9-15 the 64-row ones, and 16 and more 64 rows (or 128 rows when `128` is set).\n"
        "Tip: `32` on four cards gives the KV pool that memory back; 9 and more streams then decode slower.\n"
        "Output: the same.\n"
        "Note: llama and flint always run 8."},
@@ -1765,9 +1766,9 @@ std::vector<Spec> schema() {
   {
     auto &s = add("XEN_STEP_ROWS", "Step rows (all sequences)", spec, Kind::Choice);
     s.scope = Scope::Qwen35;
-    s.choices = {"0", "32", "16", "8", "64"};  // 32 0 = the model's 64
+    s.choices = {"0", "32", "16", "8", "64", "128"};  // 0 = the model's; 64 / 128 = qwen38 TP4
     s.names = {{"0", "the model's (qwen35 32; qwen38 16, 64 on four cards)"}, {"32", "32 (8 for llama / flint)"}, {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"},
-               {"64", "64 (qwen38, four cards)"}};
+               {"64", "64 (qwen38, four cards)"}, {"128", "128 (qwen38, four cards, opt-in)"}};
   }
   {
     auto &s = add("XEN_SEG_ROWS", "Rows per sequence", spec, Kind::Choice);
@@ -3504,10 +3505,12 @@ std::vector<Issue> validate(const Catalog &cat, const Values &vals, std::string_
   if (arch == "qwen38") {  // Qwen38's step rows (as tools/server checks them)
     int64_t slots = 0;
     if (get("XEN_STEP_ROWS") == "8" && parse_int(get("XEN_SLOTS"), slots) && slots > 8) out.push_back({"XEN_STEP_ROWS", "8-row steps hold at most 8 streams: XEN_SLOTS 1..8", true});
-    if (get("XEN_STEP_ROWS") == "64" && get("XEN_Q38_TP") != "4") out.push_back({"XEN_STEP_ROWS", "64-row steps need four cards: XEN_Q38_TP 4", true});
+    if ((get("XEN_STEP_ROWS") == "64" || get("XEN_STEP_ROWS") == "128") && get("XEN_Q38_TP") != "4")
+      out.push_back({"XEN_STEP_ROWS", get("XEN_STEP_ROWS") + "-row steps need four cards: XEN_Q38_TP 4", true});
     if (parse_int(get("XEN_SLOTS"), slots) && slots > 16 && get("XEN_Q38_TP") != "4") out.push_back({"XEN_SLOTS", "more than 16 slots need four cards: XEN_Q38_TP 4", true});
   }
-  if (arch != "qwen38" && get("XEN_STEP_ROWS") == "64") out.push_back({"XEN_STEP_ROWS", "64-row steps run on qwen38 only (four cards)", true});
+  if (arch != "qwen38" && (get("XEN_STEP_ROWS") == "64" || get("XEN_STEP_ROWS") == "128"))
+    out.push_back({"XEN_STEP_ROWS", get("XEN_STEP_ROWS") + "-row steps run on qwen38 only (four cards)", true});
   if (arch == "qwen35" || arch == "flint") {  // The step rows (as tools/server checks them); flint 8
     const int step = get("XEN_STEP_ROWS") == "8" || arch == "flint" ? 8 : get("XEN_STEP_ROWS") == "16" ? 16 : 32,  // 0 / unset = 32 (the server's)
               seg = arch == "flint" ? 8 : get("XEN_SEG_ROWS") == "8" ? 8 : 16;  // Unset = 16

@@ -118,7 +118,8 @@ struct Options {
   // ModelOptions::dflash_feat_tap)
   int drafter_feat_tap = 0;
   // qwen35 step rows:
-  // step_rows: a step's rows in all, 8, 16 or 32 (llama / flint run 8 at any setting; 8 needs slots <= 8);
+  // step_rows: a step's rows in all, 8, 16, 32, 64 or 128 (64 / 128: qwen38 on four cards only; llama / flint run 8 at
+  // any setting; 8 needs slots <= 8);
   // seg_rows: one sequence's verify, 8 or 16 (16 = the default: a drafter trained on a 16-token block, DSpine b16;
   // the GDN's pending logs hold 16 rows per slot: more VRAM per slot; 8 = a drafter trained on an 8-token block,
   // DFlash 2; llama / flint run 8 at any setting);
@@ -126,8 +127,8 @@ struct Options {
   // entries and "" keep the default table 7,7,4,3,1,1,1,1,0..); each <= seg_rows - 1, n x (depth + 1) <= step_rows;
   // drafter_wide: with seg_rows 16, one stream drafts 15 (a 16-row tree of drafter_tree_wide nodes, or a chain without
   // trees) after a verify that accepted this many drafts or more, else the table's pick (0 = the table only).
-  // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count);
-  // step_rows_or(d) reads it
+  // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count; 128 is
+  // opt-in via --step-rows 128 / XEN_STEP_ROWS=128); step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }
   int seg_rows = 16;  // llama / flint run 8 at any setting

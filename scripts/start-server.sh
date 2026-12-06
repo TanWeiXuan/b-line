@@ -85,9 +85,13 @@ case "${XEN_P2P_MODE:-}" in
   ""|peer|host|topo) ;;
   *) echo "start-server: XEN_P2P_MODE=${XEN_P2P_MODE}: use peer (the default, also when empty), host or topo" >&2; exit 1 ;;
 esac
-if [[ -n "${XEN_SPIN_BACKOFF:-}" ]] && ! [[ "${XEN_SPIN_BACKOFF}" =~ ^[0-9]+$ ]]; then
-  echo "start-server: XEN_SPIN_BACKOFF=${XEN_SPIN_BACKOFF}: integer GT cycles in 0..1000000" >&2
-  exit 1
+if [[ -n "${XEN_SPIN_BACKOFF:-}" ]]; then
+  _sb="${XEN_SPIN_BACKOFF#"${XEN_SPIN_BACKOFF%%[!0]*}"}"
+  if ! [[ "${XEN_SPIN_BACKOFF}" =~ ^[0-9]+$ ]] || (( ${#_sb} > 7 )) || (( ${_sb:-0} > 1000000 )); then
+    echo "start-server: XEN_SPIN_BACKOFF=${XEN_SPIN_BACKOFF}: integer GT cycles in 0..1000000" >&2
+    exit 1
+  fi
+  unset _sb
 fi
 for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY; do
   case "${!_k:-}" in

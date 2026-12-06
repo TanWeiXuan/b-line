@@ -522,6 +522,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
       use[c].count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
       use[c].host_staged = staged;
       use[c].spin_backoff = f.spin_backoff();
+      use[c].fused_wait = staged && f.host_tuning().flag_wait;
     }
   }
   for (int c = 0; c < kC; ++c) {
@@ -564,6 +565,10 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     if (copy) {
       w.copy.flags = sum_flags[c];
       for (int d = 0; d < kC; ++d) w.copy.recv[static_cast<size_t>(d)] = recv[d];
+      if (staged) {
+        w.copy.min_rows = xenithium::util::owner_sum_copy_min_rows(true, f.host_tuning().small_mail);
+        w.copy.batch_copy = f.host_tuning().batch_copy;
+      }
     }
     return w;
   };
@@ -575,7 +580,10 @@ static void test_owner(const xenithium::l0::Loader &loader) {
     if (copy) {
       s.copy.flags = share_flags[c];
       for (int d = 0; d < kC; ++d) s.copy.buf[static_cast<size_t>(d)] = out[d];
-      if (staged) s.copy.host_stage = share_stage, s.copy.host_n_max = kNMax;
+      if (staged) {
+        s.copy.host_stage = share_stage, s.copy.host_n_max = kNMax;
+        s.copy.min_rows = xenithium::util::owner_share_copy_min_rows(true, f.host_tuning().small_mail);
+      }
     }
     return s;
   };
@@ -831,6 +839,7 @@ static void test_peer_vs_host_cards(const xenithium::l0::Loader &loader, int C) 
             use[c].count = static_cast<uint32_t *>(alloc_dev(c, k::kOwnerCopyCountBytes, true));
             use[c].host_staged = staged;
             use[c].spin_backoff = f.spin_backoff();
+            use[c].fused_wait = staged && f.host_tuning().flag_wait;
           }
         }
         for (int c = 0; c < C; ++c) {
@@ -909,6 +918,10 @@ static void test_peer_vs_host_cards(const xenithium::l0::Loader &loader, int C) 
       w.owner = sum_mail, w.owner.card = c;
       w.copy.flags = sum_fl[c];
       for (int d = 0; d < C; ++d) w.copy.recv[static_cast<size_t>(d)] = own_recv[d];
+      if (f.host_staged()) {
+        w.copy.min_rows = xenithium::util::owner_sum_copy_min_rows(true, f.host_tuning().small_mail);
+        w.copy.batch_copy = f.host_tuning().batch_copy;
+      }
       return w;
     }
     k::OwnerShare own_share(int c) const {
@@ -916,7 +929,10 @@ static void test_peer_vs_host_cards(const xenithium::l0::Loader &loader, int C) 
       s.mail = share_mail, s.mail.card = c, s.error = err[c], s.spin_backoff = f.spin_backoff();
       s.copy.flags = share_fl[c];
       for (int d = 0; d < C; ++d) s.copy.buf[static_cast<size_t>(d)] = out[d];
-      if (f.host_staged()) s.copy.host_stage = own_share_stage, s.copy.host_n_max = kNMax;
+      if (f.host_staged()) {
+        s.copy.host_stage = own_share_stage, s.copy.host_n_max = kNMax;
+        s.copy.min_rows = xenithium::util::owner_share_copy_min_rows(true, f.host_tuning().small_mail);
+      }
       return s;
     }
   };

@@ -665,6 +665,176 @@ void test_cpu_hybrid_routing_and_bit_exact() {
   pass("CPU simulation: hybrid WireQuad, OwnerMail, OwnerSumCopy & OwnerShare (0 cross-RC GPU accesses, 0 bit mismatches)");
 }
 
+void test_owner_boxes_xor_routing() {
+  // Mirror mail::OwnerBoxes flat host-resolved scalar layout (own, partner, cross0, cross1, own_pair, card)
+  // across both plain (pair_inbox == nullptr: host/peer) and hybrid (pair_inbox != nullptr) modes.
+  struct SimOwnerBoxes {
+    uint32_t *own = nullptr;
+    uint32_t *partner = nullptr;
+    uint32_t *cross0 = nullptr;
+    uint32_t *cross1 = nullptr;
+    uint32_t *own_pair = nullptr;
+    int card = 0;
+  };
+  static_assert(sizeof(SimOwnerBoxes) <= 48, "OwnerBoxes flat scalar layout stays <= 48 B");
+
+  constexpr int kC = 4, kCols = 64, kMaxR = 64, kOwnMax = 16;
+  constexpr uint32_t kEmpty = 0xFFFFFFFFu;
+  auto own_lo = [](int c, int rows) { return rows * c / kC; };
+  auto owner_of = [](int r, int rows) { return (kC * r + kC - 1) / rows; };
+  auto sum_at = [](int parity, int src, int own_row, int n) -> size_t {
+    return ((static_cast<size_t>(parity) * kC + static_cast<size_t>(src)) * kOwnMax + static_cast<size_t>(own_row)) * static_cast<size_t>(n);
+  };
+  auto sum_pair_at = [](int parity, int own_row, int n) -> size_t {
+    return (static_cast<size_t>(parity) * kOwnMax + static_cast<size_t>(own_row)) * static_cast<size_t>(n);
+  };
+
+  auto resolve = [&](int card, std::array<uint32_t *, kC> inbox, std::array<uint32_t *, kC> pair_inbox) {
+    SimOwnerBoxes b;
+    b.card = card;
+    const size_t c = static_cast<size_t>(card);
+    const bool pair = pair_inbox[c] != nullptr && pair_inbox[c ^ 1] != nullptr;
+    b.own = inbox[c];
+    b.partner = pair ? pair_inbox[c ^ 1] : inbox[c ^ 1];
+    b.cross0 = inbox[c ^ 2];
+    b.cross1 = inbox[c ^ 3];
+    b.own_pair = pair ? pair_inbox[c] : nullptr;
+    return b;
+  };
+
+  int mismatches = 0, collisions = 0;
+  for (const bool hybrid : {false, true}) {
+    std::array<std::vector<uint32_t>, kC> sum_in, sum_pin, sh_in, sh_pin;
+    std::array<uint32_t *, kC> sum_ptr{}, sum_pptr{}, sh_ptr{}, sh_pptr{};
+    for (int c = 0; c < kC; ++c) {
+      sum_in[c].assign(2ull * kC * kOwnMax * kCols, kEmpty);
+      sum_pin[c].assign(2ull * kOwnMax * kCols, kEmpty);
+      sh_in[c].assign(2ull * kMaxR * (kCols / 2), kEmpty);
+      sh_pin[c].assign(2ull * kOwnMax * (kCols / 2), kEmpty);
+      sum_ptr[c] = sum_in[c].data();
+      sh_ptr[c] = sh_in[c].data();
+      if (hybrid) {
+        sum_pptr[c] = sum_pin[c].data();
+        sh_pptr[c] = sh_pin[c].data();
+      }
+    }
+    std::array<SimOwnerBoxes, kC> sum_b{}, sh_b{};
+    for (int c = 0; c < kC; ++c) {
+      sum_b[c] = resolve(c, sum_ptr, sum_pptr);
+      sh_b[c] = resolve(c, sh_ptr, sh_pptr);
+    }
+
+    for (const int rows : {4, 5, 6, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 64}) {
+      for (int parity = 0; parity < 2; ++parity) {
+        std::array<std::vector<float>, kC> part;
+        std::array<std::vector<uint16_t>, kC> out;
+        for (int c = 0; c < kC; ++c) {
+          part[c].resize(static_cast<size_t>(rows) * kCols);
+          out[c].assign(static_cast<size_t>(rows) * kCols, 0x1234u);
+          for (int r = 0; r < rows; ++r)
+            for (int col = 0; col < kCols; ++col) {
+              const uint32_t h = static_cast<uint32_t>((c + 3) * 2654435761u ^ (r + 11) * 2246822519u ^ (col + 7) * 3266489917u ^ (parity * 668265263u));
+              part[c][static_cast<size_t>(r) * kCols + col] = (static_cast<float>(static_cast<int32_t>(h >> 8)) / 8388608.f) * 0.5f;
+            }
+        }
+        // OwnerSum send phase (matches mail::owner_sum)
+        for (int c = 0; c < kC; ++c) {
+          const SimOwnerBoxes &b = sum_b[c];
+          for (int r = 0; r < rows; ++r) {
+            const int owner = owner_of(r, rows), own_row = r - own_lo(owner, rows);
+            const int rel = owner ^ b.card;
+            if (rel == 0) continue;
+            const bool to_pair = (rel == 1 && b.own_pair != nullptr);
+            uint32_t *dst_base = (rel == 1) ? b.partner : ((rel == 2) ? b.cross0 : b.cross1);
+            const size_t off = to_pair ? sum_pair_at(parity, own_row, kCols) : sum_at(parity, b.card, own_row, kCols);
+            for (int col = 0; col < kCols; ++col) {
+              if (dst_base[off + col] != kEmpty) ++collisions;
+              uint32_t bits = 0;
+              std::memcpy(&bits, &part[c][static_cast<size_t>(r) * kCols + col], 4);
+              dst_base[off + col] = bits;
+            }
+          }
+        }
+        // OwnerSum take phase + clear to kEmpty
+        for (int c = 0; c < kC; ++c) {
+          const SimOwnerBoxes &b = sum_b[c];
+          for (int r = 0; r < rows; ++r) {
+            const int owner = owner_of(r, rows), own_row = r - own_lo(owner, rows);
+            if (owner != b.card) continue;
+            for (int col = 0; col < kCols; ++col) {
+              float p[kC];
+              for (int s = 0; s < kC; ++s) {
+                if (s == b.card) {
+                  p[s] = part[c][static_cast<size_t>(r) * kCols + col];
+                } else {
+                  const bool from_pair = ((s ^ b.card) == 1 && b.own_pair != nullptr);
+                  uint32_t *src = from_pair ? (b.own_pair + sum_pair_at(parity, own_row, kCols) + col)
+                                            : (b.own + sum_at(parity, s, own_row, kCols) + col);
+                  if (*src == kEmpty) ++collisions;
+                  std::memcpy(&p[s], src, 4);
+                  *src = kEmpty;
+                }
+              }
+              const volatile float p01 = p[0] + p[1], p23 = p[2] + p[3];
+              out[c][static_cast<size_t>(r) * kCols + col] = f32_to_bf16_bits(p01 + p23);
+            }
+          }
+        }
+        // OwnerShare send phase (matches share_rows)
+        constexpr int kRowWords = kCols / 2;
+        for (int c = 0; c < kC; ++c) {
+          const SimOwnerBoxes &b = sh_b[c];
+          for (int r = 0; r < rows; ++r) {
+            const int owner = owner_of(r, rows), own_row = r - own_lo(owner, rows);
+            if (owner != b.card) continue;
+            const size_t slot = (static_cast<size_t>(parity) * kMaxR + static_cast<size_t>(r)) * kRowWords;
+            const size_t pair_slot = (static_cast<size_t>(parity) * kOwnMax + static_cast<size_t>(own_row)) * kRowWords;
+            uint32_t *dsts[3] = {b.partner + (b.own_pair ? pair_slot : slot), b.cross0 + slot, b.cross1 + slot};
+            for (int w = 0; w < kRowWords; ++w) {
+              const uint32_t packed = static_cast<uint32_t>(out[c][static_cast<size_t>(r) * kCols + 2 * w]) |
+                                      (static_cast<uint32_t>(out[c][static_cast<size_t>(r) * kCols + 2 * w + 1]) << 16);
+              for (uint32_t *d : dsts) {
+                if (d[w] != kEmpty) ++collisions;
+                d[w] = packed;
+              }
+            }
+          }
+        }
+        // OwnerShare take phase + clear + bit-exact check against reference
+        for (int c = 0; c < kC; ++c) {
+          const SimOwnerBoxes &b = sh_b[c];
+          for (int r = 0; r < rows; ++r) {
+            const int owner = owner_of(r, rows), own_row = r - own_lo(owner, rows);
+            if (owner == b.card) continue;
+            const size_t slot = (static_cast<size_t>(parity) * kMaxR + static_cast<size_t>(r)) * kRowWords;
+            const size_t pair_slot = (static_cast<size_t>(parity) * kOwnMax + static_cast<size_t>(own_row)) * kRowWords;
+            const bool from_pair = ((owner ^ b.card) == 1 && b.own_pair != nullptr);
+            uint32_t *src = from_pair ? (b.own_pair + pair_slot) : (b.own + slot);
+            for (int w = 0; w < kRowWords; ++w) {
+              if (src[w] == kEmpty) ++collisions;
+              const uint32_t packed = src[w];
+              src[w] = kEmpty;
+              out[c][static_cast<size_t>(r) * kCols + 2 * w] = static_cast<uint16_t>(packed & 0xFFFFu);
+              out[c][static_cast<size_t>(r) * kCols + 2 * w + 1] = static_cast<uint16_t>(packed >> 16);
+            }
+          }
+        }
+        for (int r = 0; r < rows; ++r)
+          for (int col = 0; col < kCols; ++col) {
+            const size_t idx = static_cast<size_t>(r) * kCols + col;
+            const volatile float p01 = part[0][idx] + part[1][idx], p23 = part[2][idx] + part[3][idx];
+            const uint16_t want = f32_to_bf16_bits(p01 + p23);
+            for (int c = 0; c < kC; ++c)
+              if (out[c][idx] != want) ++mismatches;
+          }
+      }
+    }
+  }
+  expect(collisions == 0, "OwnerBoxes XOR routing: 0 slot collisions and 0 missing slots");
+  expect(mismatches == 0, "OwnerBoxes XOR routing: 0 bf16 bit mismatches across plain & hybrid modes, rows 4..64");
+  pass("OwnerBoxes flat-scalar XOR routing & bit-exact simulation (plain + hybrid)");
+}
+
 }  // namespace
 
 int main() {
@@ -678,6 +848,7 @@ int main() {
   test_topo_rc_octo_and_safety();
   test_thresholds_coalescing_and_ranges();
   test_cpu_hybrid_routing_and_bit_exact();
+  test_owner_boxes_xor_routing();
   if (g_failures != 0) {
     std::printf("transport-host: %d failure(s)\n", g_failures);
     return 1;

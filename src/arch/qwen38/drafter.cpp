@@ -160,7 +160,7 @@ void Model::load_mtp(const std::string &dir) {
       return p;
     };
     M->seg_host = static_cast<int32_t *>(pin(static_cast<size_t>(Mtp::kPasses) * k::kMaxSegs * k::kSegRec * 4));
-    M->ids_host = static_cast<int32_t *>(pin(static_cast<size_t>(Head::kRows) * 4));
+    M->ids_host = static_cast<int32_t *>(pin(static_cast<size_t>(buf_rows_) * 4));
     M->noise_pin = static_cast<k::DraftNoiseRec *>(pin(static_cast<size_t>(slots()) * sizeof(k::DraftNoiseRec)));
     M->next_rows = opt_.prefill_chunk + k::kDecodeRows;  // as the chunk buffers: a chunk + a short last slice's padding
     M->next_host = static_cast<int32_t *>(pin(static_cast<size_t>(M->next_rows) * 4));
@@ -246,7 +246,7 @@ void Model::load_mtp(const std::string &dir) {
       if (c == 0) vram += bytes;
       return p;
     };
-    const size_t R = Head::kRows;
+    const size_t R = static_cast<size_t>(buf_rows_);
     for (int i = 0; i < 2; ++i) {
       X.st.res[i] = static_cast<bf16 *>(dev(R * W * 2));
       X.st.lora[i] = static_cast<float *>(dev(R * static_cast<size_t>(head_->lora_ld()) * 4));
@@ -452,7 +452,7 @@ void Model::mtp_pass(int pass, int rows, const std::vector<const bf16 *> &hidden
   const int ns = static_cast<int>(segs.size());
   // seg_rows: rows per segment, or a seg_het word: unequal segments, as the verify it follows
   const bool layout_ok = seg_rows > 0 ? seg_rows * ns == rows : k::seg_rows_ok(rows, seg_rows, k::kSegRec) && k::seg_het_n(seg_rows) == ns;
-  if (pass < 0 || pass >= Mtp::kPasses || rows < 1 || rows > Head::kRows || ns < 1 || ns > k::kMaxSegs || seg_rows == 0 || !layout_ok)
+  if (pass < 0 || pass >= Mtp::kPasses || rows < 1 || rows > buf_rows_ || ns < 1 || ns > k::kMaxSegs || seg_rows == 0 || !layout_ok)
     throw std::invalid_argument("qwen38 mtp: pass / rows / segments out of range");
   // Segment records (rows.hpp): position and slot per segment, device words (outside any graph;
   // the source lives in the Mtp state)
@@ -836,7 +836,7 @@ std::vector<std::vector<int32_t>> Model::draft_chains(const std::vector<int> &ro
   if (rows.size() == 1) return {draft_chain(rows[0], depth)};
   Mtp &M = *mtp_;
   const int n = static_cast<int>(rows.size());
-  if (n < 1 || n > Head::kRows || depth < 1 || depth > Mtp::kPasses || M.p1_seg_rows == 0) throw std::invalid_argument("qwen38 model: draft_chains rows / depth");
+  if (n < 1 || n > buf_rows_ || depth < 1 || depth > Mtp::kPasses || M.p1_seg_rows == 0) throw std::invalid_argument("qwen38 model: draft_chains rows / depth");
   for (int r : rows)
     if (r < 0 || r >= M.last_rows) throw std::invalid_argument("qwen38 model: draft_chains row");
   const int W = hs_.shape.width();
@@ -902,7 +902,7 @@ std::vector<int32_t> Model::draft_picks(int rows) {
 
 void Model::draft_logits(int rows, std::vector<int32_t> &ids, std::vector<float> &vals) {
   if (!mtp_) throw std::logic_error("qwen38 model: no drafter loaded");
-  if (rows < 1 || rows > Head::kRows) throw std::invalid_argument("qwen38 model: draft_logits rows 1..kRows");
+  if (rows < 1 || rows > buf_rows_) throw std::invalid_argument("qwen38 model: draft_logits rows 1.." + std::to_string(buf_rows_));
   Mtp &M = *mtp_;
   const bool sub = M.cards[0].vhead.w || M.cards[0].vhead4.w;
   const int n = sub ? M.sub_n : head_->vocab_per_card();  // columns per card (the pick's row stride)

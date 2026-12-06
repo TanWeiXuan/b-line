@@ -379,7 +379,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       st.seg = cd->seg;
     }
     if (rows_max_ >= k::kGdnMaxRows && !gdn_.layers.empty()) {  // the tree steps' scratch (8- / 16-row verifies)
-      cd->tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(gs) * 4));
+      cd->tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(gs, step_rows_) * 4));
       cd->tree_rows = static_cast<bf16 *>(dev(static_cast<size_t>(rows_cap_) * H * 2));  // every row of a step
     }
     if (!gdn_.layers.empty())  // (arch llama: no GDN layer)

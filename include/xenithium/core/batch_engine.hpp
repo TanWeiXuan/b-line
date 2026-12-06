@@ -712,7 +712,7 @@ class BatchEngine final : public Engine {
   // the next step's depth per going request (their order); expected tokens of a step of r at depth d
   std::vector<int> pick_layout(const std::vector<size_t> &going);
   double expected_tokens(const Req &r, int d) const;
-  static constexpr int kHetRows = 64;  // a layout's rows at most (qwen38's 64-row step)
+  static constexpr int kHetRows = 128;  // a layout's rows at most (qwen38's 64- / 128-row steps)
   // A request drafting in the layout keeps its place unless another's expected tokens lead by this factor: a request
   // that starts drafting reads every context row deferred while it ran plain.
   static constexpr double kLayStick = 1.15;

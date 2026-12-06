@@ -116,9 +116,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // 17-64 slots on four cards (opt-in: more streams in one step)
   if (opt.slots < 1 || opt.slots > (nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16))
     throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16) + " (" + std::to_string(nc_) + " cards)");
-  if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kMaxRows)
-    throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32 or 64");
+  if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
+    throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128");
   step_cap_ = opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32;
+  buf_rows_ = step_buf_rows_for(step_cap_);
   if (step_cap_ > k::kStepRows32 && nc_ != k::kWireCardsMax)
     throw std::invalid_argument("qwen38 model: steps above 32 rows need four cards (their rows run by owner)");
   const size_t NS = static_cast<size_t>(opt.slots);
@@ -200,8 +201,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   dense_->load(ck_, plan, opt.threads);
   ls_.dense_s = dense_->stats().total_s;
-  head_ = std::make_unique<Head>(fab, *dense_, cfg_);
-  cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), Head::kRows);  // before any VRAM fit
+  head_ = std::make_unique<Head>(fab, *dense_, cfg_, buf_rows_);
+  cands_ = std::make_unique<HeadCands>(fab, head_->vocab_per_card(), buf_rows_);  // before any VRAM fit
   hs_ = HcSet::from(*dense_, cfg_, nc_);
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape.down_bf16 = opt.moe_down_bf16;
@@ -228,10 +229,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s: publishing PLE rows before step submit (no GPU PCIe spin-polling on them)\n",
                    util::p2p_mode_name(fab.p2p_mode()));
   }
-  ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
+  ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(buf_rows_) * ps_.shape.emb * 2));
   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
   std::memset(ple_words_, 0, 4096);
-  std::memset(ple_pinned_, 0, static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2);
+  std::memset(ple_pinned_, 0, static_cast<size_t>(buf_rows_) * ps_.shape.emb * 2);
   seg_pin_ = static_cast<int32_t *>(fab.alloc_host(std::max<size_t>(sizeof(seg_words_), 4096)));
   std::memset(seg_pin_, 0, sizeof(seg_words_));
   if (opt.prefill_chunk < 4 || opt.prefill_chunk % 4) throw std::invalid_argument("qwen38 model: prefill_chunk must be a positive multiple of 4");
@@ -284,9 +285,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(ptr);
       return ptr;
     };
-    // Decode buffers hold a step's rows at the largest row shape (rows.hpp: 8;), zeroed so
-    // rows past a step's live rows stay finite.
-    const size_t R8 = static_cast<size_t>(Head::kRows);  // a step's rows (Head::kRows)
+    // Decode buffers hold buf_rows_ rows (64 default; 128 when step_rows_cap == 128), zeroed so rows past a step's
+    // live rows stay finite.
+    const size_t R8 = static_cast<size_t>(buf_rows_);
     const size_t act = R8 * H * 2;
     K.xa = static_cast<bf16 *>(dev(act));
     K.ya = static_cast<bf16 *>(dev(act));
@@ -349,7 +350,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       st.seg = K.seg;
     }
     if (!opt.dflash_dir.empty() && opt.dflash_tree > 0 && !opt.calib)  // the tree verifies' GDN scratch
-      K.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(gsh) * 4));
+      K.tree_S = static_cast<float *>(dev(k::gdn_tree_S_elems(gsh, buf_rows_) * 4));
     // QSA: per full layer, one pool of pages: every slot's pages by the shared table (the identity
     // table of when the pool is fixed: slot s owns pages [s P, s P + P)); the pages themselves come in kv_pool_alloc
     const auto qsh = qs_.shape_of(c);
@@ -360,7 +361,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       k::QsaCache &cc = K.qc[static_cast<size_t>(l)];
       cc.ring = static_cast<bf16 *>(dev(NS * k::kQsaRing * k::kQsaIdxDim * 2));
       if (!opt.dflash_dir.empty() && opt.dflash_tree > 0 && !opt.calib)  // a tree step's per-row compressed keys
-        cc.tkc = static_cast<bf16 *>(dev(static_cast<size_t>(k::kMaxRows) * k::kQsaIdxDim * 2));
+        cc.tkc = static_cast<bf16 *>(dev(static_cast<size_t>(buf_rows_) * k::kQsaIdxDim * 2));
       cc.pages = kv_table_[c];
       cc.max_tokens = static_cast<int>(cap_);
       cc.slot_pages = static_cast<int>(P);
@@ -372,13 +373,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     sc.q = static_cast<bf16 *>(dev(R8 * qsh.attn_hq() * k::kQsaDim * 2));
     sc.iq = static_cast<bf16 *>(dev(R8 * k::kQsaIdxHeads * k::kQsaIdxDim * 2));
     sc.nblk = static_cast<int32_t *>(dev(R8 * 4));
-    sc.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_), Head::kRows) * 4));
+    sc.score = static_cast<uint32_t *>(dev(k::qsa_score_words(static_cast<int>(cap_), buf_rows_) * 4));
     sc.cand_key = static_cast<uint32_t *>(dev(R8 * 16 * 512 * 4));
     sc.cand_id = static_cast<int32_t *>(dev(R8 * 16 * 512 * 4));
     sc.cand_n = static_cast<int32_t *>(dev(R8 * 16 * 4));
     sc.sel = static_cast<int32_t *>(dev(R8 * 512 * 4));
     sc.sel_n = static_cast<int32_t *>(dev(R8 * 4));
-    sc.part = static_cast<float *>(dev(k::qsa_part_floats(qsh, Head::kRows) * 4));
+    sc.part = static_cast<float *>(dev(k::qsa_part_floats(qsh, buf_rows_) * 4));
     sc.attn = static_cast<bf16 *>(dev(R8 * qsh.o_k() * 2));
     sc.partial = static_cast<float *>(dev(R8 * H * 4));
     if (qsh.kv_ways() > 1) {  // the KV split by tokens: the pair's merge states and its mailbox (a region per QSA layer + the MTP layer's)
@@ -866,6 +867,57 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     pf_lanes_max_ = pf_lanes_max_parse([](const char *n) { return util::env_value(n); });
     if (pf_lanes_max_ > 0)
       std::fprintf(stderr, "qwen38 model: XEN_PF_LANES_MAX=%d (TP4 prefill owner-lane cap)\n", pf_lanes_max_);
+  }
+  {  // Exact per-card decode-step VRAM & host-staging accounting (step_vram.hpp), logged at server startup.
+    StepVramSpec sv;
+    sv.cards = nc_;
+    sv.step_rows_cap = step_cap_;
+    sv.context = cap_;
+    sv.layers = L;
+    sv.qsa_layers = static_cast<int>(qs_.layers.size());
+    sv.hidden = H;
+    sv.hc_streams = cfg_.hc;
+    sv.hc_lowrank = cfg_.hc_lowrank;
+    sv.vocab = cfg_.vocab;
+    sv.moe_experts = cfg_.experts;
+    sv.moe_inter = cfg_.moe_inter;
+    sv.moe_topk = cfg_.topk;
+    sv.moe_shared_inter = cfg_.shared_inter;
+    sv.moe_tp = opt.moe_tp;
+    sv.moe_a8 = ms_.shape.a8;
+    sv.qsa_q_heads = cfg_.q_heads;
+    sv.qsa_kv_heads = cfg_.kv_heads;
+    sv.kv_split_tokens = opt.kv_split == k::QsaKvSplit::tokens;
+    sv.gdn_nk = cfg_.lin_k_heads;
+    sv.gdn_nv = cfg_.lin_v_heads;
+    sv.gdn_dk = cfg_.lin_k_dim;
+    sv.gdn_dv = cfg_.lin_v_dim;
+    sv.ple_dim = ps_.shape.emb;
+    sv.ple_kv_n = ps_.shape.kv_n();
+    sv.has_dflash = dflash_ != nullptr;
+    sv.dflash_tree = dflash_ != nullptr && opt.dflash_tree > 0;
+    if (dflash_) {
+      const auto &dc = dflash_->config();
+      sv.dflash_vocab = opt.mtp_vocab;
+      sv.dflash_q_heads = dc.q_heads;
+      sv.dflash_kv_heads = dc.kv_heads;
+      sv.dflash_inter = dc.inter;
+      sv.dflash_target_layers = static_cast<int>(dc.target_layers.size());
+      sv.dflash_window = dc.window;
+      sv.dflash_sel_rank = dc.sel_rank;
+      sv.dflash_conv_taps = dc.conv_taps;
+      sv.dflash_conv_group = dc.conv_group;
+    }
+    sv.has_mtp = mtp_ != nullptr;
+    sv.host_staged = fab.host_staged();
+    sv.pair_direct = fab.pair_direct_peer();
+    sv.moe_route_bytes = sizeof(k::MoeRoute);
+    ls_.step_vram = compute_step_vram(sv);
+    StepVramSpec sv64 = sv;
+    sv64.step_rows_cap = k::kStepRows64;
+    ls_.step_vram_64 = compute_step_vram(sv64);
+    ls_.host_staged = sv.host_staged;
+    ls_.pair_direct = sv.pair_direct;
   }
   // ----: the prefix cache's device buffers (a staging buffer of one snapshot, the fork's page pairs) before
   // the placement; the pinned host buffers come on first use ----
@@ -1522,7 +1574,7 @@ void Model::kv_pool_alloc(int pool_pages) {
     };
     auto pages = [&](k::QsaCache &cc, const k::QsaShape &s, std::vector<void *> &mem) {
       // the KV split by tokens with draft trees: the tree step area's rows past the pool's (QsaCache::tree_row0)
-      const size_t area = s.kv_ways() > 1 && cc.tkc ? static_cast<size_t>(k::kQsaTreeAreaRows) * s.hkv() : 0;
+      const size_t area = s.kv_ways() > 1 && cc.tkc ? static_cast<size_t>(buf_rows_) * s.hkv() : 0;
       cc.k = static_cast<uint8_t *>(dev(PP * k::qsa_page_kv_bytes(s) + area * k::kQsaDim * s.kv_elem(), mem));
       cc.v = static_cast<uint8_t *>(dev(PP * k::qsa_page_v_bytes(s) + area * s.v_row_bytes(), mem));
       cc.ks = static_cast<float *>(dev((PP * k::qsa_page_scale_floats(s) + area) * 4, mem));
@@ -1826,9 +1878,9 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // XEN_VERIFY_FETCH: the picks (and the candidates) queued behind the step graph, after the PLE rows are out (a
   // device-to-host copy may hold this thread until its queue drains: the cards must not wait on the host then); the
   // wait below covers them (head_->wait() drains every card's compute queue).
-  if (fetch_T >= 0 && rows <= k::kPickMaxRows) {
+  if (fetch_T >= 0 && rows <= buf_rows_ && rows <= k::kPickMaxRows) {
     if (!fetch_tok_) fetch_tok_ = static_cast<int32_t *>(fab_.alloc_host(std::max<size_t>(static_cast<size_t>(k::kPickMaxRows) * 4, 4096)));
-    if (fetch_T > HeadCands::max_tiles() || rows > Head::kRows) fetch_T = 0;  // (logits_cands' own limits: the caller reads them as before)
+    if (fetch_T > HeadCands::max_tiles() || rows > buf_rows_) fetch_T = 0;  // (logits_cands' own limits: the caller reads them as before)
     if (fetch_T > 0) cands_->submit(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, fetch_T);
     fetched_.tok = fab_.compute(0).memcpy(fetch_tok_, head_->card(0).tokens, static_cast<size_t>(rows) * 4);
     fetched_.rows = rows;
@@ -2043,7 +2095,7 @@ void Model::dec_owner_init() {
     Card &K = *cards_[static_cast<size_t>(c)];
     K.own.pw.copy = attn_copy[static_cast<size_t>(c)];
     K.own.mw.copy = moe_copy[static_cast<size_t>(c)];
-    K.msc.acc = static_cast<float *>(zeroed(c, static_cast<size_t>(k::kMoeRows) * H * sizeof(float)));
+    K.msc.acc = static_cast<float *>(zeroed(c, static_cast<size_t>(buf_rows_) * H * sizeof(float)));
   }
   // Every buffer the peers' copies land in, mapped on them now: a step's first copy into an unmapped one stalls until
   // the owner's wait times out (Fabric::ready_for_peer_copies).
@@ -2751,8 +2803,8 @@ int Model::take_fetched_cands(int rows, int T, std::vector<int32_t> &ids, std::v
 void Model::logits(int rows, std::vector<float> &out) {
   // pinned host buffers and a vectorised rounding pass
   const int V = head_->vocab_per_card();
-  if (rows < 0 || rows > Head::kRows) throw std::invalid_argument("model logits: rows 0..kRows");
-  const size_t n = static_cast<size_t>(rows) * V, per = static_cast<size_t>(Head::kRows) * V;
+  if (rows < 0 || rows > buf_rows_) throw std::invalid_argument("model logits: rows 0.." + std::to_string(buf_rows_));
+  const size_t n = static_cast<size_t>(rows) * V, per = static_cast<size_t>(buf_rows_) * V;
   if (!lg_host_) lg_host_ = static_cast<float *>(fab_.alloc_host(static_cast<size_t>(nc_) * per * 4));
   sycl::event ev[kMaxCards];
   for (int c = 0; c < nc_; ++c) ev[c] = fab_.compute(c).memcpy(lg_host_ + c * per, head_->card(c).logits, n * 4);
@@ -2766,12 +2818,12 @@ void Model::logits(int rows, std::vector<float> &out) {
 }
 
 int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) {
-  if (rows < 1 || rows > Head::kRows) throw std::invalid_argument("model logits_cands: rows 1..kRows");
+  if (rows < 1 || rows > buf_rows_) throw std::invalid_argument("model logits_cands: rows 1.." + std::to_string(buf_rows_));
   return cands_->run(per_card([&](int c) -> const float * { return head_->card(c).logits; }), rows, T, ids, vals);
 }
 
 void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector<float> &rec, std::vector<float> &xt) {
-  if (rows < 1 || rows > k::kLpMaxRows) throw std::invalid_argument("qwen38 model: logprob rows 1..8");
+  if (rows < 1 || rows > buf_rows_) throw std::invalid_argument("qwen38 model: logprob rows 1.." + std::to_string(buf_rows_));
   const int V = head_->vocab_per_card();
   head_->wait();
   // the targets' logits from their owning cards, rounded to bf16 as the logits are reported
@@ -2804,7 +2856,7 @@ void Model::multi_hidden(int rows, std::vector<uint16_t> &out) {
 }
 
 bool Model::cards_agree() {
-  const size_t nr = static_cast<size_t>(Head::kRows) * hs_.shape.width(), no = static_cast<size_t>(Head::kRows) * cfg_.hidden;
+  const size_t nr = static_cast<size_t>(head_->rows()) * hs_.shape.width(), no = static_cast<size_t>(head_->rows()) * cfg_.hidden;
   std::vector<uint16_t> r[kMaxCards], o[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
     r[c].resize(nr);

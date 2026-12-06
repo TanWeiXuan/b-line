@@ -20,26 +20,36 @@ class StepModelAdapter final : public core::StepModel {
   int max_rows() const override { return step_rows_; }
   // With 32-row steps (XEN_STEP_ROWS 32) a step of fewer than kRows32From sequences keeps the 16-row budget: its drafts
   // per sequence and layouts are the 16-row step's, so it runs the 16-row shape. With 64-row steps (XEN_STEP_ROWS 64,
-  // the four-card default) a step of fewer than kRows64From sequences keeps the 32-row budget and its rule.
+  // the four-card default) a step of fewer than kRows64From sequences keeps the 32-row budget and its rule. With
+  // 128-row steps (XEN_STEP_ROWS 128, opt-in) fewer than kRows128From sequences keep the 64-row budget; 16+ streams use
+  // the 128-row budget (16 streams -> depth 7 instead of 3; 64 streams -> depth 1 instead of plain decode).
   int step_rows_at(int sequences) const override {
     if (step_rows_ <= kernels::kStepRows16) return step_rows_;
     if (sequences < kRows32From) return kernels::kStepRows16;
-    return step_rows_ > kernels::kStepRows32 && sequences < kRows64From ? kernels::kStepRows32 : step_rows_;
+    if (step_rows_ <= kernels::kStepRows32) return step_rows_;
+    if (sequences < kRows64From) return kernels::kStepRows32;
+    if (step_rows_ <= kernels::kStepRows64) return step_rows_;
+    return sequences < kRows128From ? kernels::kStepRows64 : step_rows_;
   }
   // Sequences from which a step takes the 32-row budget (step_rows_at).
   static constexpr int kRows32From = 6;
   // Sequences from which a step takes the 64-row budget (step_rows_at): served, 9 / 10 / 12 streams decode +3 / +3 /
   // +19 % per stream on it, 7 and 8 streams lose (their steps grow by more than their tokens).
   static constexpr int kRows64From = 9;
-  // Rows a decode step may carry: 64 (the 64-row shape, where the model was loaded with ModelOptions::step_rows_cap
-  // 64), 32 (the 32-row shape, `XEN_STEP_ROWS`), 16 (the 16-row shape), 8 or 4. Sets the drafters' depth per request
-  // count below.
+  // Sequences from which a step takes the 128-row budget (step_rows_at): at 16 streams a 128-row budget unlocks
+  // depth-7 (16 x 8 = 128) instead of depth-3 (16 x 4 = 64), and at 64 streams it keeps depth-1 speculative decoding
+  // active (64 x 2 = 128) instead of dropping to plain 1-row decode.
+  static constexpr int kRows128From = 16;
+  // Rows a decode step may carry: 128 (opt-in, where the model was loaded with ModelOptions::step_rows_cap 128), 64
+  // (the four-card default), 32, 16, 8 or 4. Sets the drafters' depth per request count below.
   void set_step_rows(int rows) {
+    const int cap = std::max(kernels::kStepRows32, m_.step_rows_cap());
     step_rows_ = rows <= kernels::kDecodeRows ? kernels::kDecodeRows
                  : rows <= kernels::kStepRows8 ? kernels::kStepRows8
                  : rows <= kernels::kStepRows16 ? kernels::kStepRows16
                  : rows <= kernels::kStepRows32 ? kernels::kStepRows32
-                                                : std::max(kernels::kStepRows32, m_.step_rows_cap());
+                 : rows <= kernels::kStepRows64 ? std::min(kernels::kStepRows64, cap)
+                                                : cap;
   }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
@@ -108,7 +118,7 @@ class StepModelAdapter final : public core::StepModel {
     // past 8 rows the 16-row shape (spec_cost_rows' fit: + kShape16Ms, then kRow16Ms per row); past 16 the 32-row shape
     // (shape32_ms)
     const double verify = 8.9 + 0.9 * a8 + 0.4 * n + (all > 4 ? 0.67 : 0.0) + (all > a8 ? kShape16Ms + kRow16Ms * (std::min(all, 16) - a8) : 0.0) +
-                          shape32_ms(all) + shape64_ms(all);
+                          shape32_ms(all) + shape64_ms(all) + shape128_ms(all);
     if (!m_.mtp_drafts(n))  // one pass (any depth), or the deferred context; + the MTP layer's KV pass
       return verify + (rows > 1 ? kDfPassMs : kDfCtxMs) + (m_.has_drafter() ? pass1_ms(all) : 0.0);
     const double chain = rows > 2 ? (rows - 2) * (kChainMs + kChainSeqMs * (n - 1)) : 0.0;
@@ -142,7 +152,7 @@ class StepModelAdapter final : public core::StepModel {
     if ((!m_.has_dflash() && !m_.has_drafter()) || n < 1 || rows < n) return 0;
     const int r8 = std::min(rows, kernels::kStepRows8);
     const double verify = 8.23 + 1.466 * r8 + 0.383 * n + (rows > 4 ? 0.141 : 0.0) + (rows > r8 ? kShape16Ms + kRow16Ms * (std::min(rows, 16) - r8) : 0.0) +
-                          shape32_ms(rows) + shape64_ms(rows);
+                          shape32_ms(rows) + shape64_ms(rows) + shape128_ms(rows);
     // the drafter of the step (the MTP layer's pass 1 runs drafting or not), + the other one's upkeep
     if (m_.mtp_drafts(n)) return verify + pass1_ms(rows) + (m_.has_dflash() ? kDfCtxMs : 0.0);
     return verify + (drafting ? kDfPassMs : kDfCtxMs) + (m_.has_drafter() ? pass1_ms(rows) : 0.0);
@@ -156,7 +166,11 @@ class StepModelAdapter final : public core::StepModel {
   // Fitted to the probe's 12 x 4 and 16 x 4 steps in the fit's units: past 32 rows a row costs less than the 32-row
   // line's (kRow64Ms < 0), after one step up.
   static constexpr double kShape64Ms = 7.8, kRow64Ms = -0.14;
-  static double shape64_ms(int rows) { return rows > 32 ? kShape64Ms + kRow64Ms * (rows - 32) : 0.0; }
+  static double shape64_ms(int rows) { return rows > 32 ? kShape64Ms + kRow64Ms * (std::min(rows, kernels::kStepRows64) - 32) : 0.0; }
+  // Past 64 rows the 128-row shape (XEN_STEP_ROWS 128): over the 64-row line above, + kShape128Ms and kRow128Ms per row
+  // past 64 (marginal row cost stays positive: 0.514 - 0.25 = 0.264 ms/row, amortising expert reads across 128 rows).
+  static constexpr double kShape128Ms = 5.5, kRow128Ms = -0.25;
+  static double shape128_ms(int rows) { return rows > kernels::kStepRows64 ? kShape128Ms + kRow128Ms * (rows - kernels::kStepRows64) : 0.0; }
   static constexpr double kDfPassMs = 1.6, kDfCtxMs = 0.05;  // a DFlash pass / a deferred context pass
   // For A/B gates (probe serve --two-deep 1): 2 sequences at MTP-3 each in the 8-row shape.
   void set_two_deep(bool on) { two_deep_ = on; }

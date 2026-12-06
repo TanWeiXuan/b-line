@@ -171,7 +171,9 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   hkv_ = cfg_.kv_heads / C;
   ipc_ = cfg_.inter / C;
   fcols_ = static_cast<int>(cfg_.target_layers.size()) * H / C;
-  ring_ = (cfg_.window + 2 * k::kMaxRows + 127) / 128 * 128;  // the window + a block and a verify's rows (no slot read is rewritten in a pass)
+  // The window + a block and a verify segment's rows (<= 16 each; capped at 2 x 64 = 128 tokens past the window so
+  // 128-row step support adds zero extra per-slot ring VRAM while keeping >= window + kMaxRows slack).
+  ring_ = (cfg_.window + 2 * k::kStepRows64 + 127) / 128 * 128;
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
   dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);

@@ -46,6 +46,7 @@
 #include "xenithium/arch/qwen38/ple.hpp"
 #include "xenithium/arch/qwen38/ple_table.hpp"
 #include "xenithium/arch/qwen38/qsa.hpp"
+#include "xenithium/arch/qwen38/step_vram.hpp"
 #include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -142,9 +143,9 @@ struct ModelOptions {
   // before the placement (the experts get what is left). A step may run up to 4 of them at once
   // (step_batch); the drafter keeps a KV per slot.
   int slots = 1;
-  // The most rows a decode step carries, 0 (= 32) | 32 | 64. 64 needs four cards (a step above 32 rows runs by owner:
-  // 16 rows per card) and the W4A16 experts without rotation, and takes ~0.4 GiB more per card (the MoE's per-slot
-  // partials are laid out by this, the drafter's step buffers too).
+  // The most rows a decode step carries, 0 (= 32) | 32 | 64 | 128. Above 32 needs four cards (owner-row steps: 16 rows
+  // per card at 64, 32 rows per card at 128) and the W4A16 experts without rotation. Per-card decode-step VRAM cost
+  // (exact bytes and delta vs 64 rows) is recorded in ModelLoadStats::step_vram and printed at startup.
   int step_rows_cap = 0;
   kernels::QsaKv kv = kernels::QsaKv::i8;  // target KV (int8 + one scale per token and kv head)
   // How the two cards of a kv head (four cards: 2 kv heads) store its KV (kernels/attention/qsa.hpp): heads = both all of
@@ -379,6 +380,10 @@ struct ModelLoadStats {
   double mtp_requant_err = 0;         // drafter experts: rms(g128 - g32) / rms(g32), all weights
   uint64_t mtp_vram = 0;              // drafter bytes per card (dense + experts + KV)
   int mtp_bf16_overrides = 0;         // drafter plan matrices switched int8 -> bf16 (ModelOptions::mtp_bf16_tensors)
+  StepVramBreakdown step_vram{};      // exact per-card decode-step VRAM & host-staging breakdown at this load's step_rows_cap
+  StepVramBreakdown step_vram_64{};   // same configuration at 64 rows (for exact delta vs 64 rows)
+  bool host_staged = false;           // Fabric::host_staged()
+  bool pair_direct = false;           // Fabric::pair_direct_peer()
 };
 
 // Wall-clock pieces of the last step (host side), ms.
@@ -682,6 +687,7 @@ class Model {
   // Rows one sequence's segment of a verify may carry (kGdnRows; 8 with a DFlash drafter).
   int seg_rows_max() const { return seg_rows_max_; }
   int step_rows_cap() const { return step_cap_; }  // rows a step may carry (ModelOptions::step_rows_cap)
+  int buf_rows() const { return buf_rows_; }       // allocated decode buffer rows (64 default; 128 when step_rows_cap == 128)
   // kv_only: only the cache writes of pass 1 (front, attention mixer, the QSA projections + prep; bit for bit the KV
   // the whole pass writes), for a step after which nothing drafts: no picks (draft_chain / draft_picks must not follow
   // it).
@@ -1254,6 +1260,7 @@ class Model {
   double draft_ms_ = 0;
   int seg_rows_max_ = kernels::kGdnRows;
   int step_cap_ = kernels::kStepRows32;  // ModelOptions::step_rows_cap
+  int buf_rows_ = kernels::kStepRows64;  // step_buf_rows_for(step_cap_): 64 unless 128-row steps opted in
   // rows a DFlash pass holds (its block rows, and its context rows): the step's capacity (one 64-row pass for a 64-row
   // step's drafts)
   int pass_rows() const { return step_cap_; }

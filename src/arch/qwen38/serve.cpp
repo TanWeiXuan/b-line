@@ -15,9 +15,11 @@
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
+#include "xenithium/arch/qwen38/step_vram.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/transport.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
@@ -32,11 +34,12 @@ namespace {
 
 constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 trunk runs on oneDNN
 
-// The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards take the 64-row shape: the
-// budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
-// few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
-// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in).
-constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kMaxRows;
+// The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards keep the 64-row shape by
+// default: the budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6,
+// 64 from 9), so few streams keep their narrow steps. 128-row steps are opt-in via --step-rows 128 / XEN_STEP_ROWS=128
+// (four cards only; 16+ streams use 128 rows so speculative decoding stays active at 64 users and hits depth-7 at 16).
+// One and two cards keep 16 (their wider steps are opt-in up to 32).
+constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
 int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
 
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
@@ -57,7 +60,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_of(o) > kernels::kStepRows32 ? kernels::kMaxRows : 0;  // 64-row steps (four cards)
+  const int sr = step_rows_of(o);
+  mo.step_rows_cap = sr > kernels::kStepRows64 ? kernels::kMaxRows : sr > kernels::kStepRows32 ? kernels::kStepRows64 : 0;  // 64 / 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   if (o.kv == "int8-v4h") throw serve::OptionError("--kv int8-v4h: the rotated int8-v4 KV is built for the dense 27B (qwen35); arch qwen38 takes int8|bf16|int8-v4");
@@ -156,12 +160,48 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   constexpr double G = 1073741824.0, kMtpGiB = 0.42;
   constexpr double kDFlashGiB = 0.37;  // the DFlash drafter (no KV pages in the pool)
   const int chunk_rows = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
-  // + the 64-row step's scratch (--step-rows 64: the MoE's per-slot partials at 64 rows)
-  const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) + (step_rows_of(o) > kernels::kStepRows32 ? 0.42 : 0.0);
   serve::Options oo = o;
   oo.hot_rank.clear();  // the ranking does not move the counts
   const ModelOptions mo = model_options(oo, cfg);
   const auto c = Config::parse(cfg);
+  const int sr = step_rows_of(o);
+  double step128_extra_gib = 0.0;
+  if (sr > kernels::kStepRows64) {
+    StepVramSpec sv;
+    sv.cards = o.tp;
+    sv.step_rows_cap = kernels::kMaxRows;
+    sv.context = o.context;
+    sv.layers = c.layers;
+    sv.qsa_layers = c.full_layers();
+    sv.hidden = c.hidden;
+    sv.hc_streams = c.hc;
+    sv.hc_lowrank = c.hc_lowrank;
+    sv.vocab = c.vocab;
+    sv.moe_experts = c.experts;
+    sv.moe_inter = c.moe_inter;
+    sv.moe_topk = c.topk;
+    sv.moe_shared_inter = c.shared_inter;
+    sv.moe_tp = true;
+    sv.qsa_q_heads = c.q_heads;
+    sv.qsa_kv_heads = c.kv_heads;
+    sv.kv_split_tokens = mo.kv_split == kernels::QsaKvSplit::tokens;
+    sv.gdn_nk = c.lin_k_heads;
+    sv.gdn_nv = c.lin_v_heads;
+    sv.gdn_dk = c.lin_k_dim;
+    sv.gdn_dv = c.lin_v_dim;
+    sv.ple_dim = c.ple_dim;
+    sv.has_dflash = !mo.dflash_dir.empty();
+    sv.dflash_tree = !mo.dflash_dir.empty() && mo.dflash_tree > 0;
+    sv.dflash_vocab = mo.mtp_vocab;
+    sv.has_mtp = !mo.mtp_dir.empty();
+    const util::P2pMode pm = util::p2p_mode_from_env();
+    sv.host_staged = pm == util::P2pMode::Host || pm == util::P2pMode::Topo;
+    sv.pair_direct = pm == util::P2pMode::Topo && util::topo_scope_from_env() == util::TopoScope::RootComplex;
+    step128_extra_gib = static_cast<double>(std::max<int64_t>(0, step_vram_delta_vs64(sv))) / G;
+  }
+  // + the 64-row step's scratch (+ exact 128-row step delta when opted in)
+  const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) +
+                             (sr > kernels::kStepRows32 ? 0.42 : 0.0) + step128_extra_gib;
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
@@ -268,7 +308,8 @@ class Backend final : public serve::Backend {
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
-    std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
+    std::fprintf(stderr, "server: steps of up to %d rows (%s)\n", adapter_->max_rows(),
+                 format_step_vram_line(ls.step_vram, ls.step_vram_64, ls.host_staged, ls.pair_direct).c_str());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,

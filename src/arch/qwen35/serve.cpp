@@ -225,6 +225,9 @@ LoraVram lora_vram(const serve::Options &o, const Config &c, int cards, int chun
 std::string plan_of(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) {
   constexpr double G = 1073741824.0;
   const serve::Options o = resolve(opt, arch_id);
+  if (o.step_rows > kernels::kStepRows32)
+    throw serve::OptionError("--step-rows " + std::to_string(o.step_rows) + " is built for qwen38 on four cards (arch " + std::string(arch_id) +
+                             " takes 0, 8, 16 or 32)");
   const bool llama = arch_id == "llama", flint = arch_id == "flint", dense27 = !llama && !flint;
   const int C = cards_of(o);
   if (!dense27 && o.slots > 8) throw serve::OptionError("slots 1..8 (arch " + std::string(arch_id) + ")");  // (the model's check)

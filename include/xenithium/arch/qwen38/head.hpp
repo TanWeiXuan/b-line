@@ -41,10 +41,12 @@ class Head {
     sycl::event embed, norm, down, mix, lm, chunks, pick;  // mix = the mixer's last launch
   };
 
-  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg);
+  Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int rows_cap = kRows);
   Head(const Head &) = delete;
   Head &operator=(const Head &) = delete;
   ~Head();
+
+  int rows() const { return rows_; }
 
   // ids: host array of `rows` token ids for the next embed (written into a pinned host buffer
   // that the embed launches read over PCIe, as the PLE rows: no copy, no wait; call it only while no
@@ -68,7 +70,7 @@ class Head {
   // w: other lm_head weights per card (the same vocab slice; the drafter's int2 draft head); null = lm_head.
   void lm_pick(int rows, const std::vector<const bf16 *> &in, const std::vector<int32_t *> &tokens, const std::vector<float *> &logits,
                const std::vector<kernels::DenseWeights> *w = nullptr);
-  size_t logits_floats() const { return static_cast<size_t>(kRows) * vpc_; }
+  size_t logits_floats() const { return static_cast<size_t>(rows_) * vpc_; }
   // The embedding table card c gathers from (pinned host).
   const bf16 *embed_table(int c) const { return embed_[static_cast<size_t>(c)]; }
   void wait();
@@ -91,6 +93,7 @@ class Head {
  private:
   Fabric &fab_;
   kernels::HcShape hc_;
+  int rows_ = kRows;
   int vpc_ = 0, lora_ld_ = 0;
   std::vector<Card> cards_;
   int32_t *ids_host_ = nullptr;  // the next embed's token ids, pinned host [kPickMaxRows]

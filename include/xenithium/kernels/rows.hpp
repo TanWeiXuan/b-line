@@ -22,21 +22,24 @@ inline constexpr int kDecodeRows = 4;  // one token + 3 MTP drafts: the default 
 // 8-row halves reading the same weight tiles) on 16 rows of x / y; the W4A16 decode GEMM runs 17-32 rows as one launch
 // (four 8-row DPAS chains on each widened call), and qwen38's decode MoE, router, HC up-mix and CPU pool run 32 rows
 // too (four 8-row quarters per item); the kernels that stop at 16 rows (the affine MoE: flint) check kStepRows16.
-// 64: qwen38's decode MoE (eight 8-row blocks: a slot's packed rows in 32-row windows) and the dense GEMM as two
-// 32-row launches; opt-in per model (a step above kStepRows32 rows runs only where a model asks for it); the kernels
-// that stop at 32 rows check kStepRows32.
-inline constexpr int kMaxShape = 64;
+// 64 / 128: qwen38's decode MoE (packed rows in 32-row windows, ranked scratch) and the dense GEMM split in 64-row
+// (two 32-row) launches; opt-in per model (a step above kStepRows32 rows runs only where a model asks for it); the
+// kernels that stop at 32 rows check kStepRows32.
+inline constexpr int kMaxShape = 128;
 // The largest step the kernels' layouts carry (mailboxes, records, per-row scratch) is kMaxRows. An arch's StepModel
-// says what it runs (max_rows): qwen35 32 (`XEN_STEP_ROWS`), qwen38 32 or 64 on request; the archs whose kernels stop
-// at 8 rows (llama / flint: zero-point / affine W4, the flint MoE) keep kStepRows8. An arch that stops at 32 rows sizes
-// and checks by kStepRows32.
+// says what it runs (max_rows): qwen35 32 (`XEN_STEP_ROWS`), qwen38 16 / 32 / 64 (TP4 default) or 128 on request; the
+// archs whose kernels stop at 8 rows (llama / flint: zero-point / affine W4, the flint MoE) keep kStepRows8. An arch
+// that stops at 32 rows sizes and checks by kStepRows32.
 inline constexpr int kStepRows8 = 8;
 inline constexpr int kStepRows16 = 16;  // the 16-row shape (the affine MoE stops here)
-inline constexpr int kStepRows32 = 32;  // the 32-row shape (every kernel but the 64-row ones stops here)
+inline constexpr int kStepRows32 = 32;  // the 32-row shape (every kernel but the 64 / 128-row ones stops here)
+inline constexpr int kStepRows64 = 64;  // the 64-row shape (qwen38 TP4 default)
 inline constexpr int kMaxRows = kMaxShape;
 
 // The kernel shape that runs a step of `rows` live rows (1..kMaxShape).
-constexpr int row_shape(int rows) { return rows <= 4 ? 4 : rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= kStepRows32 ? kStepRows32 : kMaxShape; }
+constexpr int row_shape(int rows) {
+  return rows <= 4 ? 4 : rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= kStepRows32 ? kStepRows32 : rows <= kStepRows64 ? kStepRows64 : kMaxShape;
+}
 
 // Rows [lo, hi) of a step: the part of it one launch runs (a card's own rows: comm/wire.hpp, rows by owner).
 struct RowRange {

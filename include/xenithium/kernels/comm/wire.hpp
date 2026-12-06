@@ -157,13 +157,14 @@ struct PairWire {
 size_t pair_wire_words(int n_max, int cards = 2);
 sycl::event pair_wire_init(sycl::queue &q, int n_max, uint32_t *inbox, int cards = 2);
 
-// part fp32 [rows][n] (rows < `rows` read); out bf16 [rows][n]; rows 1..8. n % 64 == 0, n <= the inbox's n_max.
+// part fp32 [rows][n] (rows < `rows` read); out bf16 [rows][n]; rows 1..kPairRows. n % 64 == 0, n <= the inbox's n_max.
 sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire *wire, int parity,
                         sycl::ext::oneapi::bfloat16 *out);
 
 // Rows by owner (above). The fewest rows an owner launch takes: every card owns at least one.
 inline constexpr int kOwnerMinRows = kWireCardsMax;
-inline constexpr int kOwnerRowsMax = (kPairRows + kWireCardsMax - 1) / kWireCardsMax;  // the most rows one card owns
+inline constexpr int kOwnerRowsMax = (kPairRows + kWireCardsMax - 1) / kWireCardsMax;  // the most rows one card owns (32 at 128-row steps)
+static_assert(kOwnerRowsMax * kWireCardsMax >= kPairRows, "kOwnerRowsMax covers kPairRows");
 // words of one card's inbox for an owner sum of up to n_max columns / for shared rows of up to n_max bf16 values
 size_t owner_sum_words(int n_max);
 size_t owner_share_words(int n_max);

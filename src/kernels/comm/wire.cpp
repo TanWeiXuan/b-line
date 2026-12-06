@@ -1355,7 +1355,8 @@ static_assert(util::kHostSmallMailShareMinRows == kOwnerShareCopyMinRows, "small
 static_assert(util::kHostSmallMailSumMinRows == kOwnerCopyMinRows, "small-mail sum threshold matches peer");
 
 sycl::event owner_share(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerShare &share, int parity) {
-  if (rows < kOwnerMinRows || rows > kM || n < 128 || n % 128) throw std::invalid_argument("owner_share: rows 4..kPairRows (32), n % 128 == 0");
+  if (rows < kOwnerMinRows || rows > kM || n < 128 || n % 128)
+    throw std::invalid_argument("owner_share: rows 4..kPairRows (" + std::to_string(kM) + "), n % 128 == 0");
   if (!share.mail.complete() || !share.error)
     throw std::invalid_argument("owner_share: the mailbox needs its card in 0..3 (got " + std::to_string(share.mail.card) + "), every card's inbox and an error word");
   const int p = parity & 1;
@@ -1371,7 +1372,8 @@ sycl::event owner_share(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerS
 }
 
 sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, const PairWire *wire, int parity, bf16 *out) {
-  if (rows < 1 || rows > kM || n % kCols) throw std::invalid_argument("pair_reduce: rows 1..kPairRows (32), n % 64 == 0");
+  if (rows < 1 || rows > kM || n % kCols)
+    throw std::invalid_argument("pair_reduce: rows 1..kPairRows (" + std::to_string(kM) + "), n % 64 == 0");
   if (!wire) return reduce<false, false, kCols>(q, rows, n, part, PairWire{}, 0, out);
   const int p = parity & 1;
   if (wire->owner.on()) {  // this card's own rows only

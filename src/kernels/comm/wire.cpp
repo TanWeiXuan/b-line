@@ -947,7 +947,7 @@ sycl::event share_rows(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerSh
   return q.parallel_for<OwnerShareK<WORDS>>(sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
     const int r = static_cast<int>(it.get_global_id(0)), w0 = static_cast<int>(it.get_global_id(1)) * WORDS;  // a (row, chunk) grid
     bf16 *at = buf + static_cast<size_t>(r) * n + 2 * w0;
-    const int owner = row_owner(r, rows), partner = boxes.card ^ 1;
+    const int owner = row_owner(r, rows);
     const int own_row = r - rows * owner / kWireCardsMax;
     const size_t slot = (static_cast<size_t>(parity) * kM + r) * row_words + w0;
     const size_t pair_slot = (static_cast<size_t>(parity) * kOwnerRowsMax + own_row) * row_words + w0;
@@ -955,16 +955,13 @@ sycl::event share_rows(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerSh
       esimd::simd<bf16, kVals> mine;
       mine.copy_from(at);
       const esimd::simd<uint32_t, WORDS> words = mail::pack_bf16<kVals>(mine);
-#pragma unroll
-      for (int k = 1; k < kWireCardsMax; ++k) {
-        const int dst_card = (boxes.card + k) % kWireCardsMax;
-        uint32_t *dst = (dst_card == partner && boxes.partner_pair) ? (boxes.partner_pair + pair_slot) : (boxes.of[dst_card] + slot);
-        mail::mail_send_words<WORDS>(dst, words, kPairMailEmpty, mail::kNanPairWord);
-      }
+      mail::mail_send_words<WORDS>(boxes.partner + (boxes.own_pair ? pair_slot : slot), words, kPairMailEmpty, mail::kNanPairWord);
+      mail::mail_send_words<WORDS>(boxes.cross0 + slot, words, kPairMailEmpty, mail::kNanPairWord);
+      mail::mail_send_words<WORDS>(boxes.cross1 + slot, words, kPairMailEmpty, mail::kNanPairWord);
       return;
     }
-    const bool from_pair = (owner == partner && boxes.own_pair != nullptr);
-    uint32_t *src = from_pair ? (boxes.own_pair + pair_slot) : (boxes.of[boxes.card] + slot);
+    const bool from_pair = ((owner ^ boxes.card) == 1 && boxes.own_pair != nullptr);
+    uint32_t *src = from_pair ? (boxes.own_pair + pair_slot) : (boxes.own + slot);
     const esimd::simd<uint32_t, WORDS> got =
         mail::mail_take_words<WORDS>(src, kPairMailEmpty, wait_cycles, error, mail::kNanPairWord, from_pair ? 0u : backoff);
     const esimd::simd<bf16, kVals> theirs = mail::unpack_bf16<kVals>(got);

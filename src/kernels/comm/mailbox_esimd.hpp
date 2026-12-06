@@ -168,26 +168,32 @@ inline esimd::simd<float, N> opaque(esimd::simd<float, N> v, uint32_t zero) SYCL
 }
 
 // ---- a decode step's rows by owner (comm/wire.hpp) --------------------------------------------------------------------
-// Every card's inbox of one use and this card's index, resolved on the host.
-// When OwnerMail::pair_inbox is set (hybrid intra-RC topo), exchanges with partner = card ^ 1 use own_pair / partner_pair
-// in direct intra-RC VRAM (zero backoff) while cross-RC exchanges stay in host-pinned of[].
+// Every inbox one card of a four-card owner exchange touches, resolved on the host into flat scalar pointers (matching
+// QuadPeers: no pointer array inside the kernel argument struct and no runtime array indexing by card or owner on the
+// device, avoiding oneAPI 2026.2 IGC/ESIMD dynamic pointer-array miscompilation).
+// When OwnerMail::pair_inbox is set (hybrid intra-RC topo), partner points directly to pair_inbox[card ^ 1] and
+// own_pair holds pair_inbox[card] (non-null signals compact pair-inbox offsets and 0 backoff for card ^ 1).
 struct OwnerBoxes {
-  uint32_t *of[kWireCardsMax] = {};
-  uint32_t *own_pair = nullptr;      // card's intra-RC pair inbox (local VRAM); null = off
-  uint32_t *partner_pair = nullptr;  // (card ^ 1)'s intra-RC pair inbox (resident on card); null = off
+  uint32_t *own = nullptr;       // inbox[card]
+  uint32_t *partner = nullptr;   // pair_inbox[card ^ 1] when hybrid pair on, else inbox[card ^ 1]
+  uint32_t *cross0 = nullptr;    // inbox[card ^ 2]
+  uint32_t *cross1 = nullptr;    // inbox[card ^ 3]
+  uint32_t *own_pair = nullptr;  // pair_inbox[card] when hybrid pair on; null = off
   int card = 0;
 };
-static_assert(sizeof(OwnerBoxes) <= 64, "OwnerBoxes stays compact for ESIMD kernel argument payload budget");
+static_assert(kWireCardsMax == 4, "OwnerBoxes XOR peer layout assumes four cards");
+static_assert(sizeof(OwnerBoxes) <= 48, "OwnerBoxes stays compact for ESIMD kernel argument payload budget");
 inline OwnerBoxes owner_boxes(const OwnerMail &m) {
   OwnerBoxes b;
-  for (int c = 0; c < kWireCardsMax; ++c) b.of[c] = m.inbox[static_cast<size_t>(c)];
   b.card = m.card;
   if (m.card >= 0 && m.card < kWireCardsMax) {
     const size_t c = static_cast<size_t>(m.card);
-    if (m.pair_inbox[c] && m.pair_inbox[c ^ 1]) {
-      b.own_pair = m.pair_inbox[c];
-      b.partner_pair = m.pair_inbox[c ^ 1];
-    }
+    const bool pair = m.pair_inbox[c] != nullptr && m.pair_inbox[c ^ 1] != nullptr;
+    b.own = m.inbox[c];
+    b.partner = pair ? m.pair_inbox[c ^ 1] : m.inbox[c ^ 1];
+    b.cross0 = m.inbox[c ^ 2];
+    b.cross1 = m.inbox[c ^ 3];
+    b.own_pair = pair ? m.pair_inbox[c] : nullptr;
   }
   return b;
 }
@@ -207,12 +213,12 @@ template <int N>
 inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, int rows, int n, int c0, int parity, uint32_t empty, uint64_t wait_cycles,
                       uint32_t *error, uint32_t zero, uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
   const int owner = row_owner(r, rows), own_row = r - rows * owner / kWireCardsMax;
-  const int partner = b.card ^ 1;
-  if (owner != b.card) {
-    uint32_t *dst = (owner == partner && b.partner_pair)
-                        ? (b.partner_pair + owner_sum_pair_at(parity, own_row, n) + c0)
-                        : (b.of[owner] + owner_sum_at(parity, b.card, own_row, n) + c0);
-    mail_send_words<N>(dst, acc.template bit_cast_view<uint32_t>().read(), empty, kNanWord);
+  const int rel = owner ^ b.card;
+  if (rel != 0) {
+    const bool to_pair = (rel == 1 && b.own_pair != nullptr);
+    uint32_t *dst_base = (rel == 1) ? b.partner : ((rel == 2) ? b.cross0 : b.cross1);
+    const size_t off = to_pair ? owner_sum_pair_at(parity, own_row, n) : owner_sum_at(parity, b.card, own_row, n);
+    mail_send_words<N>(dst_base + off + c0, acc.template bit_cast_view<uint32_t>().read(), empty, kNanWord);
     return false;
   }
   esimd::simd<float, N> p[kWireCardsMax];
@@ -220,11 +226,11 @@ inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, in
   for (int s = 0; s < kWireCardsMax; ++s) {
     if (s == b.card) {
       p[s] = acc;
-    } else if (s == partner && b.own_pair) {
-      esimd::simd<uint32_t, N> got = mail_take_words<N>(b.own_pair + owner_sum_pair_at(parity, own_row, n) + c0, empty, wait_cycles, error, kNanWord, 0u);
-      p[s] = got.template bit_cast_view<float>().read();
     } else {
-      esimd::simd<uint32_t, N> got = mail_take_words<N>(b.of[b.card] + owner_sum_at(parity, s, own_row, n) + c0, empty, wait_cycles, error, kNanWord, spin_backoff);
+      const bool from_pair = ((s ^ b.card) == 1 && b.own_pair != nullptr);
+      uint32_t *src = from_pair ? (b.own_pair + owner_sum_pair_at(parity, own_row, n) + c0)
+                                : (b.own + owner_sum_at(parity, s, own_row, n) + c0);
+      esimd::simd<uint32_t, N> got = mail_take_words<N>(src, empty, wait_cycles, error, kNanWord, from_pair ? 0u : spin_backoff);
       p[s] = got.template bit_cast_view<float>().read();
     }
   }

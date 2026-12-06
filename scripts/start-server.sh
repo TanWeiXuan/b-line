@@ -104,6 +104,10 @@ case "${XEN_PF_DFLASH_CTX:-}" in
   ""|0|1|2|3) ;;
   *) echo "start-server: XEN_PF_DFLASH_CTX=${XEN_PF_DFLASH_CTX}: use 0..3 (0 or empty = off)" >&2; exit 1 ;;
 esac
+case "${XEN_PF_LANES_MAX:-}" in
+  ""|0|1|2|3|4) ;;
+  *) echo "start-server: XEN_PF_LANES_MAX=${XEN_PF_LANES_MAX}: use 0..4 (0 or empty = default)" >&2; exit 1 ;;
+esac
 case "${XEN_PLE_RESIDENT:-}" in
   ""|0|off|1|on) ;;
   *) echo "start-server: XEN_PLE_RESIDENT=${XEN_PLE_RESIDENT}: use 0/off (the default, also when empty) or 1/on" >&2; exit 1 ;;

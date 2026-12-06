@@ -132,6 +132,47 @@ void test_ring_rule() {
   std::printf("ring rule: %d (m, ring) pairs; ring sim: %d prompts' calls, %d ring states compared\n", checked, calls, ends);
   pass("ring rule (skip = m - ring) and the ring it leaves");
 }
+
+void test_lanes_max() {
+  auto parse_l = [](const std::map<std::string, std::string> &env) {
+    return q38::pf_lanes_max_parse([&](const char *n) -> const char * {
+      auto it = env.find(n);
+      if (it == env.end() || it->second.empty() || it->second == "0") return nullptr;
+      return it->second.c_str();
+    });
+  };
+  auto refused_l = [&](const std::string &v) {
+    try {
+      (void)parse_l({{"XEN_PF_LANES_MAX", v}});
+    } catch (const std::invalid_argument &) {
+      return true;
+    }
+    return false;
+  };
+  expect(parse_l({}) == 0 && parse_l({{"XEN_PF_LANES_MAX", ""}}) == 0 && parse_l({{"XEN_PF_LANES_MAX", "0"}}) == 0,
+         "lanes_max parse: unset/empty/0 = default (0)");
+  for (int n = 1; n <= 4; ++n)
+    expect(parse_l({{"XEN_PF_LANES_MAX", std::to_string(n)}}) == n, "lanes_max parse: " + std::to_string(n));
+  for (const char *v : {"-1", "5", "8", "x", "2x", "1.0", "0x2", "2 "})
+    expect(refused_l(v), std::string("lanes_max parse: refuses '") + v + "'");
+
+  // Default (lanes_max = 0): <128 -> 0, 128..639 -> 1, 640..2047 -> 2, >=2048 -> 4
+  expect(q38::pf_tp4_lane_count(0, 0) == 0 && q38::pf_tp4_lane_count(127, 0) == 0, "lanes default: <128 -> 0");
+  expect(q38::pf_tp4_lane_count(128, 0) == 1 && q38::pf_tp4_lane_count(639, 0) == 1, "lanes default: 128..639 -> 1");
+  expect(q38::pf_tp4_lane_count(640, 0) == 2 && q38::pf_tp4_lane_count(2047, 0) == 2, "lanes default: 640..2047 -> 2");
+  expect(q38::pf_tp4_lane_count(2048, 0) == 4 && q38::pf_tp4_lane_count(4096, 0) == 4, "lanes default: >=2048 -> 4");
+
+  // Cap never raises lane count above default and never activates below owner_min (128)
+  for (int cap = 1; cap <= 4; ++cap) {
+    expect(q38::pf_tp4_lane_count(64, cap) == 0 && q38::pf_tp4_lane_count(127, cap) == 0, "lanes cap: <128 stays 0");
+    expect(q38::pf_tp4_lane_count(128, cap) == 1 && q38::pf_tp4_lane_count(639, cap) == 1, "lanes cap: 128..639 stays 1");
+    expect(q38::pf_tp4_lane_count(640, cap) == std::min(2, cap), "lanes cap: 640 -> min(2, cap)");
+    expect(q38::pf_tp4_lane_count(2047, cap) == std::min(2, cap), "lanes cap: 2047 -> min(2, cap)");
+    expect(q38::pf_tp4_lane_count(2048, cap) == cap, "lanes cap: 2048 -> cap");
+    expect(q38::pf_tp4_lane_count(4096, cap) == cap, "lanes cap: 4096 -> cap");
+  }
+  pass("XEN_PF_LANES_MAX parse and TP4 lane cap");
+}
 }  // namespace
 
 int main() {
@@ -139,6 +180,7 @@ int main() {
   test_effective();
   test_keep();
   test_ring_rule();
+  test_lanes_max();
   std::printf(g_failures ? "FAILED: %d failure(s)\n" : "ALL PASS\n", g_failures);
   return g_failures ? 1 : 0;
 }

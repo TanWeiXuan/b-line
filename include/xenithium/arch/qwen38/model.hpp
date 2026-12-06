@@ -750,6 +750,7 @@ class Model {
   PfDfCtx set_prefill_dfctx(const PfDfCtx &want);
   const PfDfCtx &prefill_dfctx() const { return dfx_; }
   const PfDfCtxStats &prefill_dfctx_stats() const { return dfx_stats_; }
+  int prefill_lanes_max() const { return pf_lanes_max_; }
   void drafter_ctx_flush();
   bool drafter_ctx_kept() const { return !df_kept_.empty(); }
   // Image input. Prompt ids >= the vocabulary name image rows of the store (arch::VisionStore): prefill calls map them
@@ -1222,6 +1223,7 @@ class Model {
   void pf_rope_rows(const int32_t *ids, int m);
   bool pf_fused_ = false;                    // c110x: XEN_QWEN38_PF_FUSED=1 (with PF_MERGE): a merged call runs in a few group lanes
   int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
+  int pf_lanes_max_ = 0;                     // XEN_PF_LANES_MAX (0..4): cap TP4 prefill owner-lane count (0 = default)
   bool pf_merge_ = false;                    // c108x: XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
   int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for
   std::vector<int> pf_members_;              // the last call's slots in head-row order

@@ -1469,6 +1469,15 @@ const char *brief_of(std::string_view key) {
        "Gives (`3`): + faster first token on short prompts and + prompt reading speed on long chunks.\n"
        "Takes (`3`): nothing.\n"
        "Output: the same."},
+      {"XEN_PF_LANES_MAX",
+       "qwen38 on four cards: caps the number of owner lanes a single-sequence prefill chunk splits into (0..4).\n"
+       "\n"
+       "`empty` / `0`  default lane count by chunk rows (the default)\n"
+       "`1` / `2` / `3` / `4`  cap the owner-lane count at this value\n"
+       "\n"
+       "Gives (`1` / `2` in host-staged mode): + fewer per-layer host barriers and larger transfers on long prompts.\n"
+       "Takes (`1` / `2`): - less lane overlap on direct-P2P links.\n"
+       "Output: the same."},
       {"XEN_PLE_RESIDENT",
        "qwen38: copies the PLE n-gram table into host RAM at load so every step reads rows by memory copy instead of file reads through the page cache.\n"
        "\n"
@@ -2578,6 +2587,13 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.choices = {"", "0", "1", "2", "3"};
     s.names = {{"", "eager (default)"}, {"0", "eager"}, {"1", "defer last call"}, {"2", "ring rows only"}, {"3", "defer + ring rows"}};
+  }
+  {
+    auto &s = add("XEN_PF_LANES_MAX", "TP4 prefill owner-lane cap", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "0", "1", "2", "3", "4"};
+    s.names = {{"", "default (1/2/4)"}, {"0", "default (1/2/4)"}, {"1", "1 lane max"}, {"2", "2 lanes max"}, {"3", "3 lanes max"}, {"4", "4 lanes max"}};
   }
   {
     auto &s = add("XEN_PLE_RESIDENT", "PLE table in host RAM", dg, Kind::Choice);

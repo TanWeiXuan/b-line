@@ -521,8 +521,8 @@ int Model::pf_lane_count(int m) const {
   const bool whole_state = pf_trace_ || calib_cap_ || calib_hook_ || pf_eprof();
   // Four cards only: two cards would run this path with the same bits, but a mixer row is saved once there, not three
   // times, against the same copies.
-  if (nc_ != kMaxCards || !ms_.shape.tp || whole_state || m < kPfOwnerMinRows) return 0;
-  return m < kPfTwoLaneRows ? 1 : m < kPfFourLaneRows ? 2 : kPfLanesMax;
+  if (nc_ != kMaxCards || !ms_.shape.tp || whole_state) return 0;
+  return pf_tp4_lane_count(m, pf_lanes_max_, kPfOwnerMinRows, kPfTwoLaneRows, kPfFourLaneRows, kPfLanesMax);
 }
 
 // ---- the DFlash context pass off the first token's path (pf_exact.hpp PfDfCtx) ----

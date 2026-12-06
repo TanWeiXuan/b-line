@@ -859,6 +859,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
                               : "inactive on this load (needs DFlash drafter, non-calib)");
     }
   }
+  {  // XEN_PF_LANES_MAX (pf_exact.hpp): cap TP4 prefill owner-lane count
+    pf_lanes_max_ = pf_lanes_max_parse([](const char *n) { return util::env_value(n); });
+    if (pf_lanes_max_ > 0)
+      std::fprintf(stderr, "qwen38 model: XEN_PF_LANES_MAX=%d (TP4 prefill owner-lane cap)\n", pf_lanes_max_);
+  }
   // ----: the prefix cache's device buffers (a staging buffer of one snapshot, the fork's page pairs) before
   // the placement; the pinned host buffers come on first use ----
   if (opt.snap_gib > 0 && !opt.calib) {

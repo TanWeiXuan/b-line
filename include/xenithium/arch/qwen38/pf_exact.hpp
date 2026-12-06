@@ -84,4 +84,27 @@ inline bool pf_dfctx_keep(const PfDfCtx &x, int32_t next_after) { return x.after
 // its prompt (all_last == true).
 inline bool pf_dfctx_keep_merged(const PfDfCtx &x, bool all_last) { return x.after && all_last; }
 
+// ---- TP4 prefill owner-lane cap (XEN_PF_LANES_MAX=0..4) ----
+//
+// In TP4 prefill (pf_lane_count), chunks of >= 128 rows split by owner into 1 (< 640 rows), 2 (< 2048 rows), or 4
+// lanes (>= 2048 rows). Under host-staged inter-card copies (XEN_P2P_MODE=host), fewer lanes mean fewer per-layer
+// host barriers and larger contiguous transfers, with the exact same bits (lanes only cut at multiples of kPfLaneAlign).
+// XEN_PF_LANES_MAX=N (0 or empty = default; 1..4 = cap lane count at N).
+template <class Get>
+int pf_lanes_max_parse(Get get) {
+  const char *v = get("XEN_PF_LANES_MAX");
+  if (v == nullptr) return 0;
+  char *end = nullptr;
+  const long n = std::strtol(v, &end, 10);
+  if (end == v || *end != '\0' || n < 0 || n > 4)
+    throw std::invalid_argument(std::string("qwen38 model: XEN_PF_LANES_MAX=") + v + ": takes 0..4 (0 or empty = default)");
+  return static_cast<int>(n);
+}
+
+inline int pf_tp4_lane_count(int m, int lanes_max, int owner_min = 128, int two_lane = 640, int four_lane = 2048, int k_max = 4) {
+  if (m < owner_min) return 0;
+  const int base = m < two_lane ? 1 : m < four_lane ? 2 : k_max;
+  return lanes_max > 0 && lanes_max < base ? lanes_max : base;
+}
+
 }  // namespace xenithium::arch::qwen38

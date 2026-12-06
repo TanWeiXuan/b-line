@@ -229,9 +229,12 @@
 
 #include "options.hpp"
 
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -509,6 +512,8 @@ int validate(const serve::Options &o) {
     return bad("--media-urls takes 0 or 1, --media-timeout 0 < S <= 600 seconds");
   if (o.video_max_pixels < 65536 || o.video_max_pixels > 268435456 || !(o.video_fps > 0 && o.video_fps <= 30))
     return bad("--video-max-pixels takes 65,536..268,435,456 pixels, --video-fps 0 < F <= 30");
+  if (o.sample_threads < 1 || o.sample_threads > 256)
+    return bad("--sample-threads takes 1..256 threads");
   return -1;
 }
 
@@ -517,6 +522,7 @@ int validate(const serve::Options &o) {
 int parse(int argc, char **argv, serve::Options &o) {
   std::string kv_pool = "auto";
   const auto table = flags(o, kv_pool);
+  std::set<std::string_view> seen;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--help" || a == "-h") {
@@ -531,6 +537,7 @@ int parse(int argc, char **argv, serve::Options &o) {
       std::fprintf(stderr, "unknown option %s (xenithium-server --help; docs/server-env.md)\n", a.c_str());
       return 2;
     }
+    seen.insert(hit->name);
     if (hit->arg.empty()) {
       hit->set("");
       continue;
@@ -573,11 +580,7 @@ int parse(int argc, char **argv, serve::Options &o) {
   // q38-tap: the DFlash feature tap / shift the same way, so a staged build's knobs.env (XEN_* only) can carry them;
   // --drafter-feat-tap / --drafter-feat-shift on the command line win (also an explicit 0). Anything but 0 / 1 is refused.
   {
-    const auto given = [&](std::string_view name) {
-      for (int i = 1; i < argc; ++i)
-        if (name == argv[i]) return true;
-      return false;
-    };
+    const auto given = [&](std::string_view name) { return seen.count(name) != 0; };
     const auto bit = [](const char *v) { return std::string_view(v) == "1" ? 1 : std::string_view(v) == "0" ? 0 : -1; };
     if (!given("--drafter-feat-tap"))
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
@@ -589,6 +592,35 @@ int parse(int argc, char **argv, serve::Options &o) {
       const char *v = std::getenv("XEN_MARKUP_GUARD");
       o.markup_guard = v == nullptr || v[0] == '\0' ? 1 : bit(v);
     }
+    // q38-q4 (B1): allow direct xenithium-server launches (e.g. knobs.env) to pass these knobs via env when the CLI
+    // flag is omitted; an explicit CLI flag always wins. Raw getenv so explicit "0" overrides non-zero defaults.
+    if (!given("--drafter-cut"))
+      if (const char *v = std::getenv("XEN_DRAFTER_CUT"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const double x = std::strtod(v, &end);
+        o.drafter_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
+      }
+    if (!given("--sample-threads"))
+      if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long long x = std::strtoll(v, &end, 10);
+        o.sample_threads = (errno == 0 && end != v && *end == '\0' && x >= 1 && x <= 256) ? static_cast<int>(x) : -1;
+      }
+    if (!given("--kv-split"))
+      if (const char *v = std::getenv("XEN_KV_SPLIT"); v && v[0] != '\0') o.kv_split = v;
+    if (!given("--prefix-live"))
+      if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
+    if (!given("--prefill-graphs"))
+      if (const char *v = std::getenv("XEN_PREFILL_GRAPHS"); v && v[0] != '\0') {
+        const int b = bit(v);
+        if (b < 0) {
+          std::fprintf(stderr, "XEN_PREFILL_GRAPHS takes 0 or 1\n");
+          return 2;
+        }
+        o.prefill_graphs = b != 0;
+      }
   }
   if (!o.thinking_budget_table.empty()) {  // c113x: the table switches the feature on at its own default
     xenithium::server::ThinkingTable tt;

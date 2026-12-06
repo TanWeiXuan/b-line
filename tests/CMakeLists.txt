@@ -32,6 +32,8 @@ xenithium_test(repetition-host LIBS xenithium_serve)  # c171: the n-gram repetit
 target_sources(xenithium-test-repetition-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(drafter-tap-env-host LIBS xenithium_serve)  # q38-tap: --drafter-feat-tap / --drafter-feat-shift and their XEN_DRAFTER_FEAT_TAP / _SHIFT fallbacks (the flag wins, a bad value exits 2)
 target_sources(xenithium-test-drafter-tap-env-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(cli-env-host LIBS xenithium_serve)  # q38-q4 (B1): XEN_DRAFTER_CUT / XEN_SAMPLE_THREADS / XEN_KV_SPLIT / XEN_PREFIX_LIVE / XEN_PREFILL_GRAPHS env fallbacks (CLI > env > default, bad values exit 2)
+target_sources(xenithium-test-cli-env-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(markup-guard-host LIBS xenithium_serve)  # q38-sec: request text such as <|im_end|> / <think> never becomes a control token (encode_guarded, Jinja + built-in spans, production template, 17 c178 cases, --markup-guard / XEN_MARKUP_GUARD)
 target_sources(xenithium-test-markup-guard-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(pf-merge-host LIBS xenithium_util)  # qwen38 merged prefill call (c108x): the lane planner, its refusals, and a toy hybrid model run merged vs solo bit for bit

@@ -281,7 +281,9 @@ speed is a B70's: for B60 / B65 speed, scale by arithmetic (memory-bound parts b
 The settings in this section and the next two are read from the environment by the server itself (not by
 `start-server.sh`, not in `server.env`'s defaults); `start-server.sh` passes on whatever a settings file or the shell
 sets. A switch is on only when set to a non-empty value other than `0`: unset, empty and `0` are all off (the trained
-page selection's switches: on only with the value `1`).
+page selection's switches: on only with the value `1`). For direct `xenithium-server` launches outside `start-server.sh`,
+the server also falls back to `XEN_DRAFTER_CUT`, `XEN_SAMPLE_THREADS`, `XEN_KV_SPLIT`, `XEN_PREFIX_LIVE` and
+`XEN_PREFILL_GRAPHS` from the environment when the corresponding command-line flag is omitted (an explicit flag always wins).
 
 | variable | meaning |
 | --- | --- |

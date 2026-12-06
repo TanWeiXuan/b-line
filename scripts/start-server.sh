@@ -80,6 +80,22 @@ if [[ -n "$model_env_file" ]]; then
   echo "start-server: per-model settings from $model_env_file" >&2
 fi
 XEN_MODEL=${XEN_MODEL:-$HOME/models/qwen38-w4a16}
+# XEN_P2P_MODE / XEN_SPIN_BACKOFF (docs/transport.md, docs/server-env.md): refuse bad values up front
+case "${XEN_P2P_MODE:-}" in
+  ""|peer|host|topo) ;;
+  *) echo "start-server: XEN_P2P_MODE=${XEN_P2P_MODE}: use peer (the default, also when empty), host or topo" >&2; exit 1 ;;
+esac
+if [[ -n "${XEN_SPIN_BACKOFF:-}" ]] && ! [[ "${XEN_SPIN_BACKOFF}" =~ ^[0-9]+$ ]]; then
+  echo "start-server: XEN_SPIN_BACKOFF=${XEN_SPIN_BACKOFF}: integer GT cycles in 0..1000000" >&2
+  exit 1
+fi
+for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY; do
+  case "${!_k:-}" in
+    ""|0|1) ;;
+    *) echo "start-server: ${_k}=${!_k}: use 0 (the default, also when empty) or 1" >&2; exit 1 ;;
+  esac
+done
+unset _k
 # The launcher's models folder (the m list scans it); the server itself never reads it (empty = the project's models/).
 XEN_MODELS_DIR=${XEN_MODELS_DIR:-}
 XEN_HOST=${XEN_HOST:-0.0.0.0}

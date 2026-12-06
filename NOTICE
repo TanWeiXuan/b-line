@@ -20,3 +20,13 @@ Romano, "Accelerating Speculative Decoding with Block Diffusion Draft Trees" (ar
 implementation https://github.com/liranringel/ddtree (MIT licensed). No code from that repository is distributed
 with Xenithium; should any ever be incorporated, this file must additionally carry its copyright notice and
 license text as the MIT license requires.
+
+Modifications (Apache License 2.0, section 4(b)).
+This repository (xenithium-nxt) is a modified copy of Niluthon/Xenithium (https://github.com/Niluthon/Xenithium),
+starting from upstream commit ac916e7f2cb1738537c28b5e98ac20fe223c6582 ("bench: wrong answers shown as results, not
+notes"). The files listed in CHANGES.md were changed or added by nxtlvl after that commit; each round's commit and tag
+(round-c94 ... round-c110x, then the round-c111x..c113x commit) show exactly which. Branch upstream-1203 carries the
+same modifications merged onto upstream commit 8cabdb1e278e73b4b810a7d1b480d49462a5cb46 (2 December 2026), plus the
+mailbox compression change listed in CHANGES.md. The original LICENSE (Apache-2.0) is kept unchanged. All upstream
+copyright, patent, trademark and attribution notices above are retained. The modifications are unofficial, are not
+endorsed by Niluthon, and have not been contributed upstream.

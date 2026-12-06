@@ -913,6 +913,36 @@ const char *brief_of(std::string_view key) {
        "`1.05`  mild\n"
        "\n"
        "Takes: - a little decode speed, as the presence penalty."},
+      {"XEN_DRAFTER_FEAT_TAP",
+       "qwen38 with a DFlash drafter: what a drafter feature holds.\n"
+       "\n"
+       "`empty`  the mean of the 4 hyper-connection streams (the default; the Qwen3.8-Flash-Next drafter's training)\n"
+       "`1`  the next layer's attention input (the RadixArk Qwen4 drafter's training)\n"
+       "\n"
+       "Read by the server from its environment (--drafter-feat-tap)."},
+      {"XEN_DRAFTER_FEAT_SHIFT",
+       "qwen38 with a DFlash drafter: capture the features one layer earlier.\n"
+       "\n"
+       "`empty`  the target layer (the default)\n"
+       "`1`  one layer earlier\n"
+       "\n"
+       "Read by the server from its environment (--drafter-feat-shift)."},
+      {"XEN_MARKUP_GUARD",
+       "Request text that looks like chat markup (<|im_end|>, <|im_start|>system, <think>, <tool_call>) stays text and never "
+       "becomes a control token, so a message, tool result or pasted file cannot open a fake system turn.\n"
+       "\n"
+       "`empty`  on (the default)\n"
+       "`0`  off: the old tokenization\n"
+       "\n"
+       "Read by the server from its environment (--markup-guard)."},
+      {"XEN_REPETITION_DETECTION",
+       "Chat requests without their own `repetition_detection` end with finish reason `repetition` once their output ends in a "
+       "pattern of `min`..`max` tokens repeated `count` times (reasoning included). Production vLLM's default for Qwen3.8.\n"
+       "\n"
+       "`empty`  off (the default)\n"
+       "`max=1,min=1,count=128`  one token 128 times in a row\n"
+       "\n"
+       "A request's own `repetition_detection` (or `null` = off) wins. Read by the server from its environment (--repetition-detection)."},
       {"XEN_MAX_QUEUE",
        "How many requests may wait for a free slot. One more gets HTTP 429 (busy).\n"
        "\n"
@@ -1353,6 +1383,64 @@ const char *brief_of(std::string_view key) {
        "`empty`  2 (the default)\n"
        "\n"
        "More: + fewer repacks per prompt call; - VRAM (one repacked matrix per slot)."},
+      {"XEN_UNCOMPRESSED",
+       "Which device memory the server asks the driver to keep uncompressed. The driver may compress device memory (compute runtime 26.35 and 26.44 do on cards with peer access under Linux 7.2.7 and later); the mailboxes the other cards store into and load from must not be compressed, the rest may be.\n"
+       "\n"
+       "`empty`  the mailboxes (the default; `peer` is the same)\n"
+       "`all`  every device allocation the engine makes through Level Zero\n"
+       "`none`  none, the mailboxes included (the driver's choice everywhere)\n"
+       "\n"
+       "Output: the same. `none` relies on each mailbox's IPC export, which has the runtime decompress it. A test switch: compressed against uncompressed memory."},
+      {"XEN_P2P_MODE",
+       "How cards move data and signals between each other in multi-card qwen38 runs (docs/transport.md).\n"
+       "\n"
+       "`empty` / `peer`  direct card-to-card PCIe traffic (the default)\n"
+       "`host`  every inter-card transfer, mailbox and flag staged through host-pinned RAM; no card reads or writes another card's memory\n"
+       "`topo`  direct traffic only for pairs behind one PCIe switch (or one root complex with XEN_P2P_TOPO_RC=1); every other pair host-staged\n"
+       "\n"
+       "Output: the same bits as `peer`. Takes (`host`): pinned host RAM for the staging and some speed."},
+      {"XEN_SPIN_BACKOFF",
+       "Upper bound in GPU clock cycles of the backoff in the cards' spin-wait loops (docs/transport.md).\n"
+       "\n"
+       "`empty`  0 with peer transport (no backoff), 1024 when host-staged\n"
+       "`0`  no backoff in any mode\n"
+       "\n"
+       "Output: the same."},
+      {"XEN_P2P_TOPO_RC",
+       "Allows direct card-to-card PCIe traffic within the same root complex under XEN_P2P_MODE=topo, while keeping cross-root-complex pairs host-staged (docs/transport.md).\n"
+       "\n"
+       "`empty` / `0`  shared PCIe switch only (the default)\n"
+       "`1`  direct P2P within the same root complex, host-staged across root complexes\n"
+       "\n"
+       "Output: the same bits as `peer`."},
+      {"XEN_HOST_SMALL_MAIL",
+       "Keeps the single-launch mailbox path at small decode batch sizes in host-staged mode instead of switching to the copy path at 4 rows (docs/transport.md).\n"
+       "\n"
+       "`empty` / `0`  use copy path from 4 rows when host-staged (the default)\n"
+       "`1`  keep the 12/24/32-row thresholds over host-pinned mailboxes\n"
+       "\n"
+       "Output: the same bits as `peer`."},
+      {"XEN_HOST_PLE_OVERLAP",
+       "Overlaps host PLE table reads with the early GPU layers in host-staged mode instead of reading PLE before submitting the step (docs/transport.md).\n"
+       "\n"
+       "`empty` / `0`  read PLE before step submit when host-staged (the default)\n"
+       "`1`  overlap PLE read after step submit\n"
+       "\n"
+       "Output: the same."},
+      {"XEN_HOST_FLAG_WAIT",
+       "Fuses a single-thread host flag wait into the copy-path flag kernel so reader work-groups skip per-group PCIe flag polling (docs/transport.md).\n"
+       "\n"
+       "`empty` / `0`  every reader work-group polls the host flag line (the default)\n"
+       "`1`  one thread per card waits on peer host flag lines before readers launch\n"
+       "\n"
+       "Output: the same."},
+      {"XEN_HOST_BATCH_COPY",
+       "Coalesces small split D2H copies and writes non-own MoE combine rows directly to host-pinned or intra-RC staging on the copy path (docs/transport.md).\n"
+       "\n"
+       "`empty` / `0`  separate D2H copies and MoE VRAM staging (the default)\n"
+       "`1`  coalesced small D2H copies and direct MoE host staging\n"
+       "\n"
+       "Output: the same bits as `peer`."},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2098,6 +2186,34 @@ std::vector<Spec> schema() {
     s.choices = {"", "1", "1.05", "1.1"};
     s.names = {{"", "the checkpoint's"}, {"1", "off"}};
   }
+  {  // q38-tap: read by the server from its environment (--drafter-feat-tap / --drafter-feat-shift)
+    auto &s = add("XEN_DRAFTER_FEAT_TAP", "DFlash feature tap", spec, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "1"};
+    s.names = {{"", "streams' mean"}, {"1", "next layer's attention input"}};
+  }
+  {
+    auto &s = add("XEN_DRAFTER_FEAT_SHIFT", "DFlash feature shift", spec, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "1"};
+    s.names = {{"", "the target layer"}, {"1", "one layer earlier"}};
+  }
+  {  // q38-sec: read by the server from its environment (--markup-guard)
+    auto &s = add("XEN_MARKUP_GUARD", "Markup guard", net, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "0"};
+    s.names = {{"", "on"}, {"0", "off"}};
+  }
+  {  // c171: read by the server from its environment (--repetition-detection), like XEN_PREFILL_SHARE
+    auto &s = add("XEN_REPETITION_DETECTION", "Repetition stop", smp, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "max=1,min=1,count=128"};
+    s.names = {{"", "off"}};
+  }
   {
     auto &s = add("XEN_SAMPLE_THREADS", "Sampler threads", rt, Kind::Int);
     s.lo = 1;
@@ -2347,6 +2463,57 @@ std::vector<Spec> schema() {
     s.diag = true;
     s.lo = 1;
     s.hi = 512;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_UNCOMPRESSED", "Uncompressed device memory", dg, Kind::Choice);
+    s.diag = true;
+    s.choices = {"", "peer", "all", "none"};
+    s.names = {{"", "mailboxes (default)"}, {"peer", "mailboxes"}, {"all", "all device memory"}, {"none", "none (driver's choice)"}};
+  }
+  {  // c254: the host-staged transport (read by the server from its environment)
+    auto &s = add("XEN_P2P_MODE", "Inter-card transport", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.choices = {"", "peer", "host", "topo"};
+    s.names = {{"", "card to card (default)"}, {"peer", "card to card"}, {"host", "host-staged"}, {"topo", "by PCIe switch"}};
+  }
+  {
+    auto &s = add("XEN_SPIN_BACKOFF", "Spin-wait backoff (GPU cycles)", dg, Kind::Int);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.lo = 0;
+    s.hi = 1000000;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_P2P_TOPO_RC", "Topo intra-root-complex direct P2P", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HOST_SMALL_MAIL", "Host-staged small-batch mailbox path", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HOST_PLE_OVERLAP", "Host-staged PLE overlap", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HOST_FLAG_WAIT", "Host-staged single-thread flag wait", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HOST_BATCH_COPY", "Host-staged coalesced D2H & MoE direct stage", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
     s.allow_empty = true;
   }
   return v;

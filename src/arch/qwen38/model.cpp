@@ -633,8 +633,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   }
   pf_merge_ = util::env_flag("XEN_QWEN38_PF_MERGE") && nc_ == kMaxCards && ms_.shape.tp;
   pf_fused_ = pf_merge_ && util::env_flag("XEN_QWEN38_PF_FUSED");
+  pf_fused_owner_ = pf_fused_ && util::env_flag("XEN_QWEN38_PF_FUSED_OWNER");
   if (const char *fl = util::env_value("XEN_QWEN38_PF_FUSED_LANES")) pf_fused_lanes_ = std::clamp(std::atoi(fl), 0, pfm::kMaxGroups);
-  if (pf_fused_) std::fprintf(stderr, "qwen38 model: XEN_QWEN38_PF_FUSED=1: merged prefill calls run in %s group lanes\n", pf_fused_lanes_ ? std::to_string(pf_fused_lanes_).c_str() : "1");
+  if (pf_fused_) std::fprintf(stderr, "qwen38 model: XEN_QWEN38_PF_FUSED=1: merged prefill calls run in %s group lanes%s\n",
+                              pf_fused_lanes_ ? std::to_string(pf_fused_lanes_).c_str() : "1",
+                              pf_fused_owner_ ? " (MoE/GDN owner routing on)" : "");
   pf_lane_bufs_ = pf_merge_ ? kPfLaneBufs : kPfLanesMax;
   // The split sums' buffers per prefill lane. Lane 0 is pf.split; each later lane has its own recv and
   // flag lines (and bf16 stage), because its copies are in flight while the lane before it computes.

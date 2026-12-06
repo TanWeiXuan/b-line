@@ -1223,6 +1223,7 @@ class Model {
   void pf_rope_rows(const int32_t *ids, int m);
   bool pf_fused_ = false;                    // c110x: XEN_QWEN38_PF_FUSED=1 (with PF_MERGE): a merged call runs in a few group lanes
   int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
+  bool pf_fused_owner_ = false;              // XEN_QWEN38_PF_FUSED_OWNER=1 (with PF_FUSED): enable MoE/GDN owner routing on fused group lanes
   int pf_lanes_max_ = 0;                     // XEN_PF_LANES_MAX (0..4): cap TP4 prefill owner-lane count (0 = default)
   bool pf_merge_ = false;                    // c108x: XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
   int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for

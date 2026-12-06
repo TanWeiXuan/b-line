@@ -289,11 +289,75 @@ void test_fuse() {
   pfm::plan(in, 4096, p);
   expect(pfm::fusable(p), "fusable: 1900 + 79 < 2048 stays fusable");
 }
+
+// C3b (XEN_QWEN38_PF_FUSED_OWNER=1): verify 4-card owner-row partitioning and gx_q / gx_s / gx_ab indexing across fused
+// group lanes (1..4 groups, 2..16 members) match single-row reference values with zero overlap or missed rows.
+void test_fused_owner() {
+  constexpr int kCards = 4, kAbn = 16;
+  uint32_t rng = 987654321u;
+  auto next = [&]() { rng = rng * 1664525u + 1013904223u; return rng >> 8; };
+  int cases = 0, bad = 0;
+  for (int members : {2, 3, 4, 7, 12, 16}) {
+    for (int groups : {1, 2, 3, 4}) {
+      for (int trial = 0; trial < 10; ++trial) {
+        std::vector<pfm::SegIn> in;
+        for (int i = 0; i < members; ++i) in.push_back({i + 1, 64 + static_cast<int>(next() % 65), 0, 0, 0, 0});
+        pfm::Plan p;
+        if (!pfm::plan(in, 4096, p) || !pfm::fusable(p)) continue;
+        const std::vector<pfm::Group> gs = pfm::fuse(p, groups);
+        ++cases;
+        // Simulate pf_lane_mixers writing gx_q / gx_s / gx_ab by owner card, then pf_group_attention reading
+        // gx_q/gx_s over each group lane and gx_ab per member with stride kCards * kAbn.
+        std::vector<uint64_t> gx_q(static_cast<size_t>(p.rows), 0);
+        std::vector<uint64_t> gx_ab(static_cast<size_t>(p.rows) * kCards * kAbn, 0);
+        std::vector<int> writes(static_cast<size_t>(p.rows), 0);
+        bool ok = gs.size() >= 1 && gs.size() <= static_cast<size_t>(pfm::kMaxGroups);
+        for (const pfm::Group &g : gs) {
+          for (int c = 0; c < kCards; ++c) {
+            const int lo = g.row0 + g.m * c / kCards;
+            const int hi = g.row0 + g.m * (c + 1) / kCards;
+            for (int r = lo; r < hi; ++r) {
+              ++writes[static_cast<size_t>(r)];
+              gx_q[static_cast<size_t>(r)] = mix(static_cast<uint64_t>(r + 1), 101);
+              for (int dst = 0; dst < kCards; ++dst)
+                for (int k = 0; k < kAbn; ++k)
+                  gx_ab[(static_cast<size_t>(r) * kCards + static_cast<size_t>(dst)) * kAbn + static_cast<size_t>(k)] =
+                      mix(static_cast<uint64_t>(r + 1), static_cast<uint64_t>(dst * 1000 + k + 7));
+            }
+          }
+          // Group qkvz reads [g.row0, g.row0 + g.m); each member reads its own mb.row0..mb.row0+mb.m from gx_ab
+          for (int r = g.row0; r < g.row0 + g.m; ++r)
+            if (gx_q[static_cast<size_t>(r)] != mix(static_cast<uint64_t>(r + 1), 101)) ok = false;
+          for (int i = g.mem0; i < g.mem1; ++i) {
+            const pfm::Lane &mb = p.lanes[static_cast<size_t>(i)];
+            if (mb.row0 < g.row0 || mb.row0 + mb.m > g.row0 + g.m) ok = false;
+            for (int c = 0; c < kCards; ++c) {
+              const uint64_t *ab_in = gx_ab.data() + (static_cast<size_t>(mb.row0) * kCards + static_cast<size_t>(c)) * kAbn;
+              const int ab_ld = kCards * kAbn;
+              for (int rel = 0; rel < mb.m; ++rel) {
+                const int r = mb.row0 + rel;
+                for (int k = 0; k < kAbn; ++k)
+                  if (ab_in[static_cast<size_t>(rel) * ab_ld + static_cast<size_t>(k)] !=
+                      mix(static_cast<uint64_t>(r + 1), static_cast<uint64_t>(c * 1000 + k + 7)))
+                    ok = false;
+              }
+            }
+          }
+        }
+        for (int w : writes)
+          if (w != 1) ok = false;
+        if (!ok) ++bad;
+      }
+    }
+  }
+  expect(cases > 100 && bad == 0, "fused owner: 4-card owner partition + per-member gx_ab stride exact (" + std::to_string(cases) + " layouts)");
+}
 }  // namespace
 
 int main() {
   test_plan();
   test_fuse();
+  test_fused_owner();
   test_mergeable_rules();
   test_equivalence();
   std::printf(g_failures ? "FAILED: %d failure(s)\n" : "ALL PASS\n", g_failures);

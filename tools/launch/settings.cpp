@@ -1493,6 +1493,15 @@ const char *brief_of(std::string_view key) {
        "`empty` / `4`  release the merged prefill call once 4 prompts are waiting (the default)\n"
        "\n"
        "Output: the same."},
+      {"XEN_QWEN38_PF_FUSED_OWNER",
+       "qwen38 on four cards with fused merged prefill calls: enables per-owner MoE routing and per-owner GDN input quantization on fused group lanes, matching single-sequence owner lanes.\n"
+       "\n"
+       "`empty` / `0`  every card routes and quantizes every fused row (the default)\n"
+       "`1`  each card prepares its own quarter of rows and shares compact int8 inputs\n"
+       "\n"
+       "Gives (`1`): + faster merged prefill calls and less inter-card traffic.\n"
+       "Takes (`1`): nothing.\n"
+       "Output: the same."},
       {"XEN_PLE_RESIDENT",
        "qwen38: copies the PLE n-gram table into host RAM at load so every step reads rows by memory copy instead of file reads through the page cache.\n"
        "\n"
@@ -2623,6 +2632,12 @@ std::vector<Spec> schema() {
     s.diag = true;
     s.lo = 2;
     s.hi = 16;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_QWEN38_PF_FUSED_OWNER", "Owner-routed MoE/GDN on fused merged prefill", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
     s.allow_empty = true;
   }
   {

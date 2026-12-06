@@ -248,6 +248,11 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
         ln.w0 = g.w0;
         R.lanes.push_back(ln);
       }
+      if (pf_fused_owner_) {  // XEN_QWEN38_PF_FUSED_OWNER=1: owner-routed MoE and GDN inputs over each group lane (same bits)
+        const Card &K0 = *cards_[0];
+        R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
+        R.gdn_owner = K0.pf.gx_q != nullptr;
+      }
     } else {
       R.lanes = R.members;
     }
@@ -796,8 +801,11 @@ void Model::pf_group_attention(int lane, int layer) {
       k::GdnRowsScratch sc = K.pf.gdn;
       sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.gdn_trace);
+      if (R.gdn_owner) sc.x8 = k::PfA8{K.pf.gx_q + at, K.pf.gx_s + ln.r0, true, true};
       k::gdn_rows_qkvz(q, gsh, ln.m, K.pf.xa + at, gw, sc);  // the group's rows once
+      sc.x8 = {};  // qkvz already ran above; per-member gdn_rows expects !sc.x8.ready when sc.qkvz_ready
       const size_t ldy = static_cast<size_t>(gw.qkvz.n), VW = static_cast<size_t>(gsh.val_w());
+      const int abn = gsh.ab_n();
       for (int i = G.mem0; i < G.mem1; ++i) {
         const PfRun::Lane &mb = R.members[static_cast<size_t>(i)];
         const size_t rel = static_cast<size_t>(mb.r0 - ln.r0), slot = static_cast<size_t>(mb.slot);
@@ -813,6 +821,10 @@ void Model::pf_group_attention(int lane, int layer) {
         k::GdnRowsScratch ms = sc;
         ms.yq += rel * ldy;  // the member's rows of the group's qkvz
         ms.y += rel * VW;    // and of the gated rows the group's out stage reads
+        if (R.gdn_owner) {   // the member's rows of the owners' a | b dots (stride nc_ * abn)
+          ms.ab_in = K.pf.gx_ab + (static_cast<size_t>(mb.r0) * nc_ + static_cast<size_t>(c)) * abn;
+          ms.ab_ld = nc_ * abn;
+        }
         ms.qkvz_ready = true;
         ms.out_later = true;
         k::gdn_rows(q, gsh, mb.m, K.pf.xa + at + rel * H, gw, rs, ms, wire_of(pw), pf_pair_parity_, K.pf.ya + at + rel * H);

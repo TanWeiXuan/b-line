@@ -58,6 +58,7 @@ struct PickWire {
   uint32_t spin_backoff = 0;             // XEN_SPIN_BACKOFF (GT cycles)
   uint32_t *hop1_inbox = nullptr;        // optional hybrid intra-RC hop 1 inbox (local VRAM, 0 backoff; null = use inbox)
 };
+static_assert(sizeof(PickWire) <= 64, "PickWire stays compact for ESIMD kernel argument payload budget");
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;
 inline constexpr size_t kPickWireWords4 = 2 * kPickWireWords;  // four cards: a region per hop
 

@@ -105,6 +105,7 @@ struct DfTopkWire {
   uint32_t spin_backoff = 0;        // XEN_SPIN_BACKOFF (GT cycles)
   uint32_t *hop1_inbox = nullptr;   // optional hybrid intra-RC hop 1 inbox (local VRAM, 0 backoff; null = use inbox)
 };
+static_assert(sizeof(DfTopkWire) <= 64, "DfTopkWire stays compact for ESIMD kernel argument payload budget");
 inline constexpr size_t kDfTopkWireWords = 2 * kMaxRows * kDfTopK * 2;
 inline constexpr size_t kDfTopkWireWords4 = 2 * kDfTopkWireWords;  // hop 2's slots after hop 1's
 sycl::event df_topk_wire_init(sycl::queue &q, uint32_t *inbox, size_t words = kDfTopkWireWords);

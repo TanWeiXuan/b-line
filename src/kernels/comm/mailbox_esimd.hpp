@@ -64,6 +64,7 @@ inline esimd::simd<uint32_t, N> mail_take(uint32_t *slot, uint32_t empty, uint64
       // spinning work-items emit 1 PCIe Memory Read instead of 4-8 cache lines per iteration. Still validates every
       // word via full block_load<N> once the tail word lands (or immediately if the tail already landed).
       if constexpr (N > 16) {
+        static_assert(N % 4 == 0, "tail probe requires 16-byte alignment");
         if (spin_backoff != 0u && static_cast<uint32_t>(got[N - 1]) == empty) {
           constexpr auto kProbeUc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                       esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<16>};
@@ -133,6 +134,7 @@ struct QuadPeers {
   uint32_t *own = nullptr, *partner = nullptr, *other = nullptr;  // card (hop 2), card ^ 1 (hop 1), card ^ 2 (hop 2)
   uint32_t *own_hop1 = nullptr;                                   // card's intra-RC hop 1 inbox (local VRAM); null = use own
 };
+static_assert(sizeof(QuadPeers) <= 64, "QuadPeers stays compact for ESIMD kernel argument payload budget");
 inline QuadPeers quad_peers(const WireQuad &qd) {
   const size_t c = static_cast<size_t>(qd.card);
   const bool h1 = qd.hop1_inbox[c] != nullptr && qd.hop1_inbox[c ^ 1] != nullptr;
@@ -175,6 +177,7 @@ struct OwnerBoxes {
   uint32_t *partner_pair = nullptr;  // (card ^ 1)'s intra-RC pair inbox (resident on card); null = off
   int card = 0;
 };
+static_assert(sizeof(OwnerBoxes) <= 64, "OwnerBoxes stays compact for ESIMD kernel argument payload budget");
 inline OwnerBoxes owner_boxes(const OwnerMail &m) {
   OwnerBoxes b;
   for (int c = 0; c < kWireCardsMax; ++c) b.of[c] = m.inbox[static_cast<size_t>(c)];

@@ -533,8 +533,14 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
   const bf16 *y = sc.y;
   float *part = sc.part;
   const mail::QuadPeers qp = QUAD ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
-  const size_t hop_words = 2ull * wire.rows_max * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
-  const uint32_t opaque0 = static_cast<uint32_t>(wire.rows_max < 0);  // (quad) 0, a kernel argument (mail:opaque)
+  const int wire_rows_max = wire.rows_max;
+  const size_t hop_words = 2ull * wire_rows_max * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
+  const uint32_t opaque0 = static_cast<uint32_t>(wire_rows_max < 0);  // (quad) 0, a kernel argument (mail:opaque)
+  uint32_t *const wire_inbox = wire.inbox;
+  uint32_t *const wire_peer_inbox = wire.peer_inbox;
+  uint32_t *const wire_error = wire.error;
+  const uint64_t wait_cycles = wire.wait_cycles;
+  const uint32_t spin_backoff = wire.spin_backoff;
   return q.parallel_for<MrCombine<WIRE, PART, QUAD>>(
       sycl::nd_range<1>(static_cast<size_t>(rows) * chunks, chunks % 8 == 0 ? 8 : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         const int id = static_cast<int>(it.get_global_id(0)), r = base + id / chunks, c0 = (id % chunks) * kCombineCols;
@@ -568,8 +574,8 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
         // The shared expert is added after the two cards' expert partials meet (e0 + e1 is the same float on both
         // cards), and every card has it for every row, so a row's sum does not depend on the call's row count.
         if constexpr (QUAD) {
-          const size_t at = (static_cast<size_t>(parity) * wire.rows_max + r) * H + c0;
-          acc = mail::quad_sum<kCombineCols>(acc, qp, at, hop_words, kMoeMailEmpty, wire.wait_cycles, wire.error);
+          const size_t at = (static_cast<size_t>(parity) * wire_rows_max + r) * H + c0;
+          acc = mail::quad_sum<kCombineCols>(acc, qp, at, hop_words, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
           // then bf16(opq(p x scale) + opq(sum)), the four-card split sum's (pair_split_finish) bits
           if (r >= r0 && r < r1) {
             const esimd::simd<float, kCombineCols> p = esimd::block_load<float, kCombineCols>(sy + static_cast<size_t>(r - r0) * H + c0);
@@ -581,26 +587,28 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int base, int rows, int r
         } else if constexpr (WIRE) {
           constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                 esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<256>};
-          const size_t at = (static_cast<size_t>(parity) * wire.rows_max + r) * H + c0;
+          const size_t at = (static_cast<size_t>(parity) * wire_rows_max + r) * H + c0;
           esimd::simd<uint32_t, kCombineCols> mine = acc.template bit_cast_view<uint32_t>();
           mine.merge(esimd::simd<uint32_t, kCombineCols>(0x7fc00000u), mine == kMoeMailEmpty);
-          esimd::block_store<uint32_t, kCombineCols>(wire.peer_inbox + at, mine, uc);
-          esimd::simd<uint32_t, kCombineCols> got = esimd::block_load<uint32_t, kCombineCols>(wire.inbox + at, uc);
+          esimd::block_store<uint32_t, kCombineCols>(wire_peer_inbox + at, mine, uc);
+          esimd::simd<uint32_t, kCombineCols> got = esimd::block_load<uint32_t, kCombineCols>(wire_inbox + at, uc);
           bool ok = !(got == kMoeMailEmpty).any();
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
+            uint32_t delay = 0;
             while (!ok) {
+              mail::spin_pause(delay, spin_backoff);
               esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-              got = esimd::block_load<uint32_t, kCombineCols>(wire.inbox + at, uc);
+              got = esimd::block_load<uint32_t, kCombineCols>(wire_inbox + at, uc);
               ok = !(got == kMoeMailEmpty).any();
-              if (!ok && esimd::rdtsc() - t0 > wire.wait_cycles) break;
+              if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;
             }
           }
           if (!ok) {
-            wire.error[0] = 1u;
+            wire_error[0] = 1u;
             got = 0x7fc00000u;
           }
-          esimd::block_store<uint32_t, kCombineCols>(wire.inbox + at, esimd::simd<uint32_t, kCombineCols>(kMoeMailEmpty), uc);
+          esimd::block_store<uint32_t, kCombineCols>(wire_inbox + at, esimd::simd<uint32_t, kCombineCols>(kMoeMailEmpty), uc);
           acc = acc + got.template bit_cast_view<float>();
         }
         if (r >= r0 && r < r1) {

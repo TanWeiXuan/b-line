@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace xenithium::l0 {
 namespace {
@@ -204,16 +206,37 @@ Context::~Context() {
   if (ctx_ && owns_) zeContextDestroy(ctx_);
 }
 
+Uncompressed uncompressed_policy() {
+  static const Uncompressed policy = [] {
+    const char *v = std::getenv("XEN_UNCOMPRESSED");
+    const std::string s = v ? v : "";
+    if (s.empty() || s == "peer") return Uncompressed::Peer;
+    if (s != "all" && s != "none") throw std::invalid_argument("XEN_UNCOMPRESSED=" + s + ": peer (the default), all or none");
+    std::fprintf(stderr, "l0: XEN_UNCOMPRESSED=%s: %s\n", s.c_str(),
+                 s == "all" ? "every device allocation asks for uncompressed memory"
+                            : "no allocation asks for uncompressed memory, the peer mailboxes included");
+    return s == "all" ? Uncompressed::All : Uncompressed::None;
+  }();
+  return policy;
+}
+
 void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device) const {
   ze_device_mem_alloc_desc_t device_desc{};
   device_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
   ze_host_mem_alloc_desc_t host_desc{};
   host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+  // MemKind::DevicePeer (header): no compression for memory the other cards load from / store to directly
+  ze_memory_compression_hints_ext_desc_t uncompressed{};
+  uncompressed.stype = ZE_STRUCTURE_TYPE_MEMORY_COMPRESSION_HINTS_EXT_DESC;
+  uncompressed.flags = ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED;
+  const Uncompressed policy = uncompressed_policy();
+  if (policy == Uncompressed::All || (policy == Uncompressed::Peer && kind == MemKind::DevicePeer)) device_desc.pNext = &uncompressed;
 
   void *ptr = nullptr;
   ze_result_t rc = ZE_RESULT_ERROR_UNINITIALIZED;
   switch (kind) {
     case MemKind::Device:
+    case MemKind::DevicePeer:
       rc = zeMemAllocDevice(ctx_, &device_desc, bytes, kAllocAlign, device, &ptr);
       break;
     case MemKind::Shared:

@@ -29,8 +29,9 @@ inline constexpr int kPairRows = kMaxRows;  // rows a decode step can carry (row
 inline constexpr int kWireCardsMax = 4;
 inline constexpr int kQuadHops = 2;
 struct WireQuad {
-  int card = -1;                                  // this card in [0, 4); -1 = off (the two-card wire: peer_inbox)
-  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox, this card's included
+  int card = -1;                                       // this card in [0, 4); -1 = off (the two-card wire: peer_inbox)
+  std::array<uint32_t *, kWireCardsMax> inbox{};       // every card's inbox, this card's included (hop 2; also hop 1 when hop1_inbox is null)
+  std::array<uint32_t *, kWireCardsMax> hop1_inbox{};  // optional hybrid intra-RC hop 1 inboxes (card <-> card^1 in local VRAM; null = use inbox)
   bool on() const { return card >= 0; }
   // on, with this card in range and every card's inbox named (a null peer inbox would fault the device)
   bool complete() const {
@@ -61,8 +62,9 @@ constexpr int row_owner(int r, int rows) { return (kWireCardsMax * r + kWireCard
 // One use's mailbox on every card (a sum's, or one shared buffer's): each use needs its own, because a slot holds one
 // pending message. Off by default (card -1).
 struct OwnerMail {
-  int card = -1;                                  // this card in [0, 4)
-  std::array<uint32_t *, kWireCardsMax> inbox{};  // every card's inbox for this use, this card's included
+  int card = -1;                                       // this card in [0, 4)
+  std::array<uint32_t *, kWireCardsMax> inbox{};       // every card's inbox for this use, this card's included
+  std::array<uint32_t *, kWireCardsMax> pair_inbox{};  // optional hybrid intra-RC pair inboxes (card <-> card^1 in local VRAM; null = use inbox)
   bool on() const { return card >= 0; }
   bool complete() const {  // on, this card in range, every inbox named (a null peer inbox would fault the device)
     if (card < 0 || card >= kWireCardsMax) return false;
@@ -86,6 +88,9 @@ struct OwnerMail {
 struct OwnerFlags {  // one use's
   std::array<uint32_t *, kWireCardsMax> lines{};  // every card's flag lines: kOwnerCopyLineBytes of mailbox memory, zeroed once
   uint32_t *count = nullptr;  // this card: kOwnerCopyCountBytes of device memory, zeroed once (its sends)
+  bool host_staged = false;   // true: lines[] alias one shared host-pinned 256-byte block (64 B per sender), polled uncached past L2
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles); 0 = default
+  bool fused_wait = false;    // XEN_HOST_FLAG_WAIT=1 (host_staged): fuse 1-thread peer wait into OwnerCopyFlagWaitHostK
   bool on() const { return count != nullptr; }
 };
 // Measured in the step (sums and shares together): 16 rows +0.2 %, 20 rows -0.3 %, 24 rows -0.7 %, 28 rows -1.2 %, 64
@@ -98,18 +103,34 @@ inline constexpr size_t kOwnerCopyLineBytes = kWireCardsMax * 64, kOwnerCopyCoun
 // must keep a card from writing while a peer still reads the last share: between two shares into one buffer every card
 // finishes an exchange that blocks on every peer after that peer's readers of it (the owner sum of the module that
 // reads the buffer). Off by default.
+// When flags.host_staged is true, host_stage holds one shared double-buffered host-pinned staging buffer of
+// 2 * kPairRows * host_n_max bf16 values: each card copies its own rows once D2H, raises 1 host flag, and readers pull
+// other owners' rows past L1+L2 into local VRAM. Active from min_rows (default kOwnerMinRows = 4) for every n % 128 == 0.
 struct OwnerCopy {
   std::array<sycl::ext::oneapi::bfloat16 *, kWireCardsMax> buf{};  // this call: every card's buffer, this card's included
   OwnerFlags flags{};
+  sycl::ext::oneapi::bfloat16 *host_stage = nullptr;  // host-staged only: shared [2][kPairRows][host_n_max] host-pinned staging
+  int host_n_max = 0;
+  int min_rows = 0;  // 0 = default (kOwnerMinRows when host_staged, kOwnerShareCopyMinRows otherwise); > 0 overrides host_staged threshold
   bool on() const { return flags.on(); }
+  bool host_staged() const { return flags.on() && flags.host_staged && host_stage != nullptr; }
 };
 // An owner sum by copies: each card copies its partial's rows of another owner into that owner's receive buffer (a
 // region per parity and source card: a card's next sum cannot land where its peer still reads), the owner sums its own
 // rows with the three received ones in the mailbox's order: the same bits. Off by default.
+// When flags.host_staged is true, recv[c] is card c's host-pinned double-buffered stage [2][kPairRows][n_max] fp32
+// (same element count owner_sum_copy_elems(n_max)): card c copies only non-own rows into recv[c] (or intra-RC partner
+// rows into pair_recv[c ^ 1] when pair_direct() is set), raises 1 host flag, and owners sum past L1+L2.
 struct OwnerSumCopy {
-  std::array<float *, kWireCardsMax> recv{};  // every card's receive buffer of this use: owner_sum_copy_elems(n_max) fp32
+  std::array<float *, kWireCardsMax> recv{};       // every card's receive buffer of this use: owner_sum_copy_elems(n_max) fp32
   OwnerFlags flags{};
+  std::array<float *, kWireCardsMax> pair_recv{};  // optional hybrid intra-RC receive buffer: owner_sum_pair_copy_elems(n_max) fp32
+  int min_rows = 0;              // 0 = default (kOwnerMinRows when host_staged, kOwnerCopyMinRows otherwise); > 0 overrides host_staged threshold
+  bool batch_copy = false;       // XEN_HOST_BATCH_COPY=1: coalesce small split D2H copies & stage MoE directly to host
+  bool staged_in_place = false;  // internal: caller (MoE CombineSum::fp32_host) already wrote non-own rows to recv/pair_recv
   bool on() const { return flags.on(); }
+  bool host_staged() const { return flags.on() && flags.host_staged; }
+  bool pair_direct() const { return pair_recv[0] && pair_recv[1] && pair_recv[2] && pair_recv[3]; }
 };
 struct PairWire {
   uint32_t *inbox = nullptr;       // this card's (peer-written), 2 x 8 x n_max words
@@ -129,7 +150,8 @@ struct PairWire {
   // On = the owner sum (above; it rules over quad): out gets this card's own rows only. fp32 partials
   // (bf16 / i8 refused); rows >= 4, so every card owns one. Each inbox: owner_sum_words(n_max), owner_mail_init.
   OwnerMail owner{};
-  OwnerSumCopy copy{};  // on (with owner): sums of kOwnerCopyMinRows rows and more go by copies
+  OwnerSumCopy copy{};  // on (with owner): sums of kOwnerCopyMinRows rows and more go by copies (from kOwnerMinRows when host-staged)
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles); 0 = exact prior zero-backoff spin
 };
 // words of one card's inbox for `cards` cards (pair_wire_init fills them)
 size_t pair_wire_words(int n_max, int cards = 2);
@@ -146,12 +168,17 @@ inline constexpr int kOwnerRowsMax = (kPairRows + kWireCardsMax - 1) / kWireCard
 size_t owner_sum_words(int n_max);
 size_t owner_share_words(int n_max);
 size_t owner_sum_copy_elems(int n_max);  // fp32 elements of an owner sum's receive buffer (OwnerSumCopy::recv)
+// Compact hybrid intra-RC pair inbox / receive buffer sizes (card <-> card^1 only: 2 parities x kOwnerRowsMax rows).
+size_t owner_sum_pair_words(int n_max);
+size_t owner_share_pair_words(int n_max);
+size_t owner_sum_pair_copy_elems(int n_max);
 sycl::event owner_mail_init(sycl::queue &q, uint32_t *inbox, size_t words);
 struct OwnerShare {
   OwnerMail mail;             // inboxes of owner_share_words(n_max) each
   uint32_t *error = nullptr;  // device word, 1 after a timed-out wait
   uint64_t wait_cycles = 2800000000ull;
-  OwnerCopy copy{};           // on: shares of kOwnerShareCopyMinRows rows and more go by copies (the mailbox is not touched)
+  OwnerCopy copy{};           // on: shares of kOwnerShareCopyMinRows rows and more go by copies (from kOwnerMinRows when host-staged)
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 // buf bf16 [rows][n] on every card: this card's own rows (owner_rows) go to the other cards, their rows arrive in buf.
 // rows kOwnerMinRows..kPairRows, n % 128 == 0. parity: alternate per call on the same mailbox (or leave a sum between two
@@ -178,6 +205,7 @@ struct PairRowsWire {
   // PairWire::bf16; both cards alike
   bool bf16 = false;
   WireQuad quad{};  // four cards, as PairWire::quad (split stays two-card)
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t pair_rows_wire_words(int rows_max, int n_max, int cards = 2);
 sycl::event pair_rows_wire_init(sycl::queue &q, int rows_max, int n_max, uint32_t *inbox, int cards = 2);
@@ -203,15 +231,76 @@ inline constexpr int kPairSplitSendMinRows = 128;
 // The consumer takes the peer's rows late (pair_split_finish without its wait) from this many
 // rows; under it its mixer halves cost more than the back copy they hide.
 inline constexpr int kPairSplitDeferMinRows = 256;
-inline constexpr int kPairSplitRecvWord = 0, kPairSplitOutWord = 16;  // flag lines (words) in `flags`
+inline constexpr int kPairSplitRecvWord = 0, kPairSplitOutWord = 16;  // flag lines (words) in `flags` (peer mode)
 inline constexpr size_t kPairSplitFlagBytes = 128;
+// Host-staged PairSplit flag layout in one shared host-pinned block: 4 x 64-byte cache lines for recv (0..63 words)
+// and 4 x 64-byte cache lines for out/share (64..127 words), zero false sharing between concurrent PCIe writers.
+inline constexpr int kPairSplitHostRecvWord = 0, kPairSplitHostOutWord = 64;
+inline constexpr size_t kPairSplitHostFlagBytes = 512;
 inline constexpr uint32_t kPairSplitSeqs = 4096;  // seq in [1, kPairSplitSeqs): callers wrap (pair_split_next_seq)
 inline uint32_t pair_split_next_seq(uint32_t seq) { return seq % (kPairSplitSeqs - 1) + 1; }
 inline constexpr size_t kPairSplitSeqTabBytes = kPairSplitSeqs * 16;
 sycl::event pair_split_seq_tab_init(sycl::queue &q, uint32_t *tab);
+
+// Double-buffered host-pinned staging for PairSplit when XEN_P2P_MODE=host (or topo without shared PCIe switch).
+// Owned by the caller (Model / test), shared by all cards of one PairSplit lane or use (PairSplit::host).
+// Peer mode leaves PairSplit::host == nullptr (zero overhead, exact prior behaviour).
+struct SplitHost {
+  static constexpr int kSlots = 2;
+  static constexpr int kMaxShareSets = 8;
+  // Per-sender partial staging [slot][sender card]: each has pair_split_host_part_elems(rows_max, n_max, cards) floats
+  // (reused as bf16 for the bf16 wire). May be nullptr for share-only PairSplit instances (e.g. QSA sel share).
+  float *part[kSlots][kWireCardsMax] = {};
+  // Shared host-pinned staging [slot] for pair_split_finish(all/deferred) and pair_split_share; share_bytes each.
+  void *share[kSlots] = {};
+  size_t share_bytes = 0;
+
+  // Single-submit-thread slot mapping: guarantees any two consecutive seqs land in opposite slots (even if seq skips by lane count).
+  uint32_t part_seq[kSlots] = {};
+  int part_next = 0;
+  uint32_t share_seq[kSlots] = {};
+  int share_next = 0;
+
+  struct PendingShare {
+    uint32_t seq = 0;
+    int m = 0;
+    int tail = 0;
+    int n_sets = 0;
+    struct Set {
+      void *bufs[kWireCardsMax] = {};
+      size_t row_bytes = 0;
+      size_t host_off = 0;
+    } sets[kMaxShareSets];
+  };
+  PendingShare pending[kSlots] = {};
+
+  int part_slot(uint32_t seq) {
+    if (part_seq[0] == seq) return 0;
+    if (part_seq[1] == seq) return 1;
+    const int s = part_next;
+    part_seq[s] = seq;
+    part_next ^= 1;
+    return s;
+  }
+  int share_slot(uint32_t seq) {
+    if (share_seq[0] == seq) return 0;
+    if (share_seq[1] == seq) return 1;
+    const int s = share_next;
+    share_seq[s] = seq;
+    share_next ^= 1;
+    return s;
+  }
+  int find_share_slot(uint32_t seq) const {
+    if (share_seq[0] == seq) return 0;
+    if (share_seq[1] == seq) return 1;
+    return -1;
+  }
+};
+size_t pair_split_host_part_elems(int rows_max, int n_max, int cards = 2);
+
 struct PairSplit {
-  float *recv = nullptr;          // this card: pair_split_recv_elems fp32 (written by the peer's copy)
-  uint32_t *flags = nullptr;      // this card's mailbox, kPairSplitFlagBytes, zeroed once (peer-written)
+  float *recv = nullptr;          // this card: pair_split_recv_elems fp32 (written by the peer's copy; unused when host != nullptr)
+  uint32_t *flags = nullptr;      // peer: this card's mailbox (kPairSplitFlagBytes); host-staged: shared host block (kPairSplitHostFlagBytes)
   float *peer_recv = nullptr;     // the other card's recv
   uint32_t *peer_flags = nullptr; // the other card's flags
   uint32_t *error = nullptr;      // device word, 1 after a timed-out wait
@@ -238,6 +327,8 @@ struct PairSplit {
   int cards = 2, card = 0;
   float *recv_of[kWireCardsMax] = {};
   uint32_t *flags_of[kWireCardsMax] = {};
+  SplitHost *host = nullptr;   // non-null: host-staged double-buffered transport (zero peer BAR traffic)
+  uint32_t spin_backoff = 0;   // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
 size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage
@@ -297,6 +388,8 @@ struct QuadOwnerSum {
   uint64_t wait_cycles = 0;
   uint32_t *error = nullptr;
   uint64_t *wait_span = nullptr;  // as PairSplit::wait_span: [0, 1] = the wait for the partials
+  bool host_staged = false;       // true: recv_flags is 256-byte host-pinned block (64 B/sender), polled uncached past L2
+  uint32_t spin_backoff = 0;      // XEN_SPIN_BACKOFF (GT cycles)
 };
 // The QuadOwnerSum of card sp.card for the m-row sum pair_split_finish(..., SplitRows::owner) would finish with the
 // same arguments; refuses what that call refuses, and recv flag lines that do not start a 64-byte line.

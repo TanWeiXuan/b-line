@@ -223,6 +223,9 @@ class DFlash {
     bf16 *t = nullptr, *tn = nullptr;
     float *part = nullptr, *ykv = nullptr;
     const kernels::PairRowsWire *wire = nullptr;
+    // Optional host-staged split sum (when non-null, prefill_ctx runs pair_split_rows instead of pair_reduce_rows).
+    const kernels::PairSplit *split = nullptr;
+    uint32_t split_seq = 0;
   };
   // row0: the m rows start at prefill_features row row0 (a chunk's context in two parts).
   void prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> &lend, int parity, int row0 = 0);

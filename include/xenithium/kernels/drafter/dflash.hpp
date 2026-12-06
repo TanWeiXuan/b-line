@@ -102,6 +102,8 @@ struct DfTopkWire {
   int32_t *step = nullptr;          // device counter (parity)
   uint32_t *error = nullptr;
   uint64_t wait_cycles = 2800000000ull;
+  uint32_t spin_backoff = 0;        // XEN_SPIN_BACKOFF (GT cycles)
+  uint32_t *hop1_inbox = nullptr;   // optional hybrid intra-RC hop 1 inbox (local VRAM, 0 backoff; null = use inbox)
 };
 inline constexpr size_t kDfTopkWireWords = 2 * kMaxRows * kDfTopK * 2;
 inline constexpr size_t kDfTopkWireWords4 = 2 * kDfTopkWireWords;  // hop 2's slots after hop 1's

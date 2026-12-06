@@ -64,7 +64,22 @@ class Loader {
 
 // HostUncached / HostWC: host USM with ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED /
 // _WRITE_COMBINED (the CPU <-> card request wire of the cold-expert pool).
-enum class MemKind { Device, Shared, Host, HostUncached, HostWC };
+// DevicePeer: device USM that kernels on other cards load from / store to through a pointer the runtime never sees
+// (Fabric::alloc_mailbox), allocated with ZE_MEMORY_COMPRESSION_HINTS_EXT_FLAG_UNCOMPRESSED (uncompressed_policy). The
+// driver may compress device memory: compute runtime 26.35 / 26.44 does on Xe2 cards with peer access once the kernel
+// accepts DRM_XE_VM_BIND_FLAG_DECOMPRESS (seen from Linux 7.2.7, cadc95f; 7.0 has no such flag); before that it kept
+// such memory uncompressed. A peer card's loads and stores do not go through the owner's compression, so the owner
+// reads wrong data from a compressed buffer that a peer wrote. The runtime's own peer paths decompress a buffer before
+// a peer touches it (a copy or a kernel argument
+// on another card, an IPC export); peer residency made with zeContextMakeMemoryResident does not.
+enum class MemKind { Device, Shared, Host, HostUncached, HostWC, DevicePeer };
+
+// Which allocations ask the driver for uncompressed memory: XEN_UNCOMPRESSED, read once (another value throws).
+//   Peer (unset, "peer"): DevicePeer only; every other allocation keeps the driver's choice (compressed where it compresses)
+//   All ("all"): every Device / Shared / DevicePeer allocation (a test: the layout of a driver that never compresses)
+//   None ("none"): none, DevicePeer included (a test: the driver's choice everywhere)
+enum class Uncompressed { Peer, All, None };
+Uncompressed uncompressed_policy();
 
 // Owns one ze_context. Allocations come from Level Zero, not from SYCL, so the
 // engine controls residency (the tiering design depends on it).
@@ -81,7 +96,7 @@ class Context {
   ~Context();
 
   ze_context_handle_t handle() const { return ctx_; }
-  // `device` is required for Device/Shared USM and ignored for Host.
+  // `device` is required for Device/Shared/DevicePeer USM and ignored for Host.
   void *alloc(size_t bytes, MemKind kind, ze_device_handle_t device = nullptr) const;
   void free(void *ptr) const;
   // Physical allocation size of a pointer (proves which memory it landed in).

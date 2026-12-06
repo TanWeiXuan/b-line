@@ -89,6 +89,7 @@ struct PleWait {
   const uint32_t *word = nullptr;  // pinned: the published number (written after the rows)
   uint32_t *error = nullptr;       // pinned
   uint64_t wait_cycles = 2800000000ull;  // >= 1 s at 2.8 GHz
+  uint32_t spin_backoff = 0;             // XEN_SPIN_BACKOFF (GT cycles); 0 = exact prior behaviour
 };
 // rows x emb bf16 elements, emb a multiple of 128.
 sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, const ple_bf16 *emb_host, ple_bf16 *emb_dev);

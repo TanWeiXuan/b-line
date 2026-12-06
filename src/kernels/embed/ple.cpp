@@ -6,6 +6,7 @@
 
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/rows.hpp"
+#include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -46,6 +47,7 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
   const uint32_t *want = w.want, *word = w.word;
   uint32_t *err = w.error;
   const uint64_t cycles = w.wait_cycles;
+  const uint32_t spin_backoff = w.spin_backoff;
   const uint32_t *src = reinterpret_cast<const uint32_t *>(emb_host);
   uint32_t *dst = reinterpret_cast<uint32_t *>(emb_dev);
   return q.parallel_for<PleWaitK>(sycl::nd_range<1>(kItems, kItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -61,7 +63,9 @@ sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, c
       bool ok = d[0] == wv;
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
+        uint32_t delay = 0;
         while (!ok) {
+          mail::spin_pause(delay, spin_backoff);
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
           d = esimd::block_load<uint32_t, 16>(word, uc64);
           ok = d[0] == wv;

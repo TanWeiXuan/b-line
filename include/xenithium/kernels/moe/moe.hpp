@@ -157,6 +157,7 @@ struct MoeCpuLink {
   int min_cold = 2;  // per row: a row routing to fewer of the layer's pool experts keeps them on the card (one cold
                                // read hides behind the hot ones; a row's own count, so batch-invariant)
   uint64_t wait_cycles = 1400000000ull;  // the wait launch's bound (GPU timestamp cycles, ~2.8 GHz: 500 ms)
+  uint32_t spin_backoff = 0;             // XEN_SPIN_BACKOFF (GT cycles)
 };
 
 struct MoeScratch {
@@ -207,6 +208,7 @@ struct MoeWire {
   // On (with owner): the owner sum of steps of kOwnerCopyMinRows rows and more goes by copies (comm/wire.hpp): the
   // combine writes every row's fp32 sum to MoeScratch::acc and kernels::pair_reduce's copy path sums the owner's rows.
   OwnerSumCopy copy{};
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t moe_wire_words(const MoeShape &s);
 sycl::event moe_wire_init(sycl::queue &q, const MoeShape &s, uint32_t *inbox);

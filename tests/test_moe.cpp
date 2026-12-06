@@ -1911,6 +1911,313 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
 
 }  // namespace
 
+// Peer-vs-host bit-exact gate for MoE decode and prefill (XEN_P2P_MODE=peer vs host), TP2 and TP4 shapes,
+// SYCL graphs OFF and ON: compares moe_decode (mailbox + TP4 owner-copy lowered to 4 rows in host mode) and
+// moe_rows (mailbox + split with PairSplitAdd) bit for bit across all cards.
+void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0, int C, const char *tag) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  Model m = m0;
+  m.s.tp = true;
+  m.s.down_bf16 = true;
+  const int H = m.s.hidden, M = 64;
+  std::vector<size_t> ranks;
+  for (int c = 0; c < C; ++c) ranks.push_back(static_cast<size_t>(c));
+  xenithium::Fabric fp(loader, ranks, false, xenithium::util::P2pMode::Peer);
+  xenithium::Fabric fh(loader, ranks, false, xenithium::util::P2pMode::Host);
+
+  struct Env {
+    xenithium::Fabric &f;
+    int C = 0, H = 0, M = 0;
+    std::vector<Card> d;
+    std::vector<k::MoeShape> s;
+    std::vector<k::MoeRowsScratch> rs;
+    std::vector<k::MoeRowsWire> rw;
+    k::PairSplit sp[k::kWireCardsMax];
+    k::SplitHost sp_host;
+    k::OwnerMail own_mail;
+    k::OwnerFlags own_fl[k::kWireCardsMax];
+    float *own_recv[k::kWireCardsMax] = {};
+    std::vector<bf16 *> x_dec, x_pf, out_pf;
+    std::vector<void *> mem;
+
+    void *alloc_dev(int c, size_t bytes, bool zero = false) {
+      bytes = std::max<size_t>(bytes, 4096);
+      void *p = f.alloc(static_cast<size_t>(c), bytes);
+      if (zero) f.compute(static_cast<size_t>(c)).memset(p, 0, bytes).wait();
+      mem.push_back(p);
+      return p;
+    }
+    void *alloc_host_z(size_t bytes) {
+      bytes = std::max<size_t>(bytes, 4096);
+      void *p = f.alloc_host(bytes);
+      std::memset(p, 0, bytes);
+      mem.push_back(p);
+      return p;
+    }
+
+    Env(xenithium::Fabric &fab, const Model &m, int cards, int pf_rows)
+        : f(fab), C(cards), H(m.s.hidden), M(pf_rows), s(static_cast<size_t>(cards), m.s), rs(static_cast<size_t>(cards)),
+          rw(static_cast<size_t>(cards)), x_dec(static_cast<size_t>(cards)), x_pf(static_cast<size_t>(cards)), out_pf(static_cast<size_t>(cards)) {
+      const bool staged = f.host_staged();
+      uint32_t *sp_shared_flags = nullptr;
+      if (staged) {
+        sp_shared_flags = static_cast<uint32_t *>(alloc_host_z(k::kPairSplitHostFlagBytes));
+        const size_t pb = k::pair_split_host_part_elems(M, H, C) * sizeof(float);
+        for (int sl = 0; sl < k::SplitHost::kSlots; ++sl)
+          for (int c = 0; c < C; ++c) sp_host.part[sl][c] = static_cast<float *>(alloc_host_z(pb));
+        sp_host.share_bytes = static_cast<size_t>(M) * static_cast<size_t>(H) * 2 + 256;
+        for (int sl = 0; sl < k::SplitHost::kSlots; ++sl) sp_host.share[sl] = alloc_host_z(sp_host.share_bytes);
+      }
+      for (int c = 0; c < C; ++c) {
+        auto &q = f.compute(c);
+        d.push_back(make_card(f, c, m, C));
+        s[c].cards = C, s[c].card = c;
+        d[c].sc.acc = static_cast<float *>(alloc_dev(c, static_cast<size_t>(k::kMoeRows) * H * 4, true));
+        d[c].wire.inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
+        mem.push_back(d[c].wire.inbox);
+        k::moe_wire_init(q, s[c], d[c].wire.inbox).wait();
+        d[c].wire.error = static_cast<uint32_t *>(alloc_dev(c, 4096, true));
+        d[c].wire.spin_backoff = f.spin_backoff();
+
+        rs[c] = rows_scratch(f, c, s[c], M, m.router_n, mem);
+        rs[c].part = static_cast<float *>(alloc_dev(c, static_cast<size_t>(M) * H * 4, true));
+        rw[c].rows_max = M;
+        rw[c].inbox = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_rows_wire_words(s[c], M) * 4));
+        mem.push_back(rw[c].inbox);
+        k::moe_rows_wire_init(q, s[c], M, rw[c].inbox).wait();
+        rw[c].error = d[c].wire.error;
+        rw[c].spin_backoff = f.spin_backoff();
+
+        sp[c].cards = C, sp[c].card = c, sp[c].rows_max = M, sp[c].n_max = H, sp[c].error = d[c].wire.error, sp[c].spin_backoff = f.spin_backoff();
+        if (staged) {
+          sp[c].flags = sp_shared_flags;
+          sp[c].host = &sp_host;
+        } else {
+          sp[c].recv = static_cast<float *>(alloc_dev(c, k::pair_split_recv_elems(M, H, C) * 4, true));
+          sp[c].flags = static_cast<uint32_t *>(f.alloc_mailbox(c, k::kPairSplitFlagBytes));
+          mem.push_back(sp[c].flags);
+          q.memset(sp[c].flags, 0, k::kPairSplitFlagBytes).wait();
+        }
+        auto *tab = static_cast<uint32_t *>(alloc_dev(c, k::kPairSplitSeqTabBytes));
+        k::pair_split_seq_tab_init(q, tab).wait();
+        sp[c].seq_tab = tab;
+
+        x_dec[c] = static_cast<bf16 *>(alloc_dev(c, static_cast<size_t>(k::kMoeRows) * H * 2));
+        x_pf[c] = static_cast<bf16 *>(alloc_dev(c, static_cast<size_t>(M + 4) * H * 2));
+        out_pf[c] = static_cast<bf16 *>(alloc_dev(c, static_cast<size_t>(M + 4) * H * 2));
+      }
+      for (int c = 0; c < C; ++c) {
+        if (C == 2) {
+          d[c].wire.peer_inbox = d[1 - c].wire.inbox;
+          rw[c].peer_inbox = rw[1 - c].inbox;
+          if (!staged) sp[c].peer_recv = sp[1 - c].recv, sp[c].peer_flags = sp[1 - c].flags;
+        } else {
+          d[c].wire.quad.card = c;
+          rw[c].quad.card = c;
+          for (int o = 0; o < C; ++o) {
+            d[c].wire.quad.inbox[o] = d[o].wire.inbox;
+            rw[c].quad.inbox[o] = rw[o].inbox;
+            if (!staged) sp[c].recv_of[o] = sp[o].recv, sp[c].flags_of[o] = sp[o].flags;
+          }
+        }
+      }
+      if (C == k::kWireCardsMax) {
+        std::array<uint32_t *, k::kWireCardsMax> lines{};
+        if (staged) {
+          auto *sh = static_cast<uint32_t *>(alloc_host_z(k::kOwnerCopyLineBytes));
+          for (int c = 0; c < C; ++c) lines[static_cast<size_t>(c)] = sh;
+        } else {
+          for (int c = 0; c < C; ++c) {
+            lines[static_cast<size_t>(c)] = static_cast<uint32_t *>(f.alloc_mailbox(c, std::max<size_t>(k::kOwnerCopyLineBytes, 4096)));
+            mem.push_back(lines[static_cast<size_t>(c)]);
+            f.compute(c).memset(lines[static_cast<size_t>(c)], 0, 4096).wait();
+          }
+        }
+        for (int c = 0; c < C; ++c) {
+          auto &q = f.compute(c);
+          own_mail.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::owner_sum_words(H) * 4));
+          mem.push_back(own_mail.inbox[c]);
+          k::owner_mail_init(q, own_mail.inbox[c], k::owner_sum_words(H)).wait();
+          own_fl[c].lines = lines;
+          own_fl[c].count = static_cast<uint32_t *>(alloc_dev(c, k::kOwnerCopyCountBytes, true));
+          own_fl[c].host_staged = staged;
+          own_fl[c].spin_backoff = f.spin_backoff();
+          const size_t rb = k::owner_sum_copy_elems(H) * sizeof(float);
+          own_recv[c] = static_cast<float *>(f.alloc_stage(c, rb));
+          mem.push_back(own_recv[c]);
+          q.memset(own_recv[c], 0, rb).wait();
+        }
+        for (int c = 0; c < C; ++c) {
+          std::vector<void *> targets{d[c].out, out_pf[c]};
+          if (own_recv[c]) targets.push_back(own_recv[c]);
+          if (sp[c].recv) targets.push_back(sp[c].recv);
+          f.ready_for_peer_copies(static_cast<size_t>(c), targets);
+        }
+      } else {
+        for (int c = 0; c < C; ++c) {
+          std::vector<void *> targets{out_pf[c]};
+          if (sp[c].recv) targets.push_back(sp[c].recv);
+          f.ready_for_peer_copies(static_cast<size_t>(c), targets);
+        }
+      }
+    }
+    ~Env() {
+      for (int c = 0; c < C; ++c) f.compute(c).wait();
+      for (Card &cd : d) free_card(f, cd);
+      for (void *p : mem) f.release(p);
+    }
+    uint32_t take_err() {
+      uint32_t any = 0;
+      for (int c = 0; c < C; ++c) {
+        uint32_t x = 0;
+        f.compute(c).memcpy(&x, d[c].wire.error, 4).wait();
+        f.compute(c).memset(d[c].wire.error, 0, 4).wait();
+        any |= x;
+      }
+      return any;
+    }
+  };
+
+  Env ep(fp, m, C, M), eh(fh, m, C, M);
+  const auto xb_dec = bits_of(make_x(H, 6100u + static_cast<unsigned>(C), k::kStepRows32));
+  const auto xb_pf = bits_of(make_x(H, 6200u + static_cast<unsigned>(C), M + 4));
+  for (Env *pe : {&ep, &eh})
+    for (int c = 0; c < C; ++c) {
+      pe->f.compute(c).memcpy(pe->x_dec[c], xb_dec.data(), xb_dec.size() * 2).wait();
+      pe->f.compute(c).memcpy(pe->x_pf[c], xb_pf.data(), xb_pf.size() * 2).wait();
+    }
+
+  auto run_graph = [&](Env &e, int reps, auto &&body) {
+    std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+    for (int c = 0; c < C; ++c) g.emplace_back(e.f.compute(c).get_context(), e.f.compute(c).get_device());
+    for (int c = 0; c < C; ++c) g[static_cast<size_t>(c)].begin_recording(e.f.compute(c));
+    body(e);
+    for (int c = 0; c < C; ++c) g[static_cast<size_t>(c)].end_recording();
+    std::vector<sx::command_graph<sx::graph_state::executable>> ex;
+    for (int c = 0; c < C; ++c) ex.push_back(g[static_cast<size_t>(c)].finalize());
+    for (int rep = 0; rep < reps; ++rep) {
+      for (int c = 0; c < C; ++c) e.f.compute(c).ext_oneapi_graph(ex[static_cast<size_t>(c)]);
+      for (int c = 0; c < C; ++c) e.f.compute(c).wait_and_throw();
+    }
+  };
+
+  auto err_tag = [](uint32_t erp, uint32_t erh) -> std::string {
+    return std::string(erp ? " PEER_TIMEOUT" : "") + (erh ? " HOST_TIMEOUT" : "");
+  };
+
+  // 1. Decode moe_decode (TP2 pair / TP4 quad): graphs OFF and ON
+  int par = 0;
+  for (const bool graph : {false, true})
+    for (const int rows : {1, 4, 8, 16}) {
+      const int p0 = par;
+      par ^= 1;
+      auto step = [&](Env &e) {
+        for (int c = 0; c < C; ++c) k::moe_decode(e.f.compute(c), e.s[c], rows, e.x_dec[c], e.d[c].w, e.d[c].sc, &e.d[c].wire, p0, e.d[c].out);
+      };
+      if (graph) {
+        run_graph(ep, 2, step);
+        run_graph(eh, 2, step);
+      } else {
+        for (Env *pe : {&ep, &eh}) {
+          step(*pe);
+          for (int c = 0; c < C; ++c) pe->f.compute(c).wait_and_throw();
+        }
+      }
+      bool same = true;
+      for (int c = 0; c < C; ++c) same &= read16(ep.f.compute(c), ep.d[c].out, static_cast<size_t>(rows) * H) == read16(eh.f.compute(c), eh.d[c].out, static_cast<size_t>(rows) * H);
+      const uint32_t erp = ep.take_err(), erh = eh.take_err(), er = erp | erh;
+      expect(same && er == 0, std::string(tag) + " peer-vs-host TP" + std::to_string(C) + " moe_decode rows=" + std::to_string(rows) +
+                                  " graph=" + (graph ? "on" : "off") + ": bit-identical" + err_tag(erp, erh));
+    }
+
+  // 2. Decode TP4 moe_decode owner+copy (host mode lowers copy path to 4 rows): graphs OFF and ON
+  if (C == k::kWireCardsMax) {
+    for (const bool graph : {false, true})
+      for (const int rows : {4, 12, 24, 32}) {
+        auto step = [&](Env &e) {
+          for (int p = 0; p < 2; ++p)
+            for (int c = 0; c < C; ++c) {
+              k::MoeWire w = e.d[c].wire;
+              w.owner = e.own_mail, w.owner.card = c;
+              w.copy.flags = e.own_fl[c];
+              for (int o = 0; o < C; ++o) w.copy.recv[static_cast<size_t>(o)] = e.own_recv[o];
+              k::moe_decode(e.f.compute(c), e.s[c], rows, e.x_dec[c], e.d[c].w, e.d[c].sc, &w, p, e.d[c].out);
+            }
+        };
+        if (graph) {
+          run_graph(ep, 2, step);
+          run_graph(eh, 2, step);
+        } else {
+          for (Env *pe : {&ep, &eh}) {
+            step(*pe);
+            for (int c = 0; c < C; ++c) pe->f.compute(c).wait_and_throw();
+          }
+        }
+        bool same = true;
+        for (int c = 0; c < C; ++c) {
+          const k::RowRange own = k::owner_rows(c, rows);
+          const auto gp = read16(ep.f.compute(c), ep.d[c].out + static_cast<size_t>(own.lo) * H, static_cast<size_t>(own.rows()) * H);
+          const auto gh = read16(eh.f.compute(c), eh.d[c].out + static_cast<size_t>(own.lo) * H, static_cast<size_t>(own.rows()) * H);
+          same &= gp == gh;
+        }
+        const uint32_t erp = ep.take_err(), erh = eh.take_err(), er = erp | erh;
+        expect(same && er == 0, std::string(tag) + " peer-vs-host TP4 moe_decode owner+copy rows=" + std::to_string(rows) +
+                                    " graph=" + (graph ? "on" : "off") + ": bit-identical" + err_tag(erp, erh));
+      }
+  }
+
+  // 3. Prefill moe_rows (mailbox + split with PairSplitAdd): graphs OFF and ON
+  uint32_t seq = 0;
+  for (const bool split_mode : {false, true})
+    for (const bool graph : {false, true}) {
+      const int p0 = par;
+      par ^= 1;
+      const uint32_t s1 = seq = k::pair_split_next_seq(seq);
+      const uint32_t s2 = seq = k::pair_split_next_seq(seq);
+      auto run_once = [&](Env &e, uint32_t sq) {
+        if (!split_mode) {
+          for (int c = 0; c < C; ++c) {
+            k::MoeRowsWire w = e.rw[c];
+            w.split = false;
+            k::moe_rows(e.f.compute(c), e.s[c], M, e.x_pf[c], e.d[c].w, e.rs[c], &w, p0, e.out_pf[c]);
+          }
+        } else {
+          sycl::queue *qs[k::kWireCardsMax];
+          const float *parts[k::kWireCardsMax];
+          bf16 *outs[k::kWireCardsMax];
+          k::PairSplitAdd add[k::kWireCardsMax];
+          for (int c = 0; c < C; ++c) {
+            k::MoeRowsWire w = e.rw[c];
+            w.split = true;
+            k::moe_rows(e.f.compute(c), e.s[c], M, e.x_pf[c], e.d[c].w, e.rs[c], &w, p0, e.out_pf[c]);
+            qs[c] = &e.f.compute(c), parts[c] = e.rs[c].part, outs[c] = e.out_pf[c];
+            add[c] = k::PairSplitAdd{e.rs[c].sy, e.rs[c].sg};
+          }
+          k::pair_split_rows(qs, M, H, parts, outs, e.sp, sq, add);
+        }
+      };
+      if (graph) {
+        auto rec = [&](Env &e) {
+          run_once(e, s1);
+          if (split_mode) run_once(e, s2);
+        };
+        run_graph(ep, 2, rec);
+        run_graph(eh, 2, rec);
+      } else {
+        for (Env *pe : {&ep, &eh}) {
+          run_once(*pe, s1);
+          for (int c = 0; c < C; ++c) pe->f.compute(c).wait_and_throw();
+        }
+      }
+      bool same = true;
+      for (int c = 0; c < C; ++c) same &= read16(ep.f.compute(c), ep.out_pf[c], static_cast<size_t>(M) * H) == read16(eh.f.compute(c), eh.out_pf[c], static_cast<size_t>(M) * H);
+      const uint32_t erp = ep.take_err(), erh = eh.take_err(), er = erp | erh;
+      expect(same && er == 0, std::string(tag) + " peer-vs-host TP" + std::to_string(C) + " moe_rows (" +
+                                  (split_mode ? "split+add" : "mailbox") + ", M=" + std::to_string(M) + ", graph=" + (graph ? "on" : "off") +
+                                  "): bit-identical" + err_tag(erp, erh));
+    }
+}
+
 int main() {
   try {
     const auto loader = xenithium::l0::Loader::open();
@@ -1930,6 +2237,7 @@ int main() {
       test_one(f, tp, "small, TP");
       test_wide(f, tp, "small, TP");
       if (two) test_cards(f, tp, "small, TP");
+      if (two) test_moe_peer_vs_host(loader, tp, 2, "small, TP");
       for (int M : {1, 37, 300}) test_rows(f, small, "small, moe_rows", M);
       // the routed experts in a block-Hadamard basis (x: 128-blocks, h: 64-blocks)
       Model rot = small;
@@ -1979,6 +2287,7 @@ int main() {
       tp4_wide.s.rows_cap = k::kMoeRows;
       test_cards(f4, tp4_wide, "model dims, TP4, 64-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
+      test_moe_peer_vs_host(loader, tp4, k::kWireCardsMax, "model dims, TP4");
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
     }

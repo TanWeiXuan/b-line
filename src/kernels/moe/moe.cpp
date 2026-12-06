@@ -51,7 +51,7 @@ template <int M, int KS, bool A8, bool FH, int MC, int PK, int TW, bool OV>
 class MoeDownK;
 // How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
 // sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
-enum class CombineSum { local, pair, quad, owner, fp32 };  // fp32: every row's sum to sc.acc, no exchange (the owner sum by copies follows)
+enum class CombineSum { local, pair, quad, owner, fp32, fp32_host };  // fp32: sc.acc; fp32_host: own to sc.acc, non-own directly to host/pair stage
 template <int M, CombineSum SUM>
 class MoeCombineK;
 
@@ -1322,7 +1322,9 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
           bool ok = d[0] == req;
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
+            uint32_t delay = 0;
             while (!ok) {
+              mail::spin_pause(delay, cpu.spin_backoff);
               esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
               d = esimd::block_load<uint32_t, 16>(dp, uc64);
               ok = d[0] == req;
@@ -1412,6 +1414,15 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
   const mail::QuadPeers qp = SUM == CombineSum::quad ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = 2ull * kMoeRows * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
   const mail::OwnerBoxes boxes = SUM == CombineSum::owner ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
+  // Extract only the scalar wire fields used on the device so the full 200-byte MoeWire struct is never captured into
+  // the ESIMD kernel argument payload: with it, quad / owner reached 528 / 536 payload bytes (zeInfo) and the route
+  // pointer came in wrong on TP4 (GPU page faults at row_n / shared_gate); every ESIMD kernel that runs stays <= 512
+  // bytes (scripts/esimd-payload-check.py).
+  const uint64_t wait_cycles = wire.wait_cycles;
+  uint32_t *const wire_error = wire.error;
+  const uint32_t spin_backoff = wire.spin_backoff;
+  uint32_t *const wire_inbox = wire.inbox;
+  uint32_t *const wire_peer_inbox = wire.peer_inbox;
   const uint32_t opaque0 = static_cast<uint32_t>(rows < 0);  // 0: a kernel argument the compiler cannot know
   float *accbuf = sc.acc;
   return q.parallel_for<MoeCombineK<kM, SUM>>(
@@ -1456,40 +1467,109 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
           return;
         }
         if constexpr (SUM == CombineSum::owner) {  // The row's owner sums, the other cards send
-          if (!mail::owner_sum<COLS>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wire.wait_cycles, wire.error, opaque0)) return;
+          if (!mail::owner_sum<COLS>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wait_cycles, wire_error, opaque0, spin_backoff)) return;
         } else if constexpr (SUM == CombineSum::quad) {  // Four cards, ((p0 + p1) + (p2 + p3)) on every card
           const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
-          acc = mail::quad_sum<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wire.wait_cycles, wire.error);
+          acc = mail::quad_sum<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
         } else if constexpr (SUM == CombineSum::pair) {
           constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                 esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<256>};
           const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;  // by capacity: shapes may alternate
           esimd::simd<uint32_t, COLS> mine = acc.template bit_cast_view<uint32_t>();
           mine.merge(esimd::simd<uint32_t, COLS>(0x7fc00000u), mine == kMoeMailEmpty);
-          esimd::block_store<uint32_t, COLS>(wire.peer_inbox + at, mine, uc);
+          esimd::block_store<uint32_t, COLS>(wire_peer_inbox + at, mine, uc);
           // No fence here: the words are their own flags, so nothing orders this store against
           // the load below (a system-scope fence at this point waited for the PCIe write).
-          esimd::simd<uint32_t, COLS> got = esimd::block_load<uint32_t, COLS>(wire.inbox + at, uc);
+          esimd::simd<uint32_t, COLS> got = esimd::block_load<uint32_t, COLS>(wire_inbox + at, uc);
           bool ok = !(got == kMoeMailEmpty).any();
           if (!ok) {
             const uint64_t t0 = esimd::rdtsc();
+            uint32_t delay = 0;
             while (!ok) {
+              mail::spin_pause(delay, spin_backoff);
               esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
-              got = esimd::block_load<uint32_t, COLS>(wire.inbox + at, uc);
+              got = esimd::block_load<uint32_t, COLS>(wire_inbox + at, uc);
               ok = !(got == kMoeMailEmpty).any();
-              if (!ok && esimd::rdtsc() - t0 > wire.wait_cycles) break;
+              if (!ok && esimd::rdtsc() - t0 > wait_cycles) break;
             }
           }
           if (!ok) {
-            wire.error[0] = 1u;
+            wire_error[0] = 1u;
             got = 0x7fc00000u;
           }
-          esimd::block_store<uint32_t, COLS>(wire.inbox + at, esimd::simd<uint32_t, COLS>(kMoeMailEmpty), uc);
+          esimd::block_store<uint32_t, COLS>(wire_inbox + at, esimd::simd<uint32_t, COLS>(kMoeMailEmpty), uc);
           const esimd::simd<float, COLS> other = got.template bit_cast_view<float>();
           acc = acc + other;
         }
         const esimd::simd<bf16, COLS> o = acc;
         o.copy_to(out + static_cast<size_t>(r) * H + c0);
+      });
+}
+
+// Direct host-staged combine (XEN_HOST_BATCH_COPY=1): writes this card's own rows to local VRAM sc.acc (cached) and
+// writes non-own rows directly via uncached stores (mail::kUc) into host-pinned OwnerSumCopy::recv[card] (and into
+// intra-RC pair_recv[card ^ 1] when pair_direct() is set), eliminating the 48x VRAM sc.acc spill/reload and 1-2
+// serialized D2H q.memcpy launches per layer on the MoE copy path. Kept separate from combine<> so its ESIMD capture
+// payload stays minimal (well below the 512-byte limit).
+template <int kM>
+sycl::event combine_fp32_host(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire &wire, int parity) {
+  constexpr int COLS = kOwnerCombineCols;
+  static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
+  static_assert(COLS % 64 == 0, "direct host stores use 64-float uncached blocks");
+  static_assert(kMoeRows == kPairRows, "host-staged combine layout matches OwnerSumCopy");
+  const int H = s.hidden, slots = kM * s.topk, topk = s.topk, chunks = H / COLS;
+  const int card = wire.owner.card, partner = card ^ 1;
+  const RowRange own = owner_rows(card, rows);
+  const RowRange prows = owner_rows(partner, rows);
+  const MoeRoute *rt = sc.route;
+  const float *part = sc.partial;
+  float *accbuf = sc.acc;
+  float *host_stage = wire.copy.recv[static_cast<size_t>(card)] + static_cast<size_t>(parity) * kPairRows * static_cast<size_t>(H);
+  float *pair_dst = wire.copy.pair_direct()
+                        ? (wire.copy.pair_recv[static_cast<size_t>(partner)] + static_cast<size_t>(parity) * kOwnerRowsMax * static_cast<size_t>(H))
+                        : nullptr;
+  return q.parallel_for<MoeCombineK<kM, CombineSum::fp32_host>>(
+      sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, static_cast<size_t>(chunks % 8 == 0 ? 8 : 1)}),
+      [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
+        const int n = rt->row_n[r];
+        const int16_t *rs = &rt->row_slot[r][0];
+        const float *wrow = &rt->weight[r][0];
+        esimd::simd<float, COLS> acc(0.f);
+        const float *pr = part + (kRankedScratch<kM> ? 0 : static_cast<size_t>(r) * H) + c0;
+        auto term = [&](int j, int u) SYCL_ESIMD_FUNCTION {
+          if constexpr (kRankedScratch<kM>) return pr + static_cast<size_t>(ranked_entry(r, j, topk)) * H;
+          else return pr + static_cast<size_t>(u) * kM * H;
+        };
+        for (int k0 = 0; k0 < n; k0 += 8) {
+          esimd::simd<float, COLS> pv[8];
+          float wv[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            const int jj = k0 + j < n ? k0 + j : n - 1;
+            const int u = rs[jj];
+            pv[j] = esimd::block_load<float, COLS>(term(jj, u));
+            wv[j] = k0 + j < n ? wrow[u] : 0.f;
+          }
+#pragma unroll
+          for (int j = 0; j < 8; ++j)
+            if (wv[j] != 0.f) acc = pv[j] * wv[j] + acc;
+        }
+        {
+          const float g = rt->shared_gate[r];
+          const esimd::simd<float, COLS> p = esimd::block_load<float, COLS>(term(topk, slots));
+          acc = p * g + acc;
+        }
+        if (r >= own.lo && r < own.hi) {
+          acc.copy_to(accbuf + static_cast<size_t>(r) * H + c0);
+          return;
+        }
+        float *dst = (pair_dst && r >= prows.lo && r < prows.hi)
+                         ? (pair_dst + static_cast<size_t>(r - prows.lo) * H + c0)
+                         : (host_stage + static_cast<size_t>(r) * H + c0);
+#pragma unroll
+        for (int p = 0; p < COLS / 64; ++p)
+          esimd::block_store<float, 64>(dst + p * 64, esimd::simd<float, 64>(acc.template select<64, 1>(p * 64)), mail::kUc);
       });
 }
 
@@ -1727,10 +1807,16 @@ namespace {
 template <int kM>
 sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire *wire, int parity, bf16 *out) {
   if (!wire) return combine<kM, CombineSum::local>(q, s, rows, sc, MoeWire{}, 0, out);
-  if (wire->owner.on() && wire->copy.on() && sc.acc && rows >= kOwnerCopyMinRows) {  // the owner sum by copies
-    combine<kM, CombineSum::fp32>(q, s, rows, sc, MoeWire{}, 0, out);
+  const int copy_min = wire->copy.min_rows > 0 ? wire->copy.min_rows : (wire->copy.host_staged() ? kOwnerMinRows : kOwnerCopyMinRows);
+  if (wire->owner.on() && wire->copy.on() && sc.acc && rows >= copy_min) {  // the owner sum by copies
     PairWire pw;
-    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.owner = wire->owner, pw.copy = wire->copy;
+    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.owner = wire->owner, pw.copy = wire->copy, pw.spin_backoff = wire->spin_backoff;
+    if (wire->copy.host_staged() && wire->copy.batch_copy && wire->owner.complete() && wire->copy.recv[static_cast<size_t>(wire->owner.card)]) {
+      combine_fp32_host<kM>(q, s, rows, sc, *wire, parity & 1);
+      pw.copy.staged_in_place = true;
+    } else {
+      combine<kM, CombineSum::fp32>(q, s, rows, sc, MoeWire{}, 0, out);
+    }
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
   if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);

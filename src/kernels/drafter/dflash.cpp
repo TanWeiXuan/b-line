@@ -13,6 +13,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/util/gumbel.hpp"
+#include "comm/mailbox_esimd.hpp"
 
 namespace xenithium::kernels {
 namespace {
@@ -556,7 +557,8 @@ size_t df_topk_scratch_bytes(int n) {
 // df_topk's mailbox hop: this card's [rows][16] list (src) out to the peer's inbox, the peer's into dst (zero + error
 // bit on a timeout). bump: the step counter moves after this hop (the last hop of a call).
 template <class Name>
-void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t *src, uint64_t *dst, uint32_t *inbox, uint32_t *peer_inbox, bool bump) {
+void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t *src, uint64_t *dst, uint32_t *inbox, uint32_t *peer_inbox, bool bump,
+                   uint32_t spin_backoff) {
   namespace esimd = sycl::ext::intel::esimd;
   int32_t *step = w.step;
   uint32_t *error = w.error;
@@ -576,7 +578,9 @@ void topk_exchange(sycl::queue &q, const DfTopkWire &w, int rows, const uint64_t
       bool ok = (got != kMailEmpty).all();
       if (!ok) {
         const uint64_t t0 = esimd::rdtsc();
+        uint32_t delay = 0;
         while (!ok) {
+          mail::spin_pause(delay, spin_backoff);
           esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
           got = esimd::block_load<uint32_t, W>(inbox + slot, uc);
           ok = (got != kMailEmpty).all();
@@ -670,15 +674,16 @@ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n
   if (!wired) return topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, false, keys);
   const DfTopkWire w = *wire;
   if (!w.peer2_inbox) {  // two cards
-    topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, w.inbox, w.peer_inbox, true);
+    topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, w.inbox, w.peer_inbox, true, w.spin_backoff);
     return topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, true, keys);
   }
-  // four cards: hop 1 with card ^ 1 into m1, hop 2 with card ^ 2 (its own slots, the same parity:
-  // the step counter moves after hop 2)
+  // four cards: hop 1 with card ^ 1 into m1 (direct local VRAM with 0 backoff when hop1_inbox is set), hop 2 with
+  // card ^ 2 (its own slots, the same parity: the step counter moves after hop 2)
   uint64_t *m1 = pk + static_cast<size_t>(kMaxRows) * kDfTopK;
-  topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, w.inbox, w.peer_inbox, false);
+  uint32_t *const h1_in = w.hop1_inbox ? w.hop1_inbox : w.inbox;
+  topk_exchange<DfTopkMerge>(q, w, rows, rk, pk, h1_in, w.peer_inbox, false, w.hop1_inbox ? 0u : w.spin_backoff);
   topk_merge_lists<DfTopkMergeLists>(q, rows, rk, pk, true, m1);
-  topk_exchange<DfTopkMerge2>(q, w, rows, m1, pk, w.inbox + kDfTopkWireWords, w.peer2_inbox + kDfTopkWireWords, true);
+  topk_exchange<DfTopkMerge2>(q, w, rows, m1, pk, w.inbox + kDfTopkWireWords, w.peer2_inbox + kDfTopkWireWords, true, w.spin_backoff);
   return topk_merge_lists<DfTopkMergeLists2>(q, rows, m1, pk, true, keys);
 }
 

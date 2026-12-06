@@ -314,6 +314,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memset(cd.h, 0, R * ipc_ * 2);
     q.memset(cd.rec, 0, k::kMaxSegs * k::kSegRec * 4);
     cd.wire.error = static_cast<uint32_t *>(dev(64));
+    cd.wire.spin_backoff = fab.spin_backoff();
     q.memset(cd.wire.error, 0, 64);
     if (C > 1) {  // TP1: no wire (the sums are the card's own partials, the top-k its own list)
       const size_t tw_words = C == 4 ? k::kDfTopkWireWords4 : k::kDfTopkWireWords;  // two hops at four cards
@@ -326,6 +327,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     cd.tw.step = static_cast<int32_t *>(dev(64));
     q.memset(cd.tw.step, 0, 64);
     cd.tw.error = cd.wire.error + 1;  // its own word (wire_error: bit 0 the sums, bit 1 the top-k merge)
+    cd.tw.spin_backoff = fab.spin_backoff();
     if (opt.ctx_defer > 0) {  // the deferred context's rows, scratch and many-row wire
       const size_t B = static_cast<size_t>(opt.ctx_defer);
       cd.backlog = static_cast<bf16 *>(dev(NS * B * fcols_ * 2));
@@ -341,6 +343,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
         cd.fl_wire.inbox = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::pair_rows_wire_words(opt.ctx_defer, H, C) * 4));
         cd.mem.push_back(cd.fl_wire.inbox);
         cd.fl_wire.error = cd.wire.error;
+        cd.fl_wire.spin_backoff = fab.spin_backoff();
       }
     }
     if (c == 0 && !ds) {
@@ -378,13 +381,28 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     }
   }
   if (C == 4) {  // the four-card sums (recursive doubling, every inbox by the host), the top-k in two hops
+    const bool staged = fab.host_staged();
+    const bool pair_dir = fab.pair_direct_peer();
+    const util::HostTransportTuning &tune = fab.host_tuning();
     k::WireQuad dq, rq;
-    for (int c = 0; c < C; ++c) dq.inbox[c] = cards_[static_cast<size_t>(c)].wire.inbox, rq.inbox[c] = cards_[static_cast<size_t>(c)].fl_wire.inbox;
+    for (int c = 0; c < C; ++c) {
+      const size_t sc = static_cast<size_t>(c);
+      dq.inbox[sc] = cards_[sc].wire.inbox;
+      rq.inbox[sc] = cards_[sc].fl_wire.inbox;
+      if (pair_dir) {
+        dq.hop1_inbox[sc] = static_cast<uint32_t *>(fab.alloc_pair_mailbox(sc, sc ^ 1, k::pair_wire_words(H, 2) * 4));
+        cards_[sc].mem.push_back(dq.hop1_inbox[sc]);
+        k::pair_wire_init(fab.compute(sc), H, dq.hop1_inbox[sc], 2).wait();
+        cards_[sc].tw.hop1_inbox = static_cast<uint32_t *>(fab.alloc_pair_mailbox(sc, sc ^ 1, k::kDfTopkWireWords * 4));
+        cards_[sc].mem.push_back(cards_[sc].tw.hop1_inbox);
+        k::df_topk_wire_init(fab.compute(sc), cards_[sc].tw.hop1_inbox, k::kDfTopkWireWords).wait();
+      }
+    }
     for (int c = 0; c < C; ++c) {
       Card &cd = cards_[static_cast<size_t>(c)];
       cd.wire.quad = dq;
       cd.wire.quad.card = c;
-      cd.tw.peer_inbox = cards_[static_cast<size_t>(c ^ 1)].tw.inbox;
+      cd.tw.peer_inbox = pair_dir ? cards_[static_cast<size_t>(c ^ 1)].tw.hop1_inbox : cards_[static_cast<size_t>(c ^ 1)].tw.inbox;
       cd.tw.peer2_inbox = cards_[static_cast<size_t>(c ^ 2)].tw.inbox;
       k::pair_wire_init(fab.compute(static_cast<size_t>(c)), H, cd.wire.inbox, C).wait();
       if (cd.fl_wire.inbox) {
@@ -405,35 +423,83 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     };
     k::OwnerMail sum_mail, share_mail;
     std::array<uint32_t *, k::kWireCardsMax> sum_lines{}, share_lines{};
-    std::array<float *, k::kWireCardsMax> recv{};
+    std::array<float *, k::kWireCardsMax> recv{}, pair_recv{};
+    bf16 *share_stage = nullptr;
+    if (staged) {
+      auto *sl = static_cast<uint32_t *>(zeroed(0, k::kOwnerCopyLineBytes, true));
+      auto *shl = static_cast<uint32_t *>(zeroed(0, k::kOwnerCopyLineBytes, true));
+      for (int c = 0; c < C; ++c) sum_lines[static_cast<size_t>(c)] = sl, share_lines[static_cast<size_t>(c)] = shl;
+      const size_t stage_bytes = 2ull * k::kPairRows * static_cast<size_t>(H) * sizeof(bf16);
+      share_stage = static_cast<bf16 *>(fab.alloc_host(stage_bytes));
+      cards_[0].mem.push_back(share_stage);
+      std::memset(share_stage, 0, stage_bytes);
+    }
     for (int c = 0; c < C; ++c) {
       const size_t sc = static_cast<size_t>(c);
       sum_mail.inbox[sc] = static_cast<uint32_t *>(zeroed(c, k::owner_sum_words(H) * 4, true));
       share_mail.inbox[sc] = static_cast<uint32_t *>(zeroed(c, k::owner_share_words(H) * 4, true));
       k::owner_mail_init(fab.compute(sc), sum_mail.inbox[sc], k::owner_sum_words(H)).wait();
       k::owner_mail_init(fab.compute(sc), share_mail.inbox[sc], k::owner_share_words(H)).wait();
-      sum_lines[sc] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
-      share_lines[sc] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
-      recv[sc] = static_cast<float *>(zeroed(c, k::owner_sum_copy_elems(H) * sizeof(float), false));
+      if (pair_dir) {
+        const size_t spw = k::owner_sum_pair_words(H), shpw = k::owner_share_pair_words(H);
+        sum_mail.pair_inbox[sc] = static_cast<uint32_t *>(fab.alloc_pair_mailbox(sc, sc ^ 1, spw * 4));
+        share_mail.pair_inbox[sc] = static_cast<uint32_t *>(fab.alloc_pair_mailbox(sc, sc ^ 1, shpw * 4));
+        cards_[sc].mem.push_back(sum_mail.pair_inbox[sc]);
+        cards_[sc].mem.push_back(share_mail.pair_inbox[sc]);
+        k::owner_mail_init(fab.compute(sc), sum_mail.pair_inbox[sc], spw).wait();
+        k::owner_mail_init(fab.compute(sc), share_mail.pair_inbox[sc], shpw).wait();
+        const size_t pr_bytes = k::owner_sum_pair_copy_elems(H) * sizeof(float);
+        pair_recv[sc] = static_cast<float *>(fab.alloc_pair_mailbox(sc, sc ^ 1, pr_bytes));
+        cards_[sc].mem.push_back(pair_recv[sc]);
+        fab.compute(sc).memset(pair_recv[sc], 0, pr_bytes).wait();
+      }
+      if (!staged) {
+        sum_lines[sc] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
+        share_lines[sc] = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyLineBytes, true));
+      }
+      const size_t recv_bytes = k::owner_sum_copy_elems(H) * sizeof(float);
+      recv[sc] = static_cast<float *>(fab.alloc_stage(sc, recv_bytes));
+      cards_[sc].mem.push_back(recv[sc]);
+      fab.compute(sc).memset(recv[sc], 0, recv_bytes).wait();
     }
     for (int c = 0; c < C; ++c) {
       Card &cd = cards_[static_cast<size_t>(c)];
       cd.own_wire = cd.wire;
+      cd.own_wire.bf16 = false;
       cd.own_wire.owner = sum_mail;
       cd.own_wire.owner.card = c;
       cd.own_wire.copy.recv = recv;
+      if (pair_dir) cd.own_wire.copy.pair_recv = pair_recv;
       cd.own_wire.copy.flags.lines = sum_lines;
       cd.own_wire.copy.flags.count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
+      cd.own_wire.copy.flags.host_staged = staged;
+      cd.own_wire.copy.flags.spin_backoff = fab.spin_backoff();
+      cd.own_wire.copy.flags.fused_wait = staged && tune.flag_wait;
+      cd.own_wire.copy.min_rows = staged ? util::owner_sum_copy_min_rows(staged, tune.small_mail) : 0;
+      cd.own_wire.copy.batch_copy = staged && tune.batch_copy;
       cd.own_share = k::OwnerShare{share_mail, cd.wire.error, cd.wire.wait_cycles};
       cd.own_share.mail.card = c;
+      cd.own_share.spin_backoff = fab.spin_backoff();
       cd.own_share.copy.flags.lines = share_lines;
       cd.own_share.copy.flags.count = static_cast<uint32_t *>(zeroed(c, k::kOwnerCopyCountBytes, false));
+      cd.own_share.copy.flags.host_staged = staged;
+      cd.own_share.copy.flags.spin_backoff = fab.spin_backoff();
+      cd.own_share.copy.flags.fused_wait = staged && tune.flag_wait;
+      cd.own_share.copy.min_rows = staged ? util::owner_share_copy_min_rows(staged, tune.small_mail) : 0;
+      if (staged) {
+        cd.own_share.copy.host_stage = share_stage;
+        cd.own_share.copy.host_n_max = H;
+      }
     }
     // Every buffer the peers' copies land in (the sums' receive buffers, the shared outputs), mapped on them now: a
     // pass's first copy into an unmapped one stalls until the owner's wait times out (Fabric::ready_for_peer_copies).
-    for (int c = 0; c < C; ++c) {
-      const Card &cd = cards_[static_cast<size_t>(c)];
-      fab.ready_for_peer_copies(static_cast<size_t>(c), std::array<void *, 4>{recv[static_cast<size_t>(c)], cd.t, cd.mix, cd.mlp});
+    if (!staged) {
+      for (int c = 0; c < C; ++c) {
+        const Card &cd = cards_[static_cast<size_t>(c)];
+        fab.ready_for_peer_copies(static_cast<size_t>(c), std::array<void *, 4>{recv[static_cast<size_t>(c)], cd.t, cd.mix, cd.mlp});
+      }
+    } else if (pair_dir) {
+      for (int c = 0; c < C; ++c) fab.ready_for_peer_copies(static_cast<size_t>(c), pair_recv[static_cast<size_t>(c)]);
     }
   }
   host_ = static_cast<int32_t *>(fab.alloc_host(kHostWords * 4));
@@ -701,7 +767,11 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   // into its peers' `out`: safe by the pass's order, because the next sum into the same buffer completes on a card only
   // after every peer sent the partial of that sum, and a peer's GEMM that makes it is queued behind its readers of `out`.
   auto reduce = [&](Card &cd, sycl::queue &q, int rows, int parity, bf16 *Card::*out) {
-    if (C != 4 || rows < kOwnerSumRows) {
+    // Host-staged default: owner path from kOwnerMinRows (4) on fp32 wire; with XEN_HOST_SMALL_MAIL=1 restores peer's
+    // kOwnerSumRows (32) threshold so small batches use 1-launch WireQuad instead of 6-7 copy/flag/take commands.
+    const int own_min = util::dflash_owner_sum_min_rows(fab_.host_staged(), wire_bf16_, fab_.host_tuning().small_mail);
+    const bool use_own = C == 4 && rows >= own_min;
+    if (!use_own) {
       k::pair_reduce(q, rows, H, cd.part, wire_of(cd), parity, cd.*out);
       return;
     }
@@ -1017,7 +1087,22 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     k::df_rec_set(q, cd.pf_rec, pos0, slot);
     k::pf_dense(q, m, cd.fc, cd.feat_pf + static_cast<size_t>(row0) * fcols_, fcols_, k::PfOut{lend[c].part, nullptr, H});
   }
-  for (size_t c = 0; c < cards_.size(); ++c) k::pair_reduce_rows(fab_.compute(c), m, H, lend[c].part, lend[c].wire, parity, lend[c].t);
+  if (cards_.size() > 1 && lend[0].split != nullptr) {
+    const size_t C = cards_.size();
+    sycl::queue *qs[k::kWireCardsMax] = {};
+    const float *parts[k::kWireCardsMax] = {};
+    bf16 *ts[k::kWireCardsMax] = {};
+    k::PairSplit sps[k::kWireCardsMax] = {};
+    for (size_t c = 0; c < C; ++c) {
+      qs[c] = &fab_.compute(c);
+      parts[c] = lend[c].part;
+      ts[c] = lend[c].t;
+      sps[c] = *lend[c].split;
+    }
+    k::pair_split_rows(qs, m, H, parts, ts, sps, lend[0].split_seq);
+  } else {
+    for (size_t c = 0; c < cards_.size(); ++c) k::pair_reduce_rows(fab_.compute(c), m, H, lend[c].part, lend[c].wire, parity, lend[c].t);
+  }
   for (size_t c = 0; c < cards_.size(); ++c) {
     Card &cd = cards_[c];
     const Lend &b = lend[c];

@@ -129,6 +129,7 @@ struct MoeRowsWire {
   // TP4: four cards (comm/wire.hpp WireQuad; not with split): ((e0 + e1) + (e2 + e3)) on every card, the inbox a slot
   // region per hop (moe_rows_wire_words with MoeShape:cards 4). inbox / peer_inbox unused.
   WireQuad quad{};
+  uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t moe_rows_wire_words(const MoeShape &s, int rows_max);
 sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max, uint32_t *inbox);

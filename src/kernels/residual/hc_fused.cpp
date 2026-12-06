@@ -196,6 +196,8 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
   const int card = os.card;
   const uint32_t seq = os.seq;
   const uint64_t wait_cycles = os.wait_cycles;
+  const bool host_staged = os.host_staged;
+  const uint32_t spin_backoff = os.spin_backoff;
   uint32_t *error = os.error;
   uint64_t *span = os.wait_span;
   bf16 *out = os.out;
@@ -205,7 +207,7 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
         esimd::slm_init<kSumNormBlockBytes + kSumNormItems * sizeof(float)>();
         const int row = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
         if (lid == 0) {
-          const uint64_t t0 = split::wait_flag_line_quad(flags, card, seq, wait_cycles, error);
+          const uint64_t t0 = split::wait_flag_line_quad(flags, card, seq, wait_cycles, error, host_staged, spin_backoff);
           if (span && row == 0) split::write_span(span, t0);
         }
         esimd::barrier();

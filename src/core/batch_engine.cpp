@@ -1,4 +1,5 @@
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -140,6 +142,13 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
   tiers_ = std::max(1, m_.rope_tiers());
+  // Tier-2 spill: only with a directory named and a model that has the store open. Off, nothing below runs.
+  spill_on_ = pc_on_ && !cfg_.kv_spill_dir.empty() && m_.spill_on();
+  spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
+  if (spill_on_)
+    std::fprintf(stderr, "engine: Tier-2 KV spill on: %s (cap %.2f GiB, %d records, sequences of %lld tokens or more)\n",
+                 cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
+                 static_cast<long long>(cfg_.kv_spill_min_tokens));
   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
 }
 
@@ -311,8 +320,10 @@ bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tok) != cfg_.eos_ids.end();
 }
 
-Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
-  if (lp) ev.logprobs.push_back(std::move(*lp));
+Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced) {
+  // A forced token (the thinking close) is not the model's pick: its logprob would be another token's, so an empty one
+  // goes out in its place to keep `logprobs` aligned with `tokens`.
+  if (lp) ev.logprobs.push_back(forced ? TokenLogprob{} : std::move(*lp));
   if (r.sampler) r.sampler->accept(tok);
   if (r.constraint) r.constraint->accept(tok);
   if (ev.n >= Event::kMaxTokens) throw std::logic_error("batch engine: a step kept more tokens than Event::kMaxTokens");
@@ -322,13 +333,55 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
   if (r.generated == 0) r.t_first = clock::now();
   ++r.generated;
   r.next = tok;
-  if (is_stop(r, tok)) {
+  // The reasoning block's own accounting (BatchConfig::thinking_budget): the model's tokens spend the budget, and the
+  // block ends when the model says so itself - then the engine never touches this request again.
+  if (r.think_left >= 0) {
+    if (!forced) {
+      --r.think_left;
+      if (tok == cfg_.thinking_end) r.think_left = -1;  // the model closed its reasoning: no cut
+    } else if (r.think_force.empty())
+      r.think_left = -1;  // the engine's close is out: the block is closed, the rest is the answer
+  }
+  if (!forced && is_stop(r, tok)) {  // the close is the engine's token: a stop id inside it must not end the request
     ev.stop_token = true;
     return Finish::stop;
   }
   if (r.generated >= r.params.max_tokens) return Finish::length;
   if (r.pos >= m_.capacity()) return Finish::length;  // no position left to feed it
   return Finish::none;
+}
+
+bool BatchEngine::think_due(const Req &r) const {
+  if (!think_open(r)) return false;
+  if (r.think_left <= 0) return true;  // the budget's reasoning tokens are out
+  // The other half of the failure this feature fixes: a request that reasons until `max_tokens` runs dry answers with
+  // nothing. When what is left cannot hold the close and a real answer, close now.
+  return r.params.max_tokens - r.generated <=
+         static_cast<int>(cfg_.thinking_close.size()) + BatchConfig::kThinkingHeadroom;
+}
+
+void BatchEngine::think_cut(Req &r) {
+  r.think_left = -1;
+  r.think_force = cfg_.thinking_close;
+  // Whatever the user's --thinking-end-str holds, the block has to end with its own end token or the server's parser
+  // would read the whole reply as reasoning.
+  if (cfg_.thinking_end >= 0 &&
+      std::find(r.think_force.begin(), r.think_force.end(), cfg_.thinking_end) == r.think_force.end())
+    r.think_force.push_back(cfg_.thinking_end);
+  // The drafts waiting for the next step continue the reasoning this cut abandons: they go, and the request runs one row
+  // until its close is out (spec_step sizes its segment from r.drafts).
+  r.drafts.clear();
+  r.tree.clear();
+  r.conf.clear();  // (--conf-rows: the dropped drafts' probabilities)
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    ++stats_.thinking_cuts;
+  }
+  static const bool th_log = util::env_flag("XEN_THINK_LOG");
+  if (th_log)
+    std::fprintf(stderr, "think: request %llu closed at %d tokens (%zu close tokens, %d of max_tokens left)\n",
+                 static_cast<unsigned long long>(r.id), r.generated, r.think_force.size(),
+                 r.params.max_tokens - r.generated);
 }
 
 void BatchEngine::publish_early(std::vector<Event> &evs) {
@@ -608,6 +661,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int32_t> next(static_cast<size_t>(rows));
   std::vector<StepModel::SpecAccept> acc(static_cast<size_t>(N));
   std::vector<Finish> fin(static_cast<size_t>(N), Finish::none);
+  std::vector<bool> cut(static_cast<size_t>(N), false);  // this segment's walk ended on a thinking close, not on a stop
   std::vector<Event> evs(static_cast<size_t>(N));
   // a candidate row's logprobs, scored once its token is drawn: (event index, row, token)
   struct LpLater {
@@ -645,9 +699,16 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
           else lp = dlp[row_i];
         }
         path[keep] = j;
+        const bool forced = think_pending(r);  // an armed thinking close takes this row
+        tok = think_take(r, tok);
         nx[keep++] = tok;
         r.pos += 1;
-        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e);
+        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+        if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
+          think_cut(r);
+          cut[static_cast<size_t>(k)] = true;
+          break;
+        }
         int c = -1;
         for (int x = j + 1; x < rk && c < 0; ++x)
           if (par[x] == j && t[x] == tok) c = x;
@@ -677,9 +738,16 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         else if (r.host) Sampler::raw_logprobs(row, m_.vocab(), tok, r.params.logprobs, lp);
         else lp = dlp[row_i];
       }
+      const bool forced = think_pending(r);  // an armed thinking close takes this row
+      tok = think_take(r, tok);
       nx[keep++] = tok;
       r.pos += 1;
-      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e);
+      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+      if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
+        think_cut(r);
+        cut[static_cast<size_t>(k)] = true;
+        break;
+      }
       if (f != Finish::none || tok != draft) break;  // finished, or the draft was not this token
     }
     fin[k] = f;
@@ -718,6 +786,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (rk < 2) continue;
     auto &a = acc[static_cast<size_t>(k)];
     if (fin[static_cast<size_t>(k)] != Finish::none) continue;  // a stop cuts the row walk short: not an acceptance
+    if (cut[static_cast<size_t>(k)]) continue;  // neither is a thinking close: its walk ends on the engine's token
     (void)a;
     const int accepted = confirmed(k);
     if (!active_[dec[static_cast<size_t>(k)]]->lk_used) wide_acc = std::min(accepted, rk - 1);
@@ -767,7 +836,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   for (int k = 0; k < N; ++k) {
     auto &a = acc[static_cast<size_t>(k)];
     const bool goes = fin[static_cast<size_t>(k)] == Finish::none;
-    a.depth = goes && !lk_step ? (uneq ? req_depth[gi] : depth) : 0;
+    // a request with a thinking close queued drafts nothing: its next rows carry the engine's tokens
+    a.depth = goes && !lk_step && !think_pending(*active_[dec[static_cast<size_t>(k)]])
+                  ? (uneq ? req_depth[gi] : depth)
+                  : 0;
     gi += goes;
     gen_add += static_cast<uint64_t>(a.n);
     const int rk = rv[static_cast<size_t>(k)];
@@ -811,6 +883,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     if (r.lk_used) r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
     else r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
     r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
+    if (think_pending(r)) {  // the close is queued: nothing drafts until it is out (think_cut already dropped them)
+      r.drafts.clear();
+      r.tree.clear();
+    }
     r.conf = cfg_.conf_rows && !r.lk_used && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
     if (fin[static_cast<size_t>(k)] != Finish::none) {  // a finishing event at the iteration's end (the going ones went above)
       Event &e = evs[static_cast<size_t>(k)];
@@ -1344,6 +1420,13 @@ void BatchEngine::preempt_now(size_t i) {
     m_.prefill_abort();
     pf_pend_.active = false;
   }
+  if (spill_on_) {  // the tokens its next turn will ask for: its prompt and every token it emitted so far
+    std::vector<int32_t> hist;
+    hist.reserve(static_cast<size_t>(r.prompt_len) + r.out.size());
+    hist.insert(hist.end(), r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
+    hist.insert(hist.end(), r.out.begin(), r.out.end());
+    pc_tier2_write(r.slot, hist);  // its KV pages and its newest snapshot go to NVMe before the pages go back
+  }
   m_.kv_release(r.slot);
   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
   r.preempt = true;
@@ -1528,6 +1611,7 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
 }
 
 void BatchEngine::pc_evict(int slot) {
+  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist);  // what the RAM tier gives up goes to NVMe first
   pc_free_snaps(slot);
   SlotCache &c = pc_[static_cast<size_t>(slot)];
   c.hist.clear();
@@ -1535,6 +1619,105 @@ void BatchEngine::pc_evict(int slot) {
   c.live = -1;
   c.pend = -1;
   if (kv_shared_) m_.kv_release(slot);
+}
+
+// ---- Tier-2 spill (BatchConfig::kv_spill_dir, model/kv_spill.hpp) -------------------------------------------------
+//
+// The prefix cache's RAM tier throws state away in three places: a parked sequence's KV pages are needed for another
+// request's step (kv_ensure -> pc_evict_lru -> pc_evict), a parked slot is taken by a new request (place -> pc_evict),
+// and a running request is preempted (preempt_now). After that, the next turn of the same conversation prefills its
+// whole prompt again from token 0. With --kv-spill-dir, what is about to go is written to NVMe first: the newest
+// snapshot's bytes (the state outside the KV pages: the GDN states and conv windows, the QSA rings, the PLE context)
+// and the slot's KV page image below that position. The engine keeps the tokens behind the state in spill_idx_, so the
+// next request whose prompt starts with them continues from that position instead of from 0.
+//
+// Only a snapshot's worth of state can go: what a sequence holds mid-decode outside a snapshot is not something the
+// model can write, and the KV pages alone would resume nothing. A slot with no snapshot is dropped exactly as before.
+//
+// Nothing here runs unless spill_on_: a directory in the config and the model's store open.
+
+void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
+  if (!spill_on_ || hist.empty()) return;
+  SlotCache &c = pc_[static_cast<size_t>(slot)];
+  if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
+  const int64_t pos = c.snaps.back().pos;
+  if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
+  if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
+  if (spill_idx_.holds(hist, pos)) return;  // the same state is already on disk
+  // c137x: what this costs the scheduler (every running request waits for it: the c135 UF soak's 30-35 s pauses were
+  // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
+  const auto t_spill = clock::now();
+  const uint64_t snap_key = m_.snap_spill(slot, c.snaps.back().id);
+  if (snap_key == 0) return;  // nothing written (the store is closed): the cold path, as without the tier
+  const uint64_t kv_key = kv_shared_ ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // c138x: paired with its snapshot record
+  if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
+    m_.spill_drop(0, snap_key);
+    return;
+  }
+  model::KvSpillIndex::Entry e;
+  e.hist = hist;
+  e.pos = pos;
+  e.tier = c.tier;
+  e.snap_key = snap_key;
+  e.kv_key = kv_key;
+  e.kv_tokens = kv_key != 0 ? pos : 0;
+  spill_idx_.add(std::move(e));
+  for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // c138x: the record bound's victims leave the store too
+  {
+    const double ms = dsec(clock::now() - t_spill).count() * 1e3;
+    static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
+    if (sp_log || ms > 1000.0)
+      std::fprintf(stderr, "engine: Tier-2 save of slot %d (%lld tokens) held the scheduler %.0f ms (%zu requests running)\n", slot,
+                   static_cast<long long>(pos), ms, active_.size());
+  }
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.spill_saves++;
+  stats_.spill_bytes = m_.spill_disk_bytes();
+  stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+}
+
+bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
+  start = 0;
+  model::KvSpillIndex::Entry *e = spill_idx_.get(entry);
+  if (!e) return false;
+  const int64_t r = e->pos;
+  const uint64_t kv_key = e->kv_key, snap_key = e->snap_key;
+  const int64_t kv_tokens = e->kv_tokens;
+  const auto t_in = clock::now();  // c137x: the scheduler's time in the reload (a line over 1 s, as for a save)
+  // c138x: the snapshot first. Without it the KV image resumes nothing, and c137x read the whole image (GiBs from NVMe,
+  // a CRC, four cards' copies, all on the scheduler) before it found the snapshot record gone.
+  if (kv_key != 0 && snap_key != 0 && !m_.spill_has(snap_key)) {
+    spill_idx_.erase(entry);
+    m_.spill_drop(kv_key, snap_key);
+    return false;
+  }
+  if (kv_key != 0 && !m_.kv_restore(dst, kv_key, kv_tokens)) {
+    spill_idx_.erase(entry);  // the bytes are gone (the cap took the record): cold prefill
+    m_.spill_drop(kv_key, snap_key);  // c108x: the dead record's files no longer leak against the cap
+    return false;
+  }
+  if (!m_.snap_restore_disk(dst, snap_key)) {
+    spill_idx_.erase(entry);
+    m_.spill_drop(kv_key, snap_key);
+    return false;
+  }
+  m_.spill_drop(kv_key, snap_key);  // the bytes live on the slot now: the room they took comes back to the cap
+  start = r;  // c108x: the restored state stands at position r, the prompt continues from there (was left at 0: a cold prefill over restored state)
+  // The RAM tier keeps its own resume point: the state that stands on the slot is snapshotted, so a second eviction of
+  // this sequence spills again instead of finding nothing to write.
+  const int nid = m_.snap_save(dst);
+  if (nid >= 0) pc_[static_cast<size_t>(dst)].snaps.push_back({r, nid, true});
+  spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
+  std::lock_guard<std::mutex> lk(stats_mu_);
+  stats_.spill_restores++;
+  stats_.spill_skipped_tokens += static_cast<uint64_t>(r);
+  stats_.spill_bytes = m_.spill_disk_bytes();
+  stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+  static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
+  const double ms = dsec(clock::now() - t_in).count() * 1e3;
+  if (sp_log || ms > 1000.0)
+    std::fprintf(stderr, "spill: %lld prompt tokens from NVMe onto slot %d (the scheduler held %.0f ms)\n", static_cast<long long>(r), dst, ms);
+  return true;
 }
 
 void BatchEngine::pc_clear() {
@@ -1622,6 +1805,8 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
     }
     if (vs >= 0) {
       SlotCache &c = pc_[static_cast<size_t>(vs)];
+      // c108x: the slot's last snapshot is its resume point; written to NVMe before it goes (pc_evict below finds none left)
+      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist);
       m_.snap_free(c.snaps[vk].id);
       c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(vk));
       --pc_count_;
@@ -1651,6 +1836,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
   if (victim < 0) return false;
   SlotCache &c = pc_[static_cast<size_t>(victim)];
   const size_t k = pick(victim);
+  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist);  // c108x: as above
   m_.snap_free(c.snaps[k].id);
   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
   --pc_count_;
@@ -1777,6 +1963,15 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
         break;
       }
   }
+  // Tier-2: a sequence the RAM tier gave up but NVMe still holds. It loses a tie with anything in RAM (rank -1): the
+  // copy back costs a read of the record, so a state already in memory or on a slot is taken first.
+  if (spill_on_) {
+    const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);
+    if (i >= 0) {
+      const model::KvSpillIndex::Entry *e = spill_idx_.get(i);
+      if (e && (best.src < 0 || e->pos > best.R)) best = {-2, e->pos, i, -1};
+    }
+  }
   return best;
 }
 
@@ -1876,6 +2071,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     else if (parked) in_place = true;
     if (in_place) dst = best.src;
     else if (fork) dst = pick_free(best.src);
+  } else if (best.src == -2) {  // a Tier-2 record: no source slot, it comes onto a free one
+    dst = pick_free(-1);
   }
   if (dst < 0) {  // no usable prefix: a fresh sequence on an empty slot, else on the least recently used parked one
     best = PcCand{};
@@ -1905,7 +2102,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   if (!fits(in_place, dst, fork ? best.src : -1)) {
     if (fork && is_free(best.src) && fits(true, best.src, -1)) {
       fork = false, in_place = true, dst = best.src;
-    } else if (best.src >= 0) {
+    } else if (best.src != -1) {  // a RAM prefix or a Tier-2 record the pool cannot hold: run cold rather than wait
       best = PcCand{};
       fork = in_place = false;
       dst = pick_free(-1);
@@ -1948,6 +2145,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
     else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
     start = best.R;
+  } else if (best.src == -2 && !pc_tier2_in(best.snap, dst, start)) {
+    best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
   }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
@@ -2189,6 +2388,12 @@ void BatchEngine::loop() {
         }
       }
       if (r->params.constraint) r->constraint = r->params.constraint->start();
+      // The thinking budget starts counting with this request's first output token (BatchConfig::thinking_budget; -1 =
+      // the request does not start inside its reasoning block, the feature is off, or there is nothing to close it with).
+      {
+        const int32_t tb = r->params.thinking_budget == -2 ? cfg_.thinking_budget : r->params.thinking_budget;  // c113x: per request
+        r->think_left = think_on() && r->params.reasoning_open && tb >= 0 ? tb : -1;
+      }
       if (r->params.prompt_logprobs >= 0) {
         r->prompt_lps.resize(r->prompt.size());
         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
@@ -2215,6 +2420,7 @@ void BatchEngine::loop() {
 
     Histogram ttft_add, prefill_add;
     uint64_t prompt_add = 0, gen_add = 0;
+    bool burst_skip = false;  // a burst prefill call ran in step 3: no decode step this iteration (step 4)
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
 
     // 3. one prefill call: the request with the fewest prompt tokens left (ties: the earliest
@@ -2233,6 +2439,30 @@ void BatchEngine::loop() {
           const Req &b = *active_[best];
           const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
           if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
+        }
+      }
+      // Burst admission (BatchConfig::pf_burst_min): many waiting short prompts while others decode run back to back, as
+      // when nothing decodes, for at most pf_burst_ms since the last decode step. The next decode step follows after that.
+      bool burst_on = false;
+      if (decoding && cfg_.pf_burst_min > 0 && best < active_.size() && !pf_pend_.active) {
+        int npf = 0;
+        for (const auto &q : active_) npf += q->prefilled < q->prompt.size();
+        const Req &b = *active_[best];
+        if (npf >= cfg_.pf_burst_min && static_cast<int64_t>(b.prompt.size() - b.prefilled) <= cfg_.pf_burst_rows && b.params.prompt_logprobs < 0 &&
+            last_step_end_ != clock::time_point{} && dsec(clock::now() - last_step_end_).count() * 1e3 < cfg_.pf_burst_ms) {
+          // c109x pf_group_ms: the next call must also fit in what is left of pf_burst_ms (a call is not interruptible, so the
+          // flag alone only checks before it starts); a waiting group's call is predicted at pf_group_ms
+          bool fits = true;
+          if (cfg_.pf_group_ms > 0) {
+            const auto [fa, fb] = pf_fit();
+            double pred = fa + fb * static_cast<double>(std::min<int64_t>(static_cast<int64_t>(b.prompt.size() - b.prefilled), m_.prefill_chunk()));
+            if (npf >= 2) pred = std::max(pred, cfg_.pf_group_ms);
+            fits = dsec(clock::now() - last_step_end_).count() * 1e3 + pred <= cfg_.pf_burst_ms;
+          }
+          if (fits) {
+            burst_on = true;
+            decoding = false;
+          }
         }
       }
       // The call's tail: the prompt's position advances; the last prompt row gives the first token.
@@ -2283,7 +2513,11 @@ void BatchEngine::loop() {
           }
           if (!r.prompt_lps.empty()) e.prompt_logprobs = std::move(r.prompt_lps);
           if (!r.resumed) e.cached_tokens = static_cast<int32_t>(r.cached);
-          const Finish f = emit(r, pk[0].tok, pk[0].has_lp ? &pk[0].lp : nullptr, e);
+          const bool th_forced = think_pending(r);  // a thinking close queued before the prompt's end (a 1-token budget)
+          const int32_t th_tok = think_take(r, pk[0].tok);
+          pk[0].tok = th_tok;
+          const Finish f = emit(r, th_tok, pk[0].has_lp ? &pk[0].lp : nullptr, e, th_forced);
+          if (f == Finish::none && think_due(r)) think_cut(r);
           // a first token that does not finish its request goes to the client here (before its first
           // drafts and the other requests' step); TTFT is taken when it is handed over
           const auto t1 = clock::now();
@@ -2296,7 +2530,7 @@ void BatchEngine::loop() {
             now[0] = std::move(e);
             publish_early(now);
           }
-          if (f == Finish::none && m_.draft_depth(1) > 0) {
+          if (f == Finish::none && m_.draft_depth(1) > 0 && r.think_force.empty()) {
             // the drafts for the step it joins: as many as a step of the decoding requests allows
             int dec_n = 0;
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
@@ -2447,10 +2681,32 @@ void BatchEngine::loop() {
             const int pad = std::max(1, m_.prefill_merge_pad()), cap = m_.prefill_merge_rows();
             int total = n;
             grp.push_back({i, n});
+            // c109x pf_group_ms (a burst, or others decoding): a burst's group call is not split into parts (no decode step runs in
+            // it) and a group of 16 runs about a second, so its members stop at the predicted time (the sum of their lone calls: a
+            // merged call costs about that). Nothing decoding and no burst: no cap.
+            const bool gcap = cfg_.pf_group_ms > 0 && (burst_on || decoding);
+            const auto gfit = pf_fit();
+            // c110x PF_FUSED: a fused call (group lanes) costs about one lone call of the group's total rows (fit.first + fit.second *
+            // rows), not the sum of the members' lone calls
+            static const bool fused_pred = [] { const char *e = std::getenv("XEN_QWEN38_PF_FUSED"); return e && e[0] == '1'; }();
+            // the fit's own slope (about 27 ms + 0.32 ms/row in win-c110x-w4's "predicted" column) is what a fused group's rows cost (0.32-0.34 ms/row
+            // measured: x13 1027 rows took 337 ms, predicted 352), so the factor is 1 (XEN_PF_FUSED_SCALE overrides; w3's guess of 0.62 let a 250 ms cap pass x13)
+            static const double fused_row_scale = [] { const char *e = std::getenv("XEN_PF_FUSED_SCALE"); const double v = e ? std::atof(e) : 0.0; return v > 0.05 && v <= 2.0 ? v : 1.0; }();
+            double gms = gfit.first + gfit.second * n;
+            int64_t sum_rows = n;
             for (size_t k : cand) {
               if (static_cast<int>(grp.size()) >= mmax) break;
               const Req &q = *active_[k];
               const int nq = call_rows(q, false);
+              if (gcap) {
+                if (fused_pred) {
+                  sum_rows += nq;
+                  gms = gfit.first + fused_row_scale * gfit.second * static_cast<double>(sum_rows);
+                } else {
+                  gms += gfit.first + gfit.second * nq;
+                }
+                if (gms > cfg_.pf_group_ms) break;
+              }
               const int at = (total + pad - 1) / pad * pad;
               if (at + nq > cap || !whole(q, nq)) continue;
               grp.push_back({k, nq});
@@ -2566,6 +2822,7 @@ void BatchEngine::loop() {
         }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;
+      if (burst_on && !pf_hold) burst_skip = true;
     }
 
     // 4. one decode step over every request with a token to feed
@@ -2580,12 +2837,19 @@ void BatchEngine::loop() {
             !std::any_of(events_.begin(), events_.end(), [&](const Event &e) { return e.id == r.id; }))
           dec.push_back(i);
       }
+      if (burst_skip) dec.clear();  // burst admission: the next prefill call goes first (BatchConfig::pf_burst_min)
       if (!dec.empty()) dec = kv_ensure(dec, done);  // the step's pages (a shared pool may preempt)
       if (!dec.empty() && m_.draft_depth(1) > 0) {
         const auto t0 = clock::now();
+        const uint64_t gen0 = gen_add;
         spec_step(dec, done, gen_add);
         step_ms_.push_back(dsec(clock::now() - t0).count() * 1e3);
         last_step_end_ = clock::now();
+        // c111x XEN_PF_LOG: every speculative step (rows = sequences in it, tokens = what it produced) beside the pf-call lines
+        static const bool spec_log = util::env_flag("XEN_PF_LOG");
+        if (spec_log)
+          std::fprintf(stderr, "spec-step at %.1f seqs %zu tokens %llu took %.1f ms\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(),
+                       dec.size(), static_cast<unsigned long long>(gen_add - gen0), step_ms_.back());
       } else if (!dec.empty()) {
         std::vector<int> slots;
         std::vector<int32_t> toks;
@@ -2674,7 +2938,11 @@ void BatchEngine::loop() {
           r.pos += 1;
           Event e;
           e.id = r.id;
-          const Finish f = emit(r, p.tok, p.has_lp ? &p.lp : nullptr, e);
+          const bool th_forced = think_pending(r);  // the row's pick gives way to an armed thinking close
+          const int32_t th_tok = think_take(r, p.tok);
+          p.tok = th_tok;
+          const Finish f = emit(r, th_tok, p.has_lp ? &p.lp : nullptr, e, th_forced);
+          if (f == Finish::none && think_due(r)) think_cut(r);
           ++gen_add;
           e.finish = f;
           if (f == Finish::none) {
@@ -2751,7 +3019,7 @@ void BatchEngine::loop() {
       if (dsec(now - log_at_).count() >= cfg_.log_interval_s && (!step_ms_.empty() || log_prefill_tokens_)) {
         std::vector<double> v = step_ms_;
         std::sort(v.begin(), v.end());
-        char kvs[96] = "", pcs[128] = "";
+        char kvs[96] = "", pcs[256] = "";
         const auto st = stats();
         if (kv_shared_)
           std::snprintf(kvs, sizeof kvs, "; KV pool %lld / %lld tokens used, %llu preemptions", static_cast<long long>(st.kv_used_tokens),
@@ -2759,6 +3027,12 @@ void BatchEngine::loop() {
         if (pc_on_)  // 
           std::snprintf(pcs, sizeof pcs, "; prefix cache %llu / %llu prompt tokens hit, %u snapshots", static_cast<unsigned long long>(st.prefix_hits),
                         static_cast<unsigned long long>(st.prefix_queries), st.prefix_snapshots);
+        if (pc_on_ && spill_on_) {  // c108x: the Tier-2 counters in the periodic line (a resume that missed was invisible before)
+          const size_t used = std::strlen(pcs);
+          std::snprintf(pcs + used, sizeof pcs - used, "; spill %llu saves, %llu restores, %llu prompt tokens from NVMe, %.1f GiB on disk",
+                        static_cast<unsigned long long>(st.spill_saves), static_cast<unsigned long long>(st.spill_restores),
+                        static_cast<unsigned long long>(st.spill_skipped_tokens), static_cast<double>(st.spill_bytes) / 1073741824.0);
+        }
         // host RAM: a growing RSS shows up here long before the kernel's OOM killer ends the process (exit 137, no log)
         char hms[96] = "";
         const util::HostMem hm = util::host_mem();

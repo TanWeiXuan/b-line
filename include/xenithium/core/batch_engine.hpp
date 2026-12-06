@@ -56,6 +56,7 @@
 #include "xenithium/core/admission.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/model/kv_spill.hpp"
 
 namespace xenithium::core {
 
@@ -310,6 +311,43 @@ class StepModel {
   // snap_fork maps dst's pages below the snapshot onto the source's (refcounted) and accepts a dst holding fewer pages
   // than that (BatchConfig::prefix_fork_unshared then reserves the rest after the fork)
   virtual bool kv_fork_shares() const { return false; }
+  // Tier-2 spill (BatchConfig::kv_spill_dir, model/kv_spill.hpp): what the engine is about to throw away goes to NVMe
+  // and comes back on the next turn of the same conversation, instead of the whole prompt being prefilled again.
+  //   spill_on(): the model has a spill store (its own --kv-spill-dir; off by default, and then none of these run).
+  //   snap_spill(slot, id): the bytes behind a snapshot — its pinned host buffers plus the host-side state (position, the
+  //     YaRN rope delta, the PLE context) — are written to the store; a key, 0 = nothing was written. The id stays the
+  //     engine's to free as usual: what the tier wins back is the slot's KV pages and the table's place, not
+  //     driver-pinned bytes (nothing in this codebase releases a snapshot's host buffers; the store reuses them).
+  //   kv_spill(slot, tokens): the slot's KV pages of positions [0, tokens) are copied out to the store while the slot
+  //     still holds them; a key, 0 = nothing written.
+  //   kv_restore(slot, key, tokens): the bytes of a KV record go into slot's pages, which the caller has reserved for
+  //     them (kv_reserve(slot, tokens) or more). false = the record is gone (the cap took it, or a bad file).
+  //   snap_restore_disk(slot, key): the snapshot's bytes come back from the store and the slot stands at its position,
+  //     as after snap_restore. false = gone; the caller takes the cold path.
+  virtual bool spill_on() const { return false; }
+  virtual uint64_t snap_spill(int slot, int id) { (void)slot, (void)id; return 0; }
+  virtual uint64_t kv_spill(int slot, int64_t tokens) { (void)slot, (void)tokens; return 0; }
+  virtual bool kv_restore(int slot, uint64_t key, int64_t tokens) { (void)slot, (void)key, (void)tokens; return false; }
+  virtual bool snap_restore_disk(int slot, uint64_t key) { (void)slot, (void)key; return false; }
+  // The bytes of a record the engine has consumed (they live on a slot now) leave the store: the space is the cap's to
+  // keep for the sequences still spilled. A key of 0 is skipped; a record already gone is not an error.
+  virtual void spill_drop(uint64_t kv_key, uint64_t snap_key) { (void)kv_key, (void)snap_key; }
+  // c138x: kv_spill of an image that belongs to the snapshot record snap_key (a store may keep or evict the two
+  // together, and stop a save whose snapshot is already gone). The default ignores the pairing.
+  virtual uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) {
+    (void)snap_key;
+    return kv_spill(slot, tokens);
+  }
+  // c138x: the store still holds record `key` (a reload checks the snapshot before it reads a multi-GiB KV image). The
+  // default says yes, and the reload itself answers the miss.
+  virtual bool spill_has(uint64_t key) const {
+    (void)key;
+    return true;
+  }
+  // The store's bytes on disk now (its cap's accounting), for the engine's stats.
+  virtual uint64_t spill_disk_bytes() const { return 0; }
+  // Records the store's cap or record bound removed, for the engine's Stats::spill_evictions.
+  virtual uint64_t spill_evictions() const { return 0; }
 };
 
 struct BatchConfig {
@@ -329,6 +367,18 @@ struct BatchConfig {
   // The waiting prompts one prefill call may carry (StepModel::prefill_begin_many; 0 / 1 = one
   // request per call). A member's rows are those of its own call, so replies do not change.
   int prefill_merge = 0;
+  // Burst admission (c107, LOSS 2: 64 clients arriving at once waited ~8 s for the last first token). While at least
+  // pf_burst_min requests still wait to prefill and others decode, the loop runs their prefill calls back to back (the
+  // calls the idle loop would run, whole, no stall budget) instead of one call per decode step, for at most
+  // pf_burst_ms since the last decode step; then a decode step runs and the burst may start again. Only calls of at most
+  // pf_burst_rows rows join (a long prompt keeps the stall-budgeted parts). Scheduling only: every request's tokens are
+  // the same. 0 = off (the default).
+  int pf_burst_min = 0;
+  double pf_burst_ms = 300;
+  int pf_burst_rows = 1024;
+  // c109x: with a burst, a merged call stops adding members when the sum of their lone calls' predicted ms passes this, and a
+  // call starts only if it fits in what is left of pf_burst_ms (0 = off: c108x behaviour). Scheduling only.
+  double pf_group_ms = 0;
   int sample_threads = 4;       // host threads sampling the rows of a step (1 = serial)
   // Prompt ids >= the vocabulary name image rows (the model's image input); the host sampler's penalties see
   // this token there (the input id of an image position in the model's format; -1: such ids are left out of the
@@ -380,6 +430,28 @@ struct BatchConfig {
   // shares (StepModel:kv_fork_shares) counts and reserves the pages past it only, after the fork. The same pages end up
   // mapped (the outputs are unchanged); only the transient double reservation of [0, R) goes.
   bool prefix_fork_unshared = false;
+  // Tier-2 KV spillover (the server's --kv-spill-dir / --kv-spill-gib, model/kv_spill.hpp). Off ("") by default: then
+  // nothing here runs and the prefix cache behaves exactly as before. With a directory, a parked sequence whose pages
+  // are taken (or whose whole cache entry is dropped) has its KV page image and its newest snapshot written to NVMe
+  // atomically (.tmp + fsync + rename), and its history stays in the engine's Tier-2 index: the next turn that matches
+  // it reads the bytes back onto a slot and prefills only the new tail, instead of the whole prompt from token 0.
+  std::string kv_spill_dir;
+  double kv_spill_gib = 0;  // the cap over the directory; 0 = uncapped (the disk's own room is the limit)
+  int kv_spill_records = 64;  // at most this many sequences held on disk (the least recently used go first; 0 = no bound)
+  int64_t kv_spill_min_tokens = 1024;  // a sequence shorter than this is not worth a write and a cold prefill is taken
+  // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET, 0 = off: no request is touched and the engine decodes
+  // exactly as before). With N > 0 a request whose prompt ends inside its reasoning block (SamplingParams::reasoning_open,
+  // the server sets it for a thinking chat) may emit N reasoning tokens; at the Nth the engine closes the block itself:
+  // the request's pending drafts are dropped, its closing string (thinking_close, the encoded --thinking-end-str) is
+  // emitted one token per step in place of the model's picks, and the request keeps generating its answer with the
+  // tokens `max_tokens` still leaves it. The same cut fires earlier when the budget would otherwise run out inside the
+  // close and leave the answer empty: fewer than thinking_close.size() + kThinkingHeadroom tokens of `max_tokens` left.
+  // A request that closes its own block first (it emits thinking_end) is never touched, and one with a structured-output
+  // constraint closes with the bare thinking_end token only, so the grammar's first token stays the grammar's.
+  int thinking_budget = 0;
+  std::vector<int32_t> thinking_close;  // --thinking-end-str encoded with the checkpoint's tokenizer (empty = no cut)
+  int32_t thinking_end = -1;            // the id of "</think>" (the block's own end; -1: the tokenizer has no such token)
+  static constexpr int kThinkingHeadroom = 8;  // answer tokens the close must leave room for
   // KV lending vs the prefix cache (qwen38, StepModel::kv_blocks_lend). lend_park_s: a parked sequence holding pages above
   // the lend keep is dropped after this many seconds parked (its experts are lent again while idle; 0 = never).
   // lend_pressure: when a reservation would give lent experts back, first drop parked sequences holding pages above the
@@ -513,6 +585,11 @@ class BatchEngine final : public Engine {
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
+    // The thinking budget (BatchConfig::thinking_budget): reasoning tokens the request may still emit before the engine
+    // closes its reasoning block (-1: not counting, because the feature is off, the request does not start inside its
+    // reasoning, it already closed the block itself, or the engine cut it), and the closing tokens still to emit.
+    int32_t think_left = -1;
+    std::vector<int32_t> think_force;
   };
   // A row to sample on the host: in (logits row), out (token, its logprob).
   struct Pick {
@@ -528,8 +605,32 @@ class BatchEngine final : public Engine {
 
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
-  // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
-  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev);
+  // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues). `forced`: the engine's own
+  // token (a thinking close) rather than the model's pick, so the request's stop tokens do not end it.
+  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false);
+  // ---- the thinking budget (BatchConfig::thinking_budget) ----
+  // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
+  // nothing to inject, so every request runs as if the budget were 0.
+  bool think_on() const { return cfg_.thinking_budget > 0 && (cfg_.thinking_end >= 0 || !cfg_.thinking_close.empty()); }
+  // The request's reasoning block is still the engine's to close (a thinking request, the feature on, no close armed,
+  // no constraint that would have to swallow the injected tokens).
+  bool think_open(const Req &r) const {
+    return think_on() && r.params.reasoning_open && r.think_left >= 0 && r.think_force.empty() && !r.constraint;
+  }
+  // The close is armed: its tokens go out one per step in place of the model's picks.
+  bool think_pending(const Req &r) const { return !r.think_force.empty(); }
+  // The next token to emit: the model's pick, or the armed close's next token when one is pending.
+  int32_t think_take(Req &r, int32_t tok) {
+    if (r.think_force.empty()) return tok;
+    const int32_t t = r.think_force.front();
+    r.think_force.erase(r.think_force.begin());
+    return t;
+  }
+  // The block ran out its budget, or `max_tokens` no longer leaves room for the close and an answer.
+  bool think_due(const Req &r) const;
+  // Arm the close: drop the request's pending drafts (they continue the reasoning the cut abandons), queue its closing
+  // tokens and count the cut.
+  void think_cut(Req &r);
   // Logprobs on the model's side (device_logprobs) for the rows of the last step / verify:
   // row i belongs to reqs[i] (null: no logprobs wanted) and emitted toks[i]. Fills lps[i] (one model call).
   void device_lps(const std::vector<const Req *> &reqs, const int32_t *toks, std::vector<TokenLogprob> &lps);
@@ -686,6 +787,17 @@ class BatchEngine final : public Engine {
   uint64_t pc_tick_ = 0;
   int pc_count_ = 0;                         // snapshots held
   bool pc_reserved(int slot, size_t k, int current) const;  // prefix_slot_reserve: slot's snapshot k kept for it
+  // Tier-2 spill (BatchConfig::kv_spill_dir): the sequences the RAM tier gave up, with the model's store keys of their
+  // bytes. spill_on_ is false unless the model has a store and the config names a directory: then none of this runs.
+  bool spill_on_ = false;
+  model::KvSpillIndex spill_idx_;
+  // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
+  // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
+  // request its prompt and every token it emitted: what its next request will ask for).
+  void pc_tier2_write(int slot, const std::vector<int32_t> &hist);
+  // The record at spill_idx_[entry] comes back onto dst (its pages reserved by the caller): the position it resumes
+  // from. false = the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path is taken.
+  bool pc_tier2_in(int entry, int dst, int64_t &start);
   std::vector<Event> events_;
   // Events handed to the sink before the iteration ends - a step's tokens before
   // its drafter pass, a prompt's first token before its first drafts and the other requests' step. Only events that do

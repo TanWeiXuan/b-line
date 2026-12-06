@@ -61,6 +61,13 @@ struct SamplingParams {
   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
+  // The generation prompt ends inside the model's reasoning block, so the request's first output token is a reasoning
+  // token (a chat whose template was rendered with thinking on; the server knows from its chat format). Only
+  // BatchConfig::thinking_budget > 0 acts on it: the engine then closes the block for the request (Stats::thinking_cuts).
+  bool reasoning_open = false;
+  // c113x: this request's reasoning-token budget: -2 = the engine-wide BatchConfig::thinking_budget, -1 = no budget for it,
+  // >= 0 = that many (the server sets it per request from the effort table / the request's own thinking_token_budget).
+  int32_t thinking_budget = -2;
 
   // Plain greedy decoding: the device's own picks, no logits leave the cards.
   bool greedy() const {
@@ -149,6 +156,9 @@ struct Stats {
   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
   uint64_t prompt_tokens = 0;
   uint64_t generation_tokens = 0;
+  // --thinking-budget: reasoning blocks the engine closed early (BatchConfig::thinking_budget; each forced its
+  // request's closing string instead of letting the model reason until its answer's tokens ran out).
+  uint64_t thinking_cuts = 0;
   uint64_t requests_finished = 0;
   uint32_t running = 0;
   uint32_t waiting = 0;
@@ -167,6 +177,10 @@ struct Stats {
   uint32_t prefix_snapshots = 0;
   // KV lending (qwen38): parked sequences dropped for the lent experts, by the park timeout / under reservation pressure
   uint64_t lend_park_drops = 0, lend_pressure_drops = 0;
+  // Tier-2 spill (--kv-spill-dir): sequences whose state was written to NVMe, requests continued from it, prompt tokens
+  // those resumes skipped, the records the byte cap or the record bound removed, and the bytes held now.
+  uint64_t spill_saves = 0, spill_restores = 0, spill_skipped_tokens = 0, spill_evictions = 0;
+  uint64_t spill_bytes = 0;
   // Request timing, from submit(): time in the queue, admission to the first token
   // (prefill), submit to the first token (TTFT), submit to the last event.
   Histogram queue_time, prefill_time, ttft, e2e;

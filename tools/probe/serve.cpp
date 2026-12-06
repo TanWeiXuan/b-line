@@ -399,6 +399,7 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
   if (const char *e = std::getenv("XEN_LOOKUP"); e && *e) bc.lookup = std::atoi(e);  // A/B
   if (const char *e = std::getenv("XEN_VERIFY_FETCH"); e && *e && std::strcmp(e, "0") != 0) bc.verify_fetch = true;
   if (const char *e = std::getenv("XEN_STEP_TIMERS"); e && *e && std::strcmp(e, "0") != 0) bc.step_timers = true;
+  core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
 
   // ---- 2 engine: all K at once on N slots; the reference replays each prompt's prefill calls ----
   {

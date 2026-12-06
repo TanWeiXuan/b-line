@@ -43,11 +43,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -509,7 +511,30 @@ struct BatchConfig {
   bool verify_fetch = false;
   // env XEN_STEP_TIMERS=1: the speculative step's host timeline, printed per 512 steps (one sequence / more).
   bool step_timers = false;
+  // env XEN_PF_COALESCE_MS (0..2000, default 0 = off) & XEN_PF_COALESCE_MIN (2..16, default 4): while other streams
+  // decode, briefly hold a small waiting set of short mergeable prompts (up to pf_coalesce_ms since the oldest arrived)
+  // so staggered arrivals coalesce into one merged / fused prefill call. Never holds when nothing decodes (0 ms at 1u),
+  // during burst mode, when any non-mergeable prompt waits, or once pf_coalesce_min prompts are ready.
+  double pf_coalesce_ms = 0;
+  int pf_coalesce_min = 4;
 };
+
+// Parse XEN_PF_COALESCE_MS (integer 0..2000, default 0) and XEN_PF_COALESCE_MIN (integer 2..16, default 4) from an
+// env-lookup callable returning const char* (nullptr or "" = default). Throws std::invalid_argument on bad values.
+template <class Get>
+void pf_coalesce_parse(Get get, double &ms, int &min_n) {
+  ms = 0;
+  min_n = 4;
+  auto parse_int = [](const char *name, const char *v, long lo, long hi) -> int {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < lo || n > hi)
+      throw std::invalid_argument(std::string(name) + "=" + v + ": integer in " + std::to_string(lo) + ".." + std::to_string(hi));
+    return static_cast<int>(n);
+  };
+  if (const char *v = get("XEN_PF_COALESCE_MS"); v && *v) ms = static_cast<double>(parse_int("XEN_PF_COALESCE_MS", v, 0, 2000));
+  if (const char *v = get("XEN_PF_COALESCE_MIN"); v && *v) min_n = parse_int("XEN_PF_COALESCE_MIN", v, 2, 16);
+}
 
 // A scratch request of the warm-up: its output is dropped.
 struct WarmRequest {

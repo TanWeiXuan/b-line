@@ -1478,6 +1478,21 @@ const char *brief_of(std::string_view key) {
        "Gives (`1` / `2` in host-staged mode): + fewer per-layer host barriers and larger transfers on long prompts.\n"
        "Takes (`1` / `2`): - less lane overlap on direct-P2P links.\n"
        "Output: the same."},
+      {"XEN_PF_COALESCE_MS",
+       "Maximum hold window (integer 0..2000 ms) to coalesce staggered short mergeable prompts into one merged prefill call while other streams are decoding.\n"
+       "\n"
+       "`empty` / `0`  off: start prefill immediately (the default)\n"
+       "`150`  hold briefly until enough short mergeable prompts accumulate\n"
+       "\n"
+       "Gives (> 0): + higher throughput under many streams by turning lone replacement prefills into merged calls (no delay when nothing else decodes).\n"
+       "Takes (> 0): - up to this many ms of extra wait before first token while busy.\n"
+       "Output: the same."},
+      {"XEN_PF_COALESCE_MIN",
+       "Target waiting prompt count (integer 2..16) for short-prompt prefill coalescing when XEN_PF_COALESCE_MS is above 0.\n"
+       "\n"
+       "`empty` / `4`  release the merged prefill call once 4 prompts are waiting (the default)\n"
+       "\n"
+       "Output: the same."},
       {"XEN_PLE_RESIDENT",
        "qwen38: copies the PLE n-gram table into host RAM at load so every step reads rows by memory copy instead of file reads through the page cache.\n"
        "\n"
@@ -2594,6 +2609,21 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.choices = {"", "0", "1", "2", "3", "4"};
     s.names = {{"", "default (1/2/4)"}, {"0", "default (1/2/4)"}, {"1", "1 lane max"}, {"2", "2 lanes max"}, {"3", "3 lanes max"}, {"4", "4 lanes max"}};
+  }
+  {
+    auto &s = add("XEN_PF_COALESCE_MS", "Short-prompt prefill coalesce window (ms)", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 0;
+    s.hi = 2000;
+    s.allow_empty = true;
+    s.unit = "ms";
+  }
+  {
+    auto &s = add("XEN_PF_COALESCE_MIN", "Short-prompt prefill coalesce target", dg, Kind::Int);
+    s.diag = true;
+    s.lo = 2;
+    s.hi = 16;
+    s.allow_empty = true;
   }
   {
     auto &s = add("XEN_PLE_RESIDENT", "PLE table in host RAM", dg, Kind::Choice);

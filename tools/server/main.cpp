@@ -199,6 +199,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.conf_rows = o.conf_rows != 0;
   bc.verify_fetch = xenithium::util::env_flag("XEN_VERIFY_FETCH");  // env only, off by default
   bc.step_timers = xenithium::util::env_flag("XEN_STEP_TIMERS");
+  core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
   // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): the closing string is encoded once here, with the
   // checkpoint's own tokenizer, so the engine injects tokens the model was trained on. Without either the closing
   // string's tokens or the block's own end token there is nothing to inject, and the engine leaves every request alone.
@@ -221,6 +222,14 @@ int server_main(int argc, char **argv) {
   core::AdmissionConfig adm;
   if (!core::parse_queue_policy(o.queue_policy, adm.policy)) {
     std::fprintf(stderr, "--queue-policy takes fifo or sjf\n");
+    return 2;
+  }
+  try {  // validate env-only coalescing knobs before opening devices / loading weights
+    double cms = 0;
+    int cmin = 4;
+    core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, cms, cmin);
+  } catch (const std::invalid_argument &e) {
+    std::fprintf(stderr, "%s\n", e.what());
     return 2;
   }
   adm.aging_s = o.queue_aging_s;

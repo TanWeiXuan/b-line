@@ -1963,6 +1963,134 @@ void test_prefill_merge_qwen38() {
   }
 }
 
+// Short-prompt prefill coalescing (XEN_PF_COALESCE_MS / XEN_PF_COALESCE_MIN): staggered short prompts arriving while
+// another stream decodes coalesce into merged calls with identical outputs; 1u (nothing decoding) adds zero delay.
+void test_pf_coalesce() {
+  // 1. Env parse helper
+  {
+    auto parse_c = [](const std::map<std::string, std::string> &env) {
+      double ms = -1;
+      int mn = -1;
+      core::pf_coalesce_parse(
+          [&](const char *k) -> const char * {
+            auto it = env.find(k);
+            return it == env.end() ? nullptr : it->second.c_str();
+          },
+          ms, mn);
+      return std::pair<double, int>{ms, mn};
+    };
+    auto refused_c = [&](const std::map<std::string, std::string> &env) {
+      try {
+        (void)parse_c(env);
+      } catch (const std::invalid_argument &) {
+        return true;
+      }
+      return false;
+    };
+    expect(parse_c({}) == std::pair<double, int>{0.0, 4}, "pf_coalesce parse: defaults 0 / 4");
+    expect(parse_c({{"XEN_PF_COALESCE_MS", ""}, {"XEN_PF_COALESCE_MIN", ""}}) == std::pair<double, int>{0.0, 4}, "pf_coalesce parse: empty -> defaults");
+    expect(parse_c({{"XEN_PF_COALESCE_MS", "0"}, {"XEN_PF_COALESCE_MIN", "2"}}) == std::pair<double, int>{0.0, 2}, "pf_coalesce parse: 0 / 2");
+    expect(parse_c({{"XEN_PF_COALESCE_MS", "150"}, {"XEN_PF_COALESCE_MIN", "6"}}) == std::pair<double, int>{150.0, 6}, "pf_coalesce parse: 150 / 6");
+    expect(parse_c({{"XEN_PF_COALESCE_MS", "2000"}, {"XEN_PF_COALESCE_MIN", "16"}}) == std::pair<double, int>{2000.0, 16}, "pf_coalesce parse: bounds 2000 / 16");
+    for (const char *bad : {"-1", "2001", "10.5", "abc"}) expect(refused_c({{"XEN_PF_COALESCE_MS", bad}}), std::string("pf_coalesce parse: refuses MS=") + bad);
+    for (const char *bad : {"0", "1", "17", "-2", "x"}) expect(refused_c({{"XEN_PF_COALESCE_MIN", bad}}), std::string("pf_coalesce parse: refuses MIN=") + bad);
+  }
+
+  // 2. Staggered short arrivals while stream 1 decodes: coalesce_ms > 0 merges them with bit-exact outputs
+  auto run_staggered = [&](double coalesce_ms, int coalesce_min) {
+    FakeModel fm(16, 4096, 1024, 211);
+    fm.rows_max = 16;
+    fm.depth = 1;
+    fm.pf_us_fixed = 1000;
+    fm.pf_us_row = 10;
+    fm.step_us = 4000;  // 4 ms decode step so staggered submits (every 6 ms) land across decode steps
+    fm.split_layers = 8;
+    fm.merge_max = 8;
+    fm.merge_rows = 1024;
+    fm.merge_pad = 1;
+    fm.merge_min = 64;
+    fm.merge_seg_max = 128;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_stall_ms = 0;
+    bc.prefill_merge = 8;
+    bc.pf_coalesce_ms = coalesce_ms;
+    bc.pf_coalesce_min = coalesce_min;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    dp.ignore_eos = true;
+    e.submit(1, prompt_of(8, 12), dp);
+    for (int w = 0; w < 5000; ++w) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams sp;
+    sp.temperature = 0;
+    sp.max_tokens = 4;
+    sp.ignore_eos = true;
+    constexpr int kN = 8;
+    for (int i = 0; i < kN; ++i) {
+      e.submit(100 + static_cast<uint64_t>(i), prompt_of(40 + i, 80), sp);
+      std::this_thread::sleep_for(std::chrono::milliseconds(6));
+    }
+    c.wait(kN);
+    e.cancel(1);
+    c.wait(kN + 1);
+    e.stop();
+    std::map<uint64_t, std::vector<int32_t>> out;
+    for (int i = 0; i < kN; ++i) out[100 + static_cast<uint64_t>(i)] = c.toks[100 + static_cast<uint64_t>(i)];
+    struct R {
+      int merge_calls = 0, merge_members = 0, errors = 0;
+      std::map<uint64_t, std::vector<int32_t>> out;
+    };
+    return R{fm.merge_calls, fm.merge_members, fm.errors + fm.merge_stale, std::move(out)};
+  };
+  const auto off = run_staggered(0, 4);
+  const auto on = run_staggered(80, 4);
+  expect(off.errors == 0 && on.errors == 0, "pf_coalesce staggered: zero errors");
+  expect(on.out == off.out, "pf_coalesce staggered: bit-exact outputs vs coalesce off");
+  expect(on.merge_members >= 4 && on.merge_calls >= 1 && on.merge_members > off.merge_members,
+         "pf_coalesce staggered: coalesced more staggered prompts into merged calls (on=" + std::to_string(on.merge_members) + " in " +
+             std::to_string(on.merge_calls) + " calls, off=" + std::to_string(off.merge_members) + ")");
+
+  // 3. 1u (nothing decoding): coalesce_ms = 500 adds zero delay
+  {
+    FakeModel fm(4, 4096, 1024, 211);
+    fm.merge_max = 8;
+    fm.merge_rows = 1024;
+    fm.merge_pad = 1;
+    fm.merge_min = 64;
+    fm.merge_seg_max = 128;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_merge = 8;
+    bc.pf_coalesce_ms = 500;
+    bc.pf_coalesce_min = 4;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams sp;
+    sp.temperature = 0;
+    sp.max_tokens = 2;
+    sp.ignore_eos = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    e.submit(1, prompt_of(99, 80), sp);
+    c.wait(1);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    e.stop();
+    expect(ms < 150.0, "pf_coalesce 1u: zero hold when nothing else decodes (took " + std::to_string(ms) + " ms vs 500 ms window)");
+  }
+}
+
 void test_prefill_merge() {
   const int V = kVocab;
   auto solo_of = [&](int seed, int len, int max_tokens, int depth) {
@@ -5688,6 +5816,7 @@ int main() {
   test_join_step();
   test_prefill_merge();
   test_prefill_merge_qwen38();
+  test_pf_coalesce();
   test_kv_pool();
   test_kv_lend_park();
   test_yarn_tiers();

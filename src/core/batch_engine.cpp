@@ -2647,7 +2647,7 @@ void BatchEngine::loop() {
       if (!pf_shared) pf_credit_ms_ = 0;
       else if (pf_loop_t_ != clock::time_point{}) pf_credit_ms_ = std::min(pf_credit_ms_ + pf_share * dsec(pf_now - pf_loop_t_).count() * 1e3, 250.0);
       pf_loop_t_ = pf_now;
-      const bool pf_hold = pf_shared && pf_credit_ms_ < 0;
+      bool pf_hold = pf_shared && pf_credit_ms_ < 0;
       if (pf_hold) {
       } else if (pf_pend_.active && !pf_pend_.group.empty()) {
         if (!pf_pend_.finished) {  // the next part (all the rest once nothing decodes)
@@ -2729,14 +2729,19 @@ void BatchEngine::loop() {
         // (StepModel::prefill_mergeable); the members' rows are their own calls', so a reply does not depend on who waited.
         std::vector<std::pair<size_t, int>> grp;  // (active index, rows), the best request first
         int grp_rows = 0;                         // the call's rows with the padding
+        bool coalesce_hold = false;
         if (const int mmax = std::min(cfg_.prefill_merge, m_.prefill_merge_max()); mmax > 1 && !rows_lp) {
           auto whole = [&](const Req &q, int nq) {
             return static_cast<size_t>(nq) == q.prompt.size() - q.prefilled && arm_pos(q, nq) < 0 && m_.prefill_mergeable(q.slot, q.prompt.data() + q.prefilled, nq);
           };
           if (whole(r, n)) {
             std::vector<size_t> cand;
+            bool unmergeable_waiting = false;
             for (size_t k = 0; k < active_.size(); ++k)
-              if (k != i && active_[k]->prefilled < active_[k]->prompt.size() && !(active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed)) cand.push_back(k);
+              if (k != i && active_[k]->prefilled < active_[k]->prompt.size()) {
+                if (active_[k]->params.prompt_logprobs >= 0 && !active_[k]->resumed) unmergeable_waiting = true;
+                else cand.push_back(k);
+              }
             std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
               const Req &x = *active_[a], &y = *active_[b];
               const size_t lx = x.prompt.size() - x.prefilled, ly = y.prompt.size() - y.prefilled;
@@ -2758,8 +2763,12 @@ void BatchEngine::loop() {
             static const double fused_row_scale = [] { const char *e = std::getenv("XEN_PF_FUSED_SCALE"); const double v = e ? std::atof(e) : 0.0; return v > 0.05 && v <= 2.0 ? v : 1.0; }();
             double gms = gfit.first + gfit.second * n;
             int64_t sum_rows = n;
+            bool hit_cap = gcap && gms >= cfg_.pf_group_ms;
             for (size_t k : cand) {
-              if (static_cast<int>(grp.size()) >= mmax) break;
+              if (static_cast<int>(grp.size()) >= mmax) {
+                hit_cap = true;
+                break;
+              }
               const Req &q = *active_[k];
               const int nq = call_rows(q, false);
               if (gcap) {
@@ -2769,17 +2778,42 @@ void BatchEngine::loop() {
                 } else {
                   gms += gfit.first + gfit.second * nq;
                 }
-                if (gms > cfg_.pf_group_ms) break;
+                if (gms > cfg_.pf_group_ms) {
+                  hit_cap = true;
+                  break;
+                }
               }
               const int at = (total + pad - 1) / pad * pad;
-              if (at + nq > cap || !whole(q, nq)) continue;
+              if (at + nq > cap) {
+                hit_cap = true;
+                continue;
+              }
+              if (!whole(q, nq)) {
+                unmergeable_waiting = true;
+                continue;
+              }
               grp.push_back({k, nq});
               total = at + nq;
+            }
+            // Short-prompt prefill coalescing (XEN_PF_COALESCE_MS / XEN_PF_COALESCE_MIN): while other streams decode,
+            // briefly hold a small waiting set of short mergeable prompts so staggered arrivals batch into one merged /
+            // fused call instead of running lone calls one by one. Never holds when nothing decodes (0 ms at 1u), during
+            // burst mode, when any non-mergeable prompt is waiting, or once the target count / group cap / window expires.
+            if (decoding && cfg_.pf_coalesce_ms > 0 && m_.slots() >= 2 && !unmergeable_waiting && !hit_cap && total < cap) {
+              const int target = std::min(std::max(2, cfg_.pf_coalesce_min), mmax);
+              if (static_cast<int>(grp.size()) < target) {
+                clock::time_point oldest = r.t_admit;
+                for (const auto &[k, _] : grp) oldest = std::min(oldest, active_[k]->t_admit);
+                if (dsec(pf_now - oldest).count() * 1e3 < cfg_.pf_coalesce_ms) coalesce_hold = true;
+              }
             }
             if (grp.size() < 2 || total > cap) grp.clear();
             grp_rows = total;
           }
         }
+        if (coalesce_hold) {
+          pf_hold = true;
+        } else {
         r.snap_armed = -1;
         if (const int64_t arm = arm_pos(r, n); arm > 0) {
           m_.snap_arm(r.slot, arm);
@@ -2883,6 +2917,7 @@ void BatchEngine::loop() {
           m_.prefill(r.slot, r.prompt.data() + r.prefilled, n, next);
         }
         complete(i, n, depth, rows_lp, fit, t0, dsec(clock::now() - t0).count() * 1e3, 1);
+        }
         }
       }
       if (pf_shared && !pf_hold) pf_credit_ms_ -= dsec(clock::now() - pf_now).count() * 1e3;

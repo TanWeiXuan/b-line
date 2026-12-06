@@ -108,6 +108,22 @@ case "${XEN_PF_LANES_MAX:-}" in
   ""|0|1|2|3|4) ;;
   *) echo "start-server: XEN_PF_LANES_MAX=${XEN_PF_LANES_MAX}: use 0..4 (0 or empty = default)" >&2; exit 1 ;;
 esac
+if [[ -n "${XEN_PF_COALESCE_MS:-}" ]]; then
+  _cm="${XEN_PF_COALESCE_MS#"${XEN_PF_COALESCE_MS%%[!0]*}"}"
+  if ! [[ "${XEN_PF_COALESCE_MS}" =~ ^[0-9]+$ ]] || (( ${#_cm} > 4 )) || (( ${_cm:-0} > 2000 )); then
+    echo "start-server: XEN_PF_COALESCE_MS=${XEN_PF_COALESCE_MS}: integer ms in 0..2000" >&2
+    exit 1
+  fi
+  unset _cm
+fi
+if [[ -n "${XEN_PF_COALESCE_MIN:-}" ]]; then
+  _cn="${XEN_PF_COALESCE_MIN#"${XEN_PF_COALESCE_MIN%%[!0]*}"}"
+  if ! [[ "${XEN_PF_COALESCE_MIN}" =~ ^[0-9]+$ ]] || (( ${#_cn} > 2 )) || (( ${_cn:-0} < 2 )) || (( ${_cn:-0} > 16 )); then
+    echo "start-server: XEN_PF_COALESCE_MIN=${XEN_PF_COALESCE_MIN}: integer prompts in 2..16" >&2
+    exit 1
+  fi
+  unset _cn
+fi
 case "${XEN_PLE_RESIDENT:-}" in
   ""|0|off|1|on) ;;
   *) echo "start-server: XEN_PLE_RESIDENT=${XEN_PLE_RESIDENT}: use 0/off (the default, also when empty) or 1/on" >&2; exit 1 ;;

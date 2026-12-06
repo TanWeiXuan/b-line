@@ -1513,6 +1513,7 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
 // payload stays minimal (well below the 512-byte limit).
 template <int kM>
 sycl::event combine_fp32_host(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire &wire, int parity) {
+  if (!q.is_in_order()) throw std::invalid_argument("combine_fp32_host: direct host staging requires an in-order queue");
   constexpr int COLS = kOwnerCombineCols;
   static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
   static_assert(COLS % 64 == 0, "direct host stores use 64-float uncached blocks");
@@ -1807,11 +1808,12 @@ namespace {
 template <int kM>
 sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire *wire, int parity, bf16 *out) {
   if (!wire) return combine<kM, CombineSum::local>(q, s, rows, sc, MoeWire{}, 0, out);
-  const int copy_min = wire->copy.min_rows > 0 ? wire->copy.min_rows : (wire->copy.host_staged() ? kOwnerMinRows : kOwnerCopyMinRows);
+  const int copy_min = wire->copy.host_staged() ? std::max(kOwnerMinRows, wire->copy.min_rows) : kOwnerCopyMinRows;
   if (wire->owner.on() && wire->copy.on() && sc.acc && rows >= copy_min) {  // the owner sum by copies
     PairWire pw;
     pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.owner = wire->owner, pw.copy = wire->copy, pw.spin_backoff = wire->spin_backoff;
-    if (wire->copy.host_staged() && wire->copy.batch_copy && wire->owner.complete() && wire->copy.recv[static_cast<size_t>(wire->owner.card)]) {
+    const bool all_recv = wire->copy.recv[0] && wire->copy.recv[1] && wire->copy.recv[2] && wire->copy.recv[3];
+    if (wire->copy.host_staged() && wire->copy.batch_copy && wire->owner.complete() && all_recv) {
       combine_fp32_host<kM>(q, s, rows, sc, *wire, parity & 1);
       pw.copy.staged_in_place = true;
     } else {

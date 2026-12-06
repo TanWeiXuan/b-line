@@ -1073,6 +1073,7 @@ inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t wan
 // flushes its own 64 B host flag line out to host RAM, and waits in this single work-item until all three peers reach
 // the same count. Eliminates per-WG PCIe flag polling in OwnerCopyTakeHostK / OwnerSumCopyK with 0 extra launches.
 sycl::event owner_copy_flag_wait(sycl::queue &q, int card, const OwnerFlags &fl, uint32_t *error, uint64_t wait_cycles, uint32_t spin_backoff) {
+  if (!q.is_in_order()) throw std::invalid_argument("owner_copy_flag_wait: fused host flag wait requires an in-order queue");
   uint32_t *sent = fl.count;
   uint32_t *lines = fl.lines[static_cast<size_t>(card)];
   uint32_t *own_line = lines + 16 * card;
@@ -1090,8 +1091,16 @@ sycl::event owner_copy_flag_wait(sycl::queue &q, int card, const OwnerFlags &fl,
   });
 }
 void check_flags(const OwnerFlags &fl, const char *who) {
+  if (!fl.count) throw std::invalid_argument(std::string(who) + ": the copy path needs this card's send count");
   for (const uint32_t *l : fl.lines)
     if (!l) throw std::invalid_argument(std::string(who) + ": the copy path needs every card's flag lines");
+  if (fl.fused_wait && !fl.host_staged)
+    throw std::invalid_argument(std::string(who) + ": fused host flag wait requires host_staged");
+  if (fl.host_staged) {
+    for (const uint32_t *l : fl.lines)
+      if (l != fl.lines[0])
+        throw std::invalid_argument(std::string(who) + ": host-staged flag lines must alias one shared 256-byte host block");
+  }
 }
 // The share's take (peer mode): each item waits for its row's owner (wait_copy_sources), then reads the row's KiB past L1 and
 // stores it back (one item per row and KiB of the other owners' rows), so the rows are this card's own writes for every
@@ -1345,13 +1354,16 @@ size_t owner_share_pair_words(int n_max) { return 2ull * kOwnerRowsMax * static_
 size_t owner_sum_pair_copy_elems(int n_max) { return 2ull * kOwnerRowsMax * static_cast<size_t>(n_max); }
 sycl::event owner_mail_init(sycl::queue &q, uint32_t *inbox, size_t words) { return q.fill(inbox, kPairMailEmpty, words); }
 
+static_assert(util::kHostSmallMailShareMinRows == kOwnerShareCopyMinRows, "small-mail share threshold matches peer");
+static_assert(util::kHostSmallMailSumMinRows == kOwnerCopyMinRows, "small-mail sum threshold matches peer");
+
 sycl::event owner_share(sycl::queue &q, int rows, int n, bf16 *buf, const OwnerShare &share, int parity) {
   if (rows < kOwnerMinRows || rows > kM || n < 128 || n % 128) throw std::invalid_argument("owner_share: rows 4..kPairRows (32), n % 128 == 0");
   if (!share.mail.complete() || !share.error)
     throw std::invalid_argument("owner_share: the mailbox needs its card in 0..3 (got " + std::to_string(share.mail.card) + "), every card's inbox and an error word");
   const int p = parity & 1;
   if (share.copy.host_staged()) {
-    const int host_min = share.copy.min_rows > 0 ? share.copy.min_rows : kOwnerMinRows;
+    const int host_min = std::max(kOwnerMinRows, share.copy.min_rows);
     if (rows >= host_min) return share_copy_host(q, rows, n, buf, share, p);
   }
   if (share.copy.on() && !share.copy.flags.host_staged && rows >= kOwnerShareCopyMinRows && n % 512 == 0)
@@ -1370,7 +1382,7 @@ sycl::event pair_reduce(sycl::queue &q, int rows, int n, const float *part, cons
       throw std::invalid_argument("pair_reduce: an owner sum needs its card in 0..3 (got " + std::to_string(wire->owner.card) + "), every card's inbox and an error word");
     if (rows < kOwnerMinRows || wire->bf16 || wire->i8) throw std::invalid_argument("pair_reduce: an owner sum takes 4+ rows of fp32 partials");
     if (wire->copy.host_staged()) {
-      const int host_min = wire->copy.min_rows > 0 ? wire->copy.min_rows : kOwnerMinRows;
+      const int host_min = std::max(kOwnerMinRows, wire->copy.min_rows);
       if (rows >= host_min)
         return n % kOwnerSumCols == 0 ? owner_reduce_copy<kOwnerSumCols, true>(q, rows, n, part, *wire, p, out)
                                       : owner_reduce_copy<kCols, true>(q, rows, n, part, *wire, p, out);

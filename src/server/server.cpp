@@ -327,6 +327,7 @@ struct Server::Impl final : core::EventSink {
     const char* finish = "stop";
     text::Detokenizer detok;
     text::StopMatcher stop;
+    RepetitionDetector rep;  // c171: the n-gram repetition stop (off unless the request or --repetition-detection asks)
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
     std::string text, reasoning, content;
@@ -397,6 +398,7 @@ struct Server::Impl final : core::EventSink {
     Value tools_val;
     core::SamplingParams sp;
     std::vector<std::string> stops;
+    RepetitionSpec rep;  // c171: this request's repetition stop (its own field, else the chat default)
     bool echo = false, token_ids = false;
     int explicit_prompt_lp = -1;
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
@@ -407,6 +409,7 @@ struct Server::Impl final : core::EventSink {
   Config cfg;
   core::Engine& engine;
   const text::Tokenizer& tok;
+  const std::vector<std::string> guard_texts = tok.added_texts();  // q38-sec: the markup guard's texts
   const text::ChatFormat* chat_fmt;
   int listen_fd = -1;
   int epfd = -1;
@@ -888,6 +891,13 @@ struct Server::Impl final : core::EventSink {
       mark_dirty(c);
       return;
     }
+    if (!cfg.api_key.empty() && p.rfind("/v1/", 0) == 0 && !authorized(req)) {
+      static const std::string body401 = "{\"error\":\"Unauthorized\"}";
+      http::write_head(c->out, 401, "application/json", body401.size(), ka, cors());
+      c->out += body401;
+      mark_dirty(c);
+      return;
+    }
     if (p == "/v1/chat/completions" || p == "/v1/completions") {
       if (!post) return send_error(c, {405, "Method Not Allowed", "MethodNotAllowed"}, ka);
       return start_generation(c, req, p == "/v1/chat/completions");
@@ -915,7 +925,7 @@ struct Server::Impl final : core::EventSink {
     if (p == "/v1/models") return send_json(c, 200, models_body(), ka, head);
     if (p.rfind("/v1/models/", 0) == 0) {  // retrieve one model
       const std::string id = p.substr(std::strlen("/v1/models/"));
-      if (id != engine.model().name)
+      if (!model_ok(id))
         return send_error(c, {404, "The model `" + id + "` does not exist.", "NotFoundError", "model"}, ka);
       return send_json(c, 200, model_body(), ka, head);
     }
@@ -927,6 +937,22 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     send_error(c, {404, "Not Found", "NotFoundError"}, ka);
+  }
+
+  // c112x: constant-time compare of the Bearer token with the configured key.
+  bool authorized(const http::Request& req) const {
+    const std::string* h = req.header("authorization");
+    if (!h) return false;
+    const std::string want = "Bearer " + cfg.api_key;
+    unsigned diff = static_cast<unsigned>(h->size() ^ want.size());
+    for (size_t i = 0; i < want.size(); ++i) diff |= static_cast<unsigned char>(i < h->size() ? (*h)[i] : 0) ^ static_cast<unsigned char>(want[i]);
+    return diff == 0;
+  }
+  bool model_ok(const std::string& id) const {
+    if (id == engine.model().name) return true;
+    for (const auto& a : cfg.model_aliases)
+      if (a == id) return true;
+    return false;
   }
 
   std::string model_body() const {
@@ -1059,6 +1085,10 @@ struct Server::Impl final : core::EventSink {
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens of the requests looked up in the prefix cache.", static_cast<double>(st.prefix_queries));
     metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens continued from the prefix cache instead of prefilled.", static_cast<double>(st.prefix_hits));
+    metric("xenithium:kv_spill_saves_total", "counter", "Sequences the RAM tier gave up that went to NVMe (Tier-2 spill).", static_cast<double>(st.spill_saves));
+    metric("xenithium:kv_spill_restores_total", "counter", "Requests continued from an NVMe record.", static_cast<double>(st.spill_restores));
+    metric("xenithium:kv_spill_skipped_tokens_total", "counter", "Prompt tokens not prefilled because an NVMe record held their state.", static_cast<double>(st.spill_skipped_tokens));
+    metric("xenithium:kv_spill_bytes", "gauge", "Bytes the Tier-2 store holds on disk.", static_cast<double>(st.spill_bytes));
     metric("xenithium:prefix_cache_snapshots", "gauge", "Sequence-state snapshots the prefix cache holds.", static_cast<double>(st.prefix_snapshots));
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));
     metric("xenithium:prefix_cache_restores_total", "counter", "Requests continued from a snapshot on its own slot.", static_cast<double>(st.prefix_restores));
@@ -1340,7 +1370,7 @@ struct Server::Impl final : core::EventSink {
     }
 
     const auto& model = engine.model();
-    if (const std::string* m = r.get_string("model"); m && !m->empty() && *m != model.name)
+    if (const std::string* m = r.get_string("model"); m && !m->empty() && !model_ok(*m))
       return send_error({404, "The model `" + *m + "` does not exist.", "NotFoundError", "model"});
 
     ApiError err;
@@ -1378,13 +1408,8 @@ struct Server::Impl final : core::EventSink {
       // pass enable_thinking. The output parser sees the same merged kwargs.
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
-      const Value* et = kw ? kw->get("enable_thinking") : nullptr;
-      opt.reasoning_effort = kw ? kw->get("reasoning_effort") : nullptr;
-      static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
-      if (const Value* top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
-        opt.reasoning_effort = top;
-        if (!et) et = (top->is_string() && top->str == "none") ? &kFalse : &kTrue;
-      }
+      Value alias_effort;  // c113x: shared with the offline token tool (server/chat_request.hpp)
+      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort);
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -1441,8 +1466,12 @@ struct Server::Impl final : core::EventSink {
                            "BadRequestError", "messages"});
       opt.images = cfg.media != nullptr;
       std::string rendered, terr;
+      // q38-sec: with the markup guard the format reports the request-data spans of the rendered text, and added tokens
+      // are matched only outside them (a message cannot close its turn or open a system turn with plain text)
+      std::vector<text::TextSpan> spans;
+      if (cfg.markup_guard) opt.spans = &spans, opt.guard = &guard_texts;
       if (!chat_fmt->render(*messages, tools, opt, rendered, terr)) return send_error({400, terr});
-      prompt = tok.encode(rendered);
+      prompt = cfg.markup_guard ? tok.encode_guarded(rendered, spans) : tok.encode(rendered);
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         std::vector<server::MediaHook::Tokens> imgs;
         for (size_t k = 0; k < image_urls.size(); ++k) {
@@ -1487,7 +1516,10 @@ struct Server::Impl final : core::EventSink {
         auto [found, vfound] = count_placeholders();
         if (found > imgs.size() || vfound > vids.size()) {  // the text quotes a placeholder: read those as text
           const int32_t placeholder_ids[] = {pad, vpad};
-          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt},
+          text::ChatOptions opt_plain = opt;  // re-render without markup-guard spans/markers
+          opt_plain.spans = nullptr;
+          opt_plain.guard = nullptr;
+          if (auto as_text = encode_placeholder_literals_as_text({.format = *chat_fmt, .messages = *messages, .tools = tools, .options = opt_plain},
                                                                  rendered, tok, placeholder_ids)) {
             prompt = std::move(*as_text);
             std::tie(found, vfound) = count_placeholders();
@@ -1514,6 +1546,9 @@ struct Server::Impl final : core::EventSink {
         prompt = std::move(expanded);
       }
       thinking = chat_fmt->thinking(et);
+      // The prompt ends inside the reasoning block (the template's "<think>\n"), so the request's first output token is a
+      // reasoning token: with --thinking-budget the engine closes that block for it (core:BatchConfig::thinking_budget).
+      // (sp.reasoning_open is set after parse_sampling(): that starts from the model defaults and would reset it)
       tools_on = tools && tools->is_array() && !tools->arr.empty();
       no_tool_parse = tools_on && choice_mode == "none";
       if (tools_on) tools_val = *tools;
@@ -1602,6 +1637,16 @@ struct Server::Impl final : core::EventSink {
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
     if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    {  // c171: the repetition stop; the server default covers chat requests only (vLLM B70-0010), a request's own field both
+      std::string rerr;
+      if (!repetition_for(chat ? cfg.repetition : RepetitionSpec{}, r, p.rep, rerr))
+        return send_error({400, rerr, "BadRequestError", "repetition_detection"});
+    }
+    // parse_sampling() starts from model.default_sampling, so the flag is set after it, never before
+    sp.reasoning_open = chat && thinking;
+    // c113x: the request's reasoning-token budget (per-effort table; a request's own thinking_token_budget wins)
+    if (chat && (cfg.thinking.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
+      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
@@ -1736,6 +1781,7 @@ struct Server::Impl final : core::EventSink {
       auto ch = std::make_unique<Choice>(tok);
       ch->engine_id = ++next_id;
       ch->stop = text::StopMatcher(p.stops);
+      ch->rep = RepetitionDetector(p.rep);
       if (chat)
         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
@@ -2199,15 +2245,22 @@ struct Server::Impl final : core::EventSink {
       }
 
     ch.completion_tokens += ev.n;
+    // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
+    // completes the pattern ends the choice like a stop string (its tokens are kept, the engine request is cancelled)
+    bool repeated = false;
+    if (ch.rep.on() && !final_event)
+      for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0) && !repeated; ++i) repeated = ch.rep.feed(ev.tokens[i]);
     std::string piece;
     for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0); ++i) ch.detok.push(ev.tokens[i]);
-    if (final_event) ch.detok.flush(piece);
+    if (final_event || repeated) ch.detok.flush(piece);
     else ch.detok.take(piece);
 
     std::string out_text;
     const bool stopped = ch.stop.feed(piece, out_text);
-    if (final_event && !stopped) ch.stop.flush(out_text);
-    const bool finishing = final_event || stopped;
+    if ((final_event || repeated) && !stopped) ch.stop.flush(out_text);
+    const bool finishing = final_event || stopped || repeated;
+    if (repeated && !stopped)
+      std::fprintf(stderr, "server: %s choice %zu ended by the repetition stop after %d tokens\n", g.rid.c_str(), idx, ch.completion_tokens);
 
     std::vector<text::Delta> deltas;
     if (ch.parser) {
@@ -2224,6 +2277,8 @@ struct Server::Impl final : core::EventSink {
     if (finishing) {
       if (stopped) {
         ch.finish = "stop";
+      } else if (repeated) {
+        ch.finish = "repetition";  // vLLM's finish reason for its repetition_detection stop
       } else {
         switch (ev.finish) {
           case core::Finish::stop: ch.finish = "stop"; break;

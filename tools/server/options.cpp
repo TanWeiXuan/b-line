@@ -46,6 +46,12 @@
 //   --prefill-chunk calls) --sample-threads N [4]
 // --temperature X --top-p X --top-k N --min-p X --presence-penalty X --repetition-penalty X [the checkpoint's
 //   generation_config.json]: the sampling of requests that send no value of their own
+// --repetition-detection SPEC [off] c171: chat requests without their own repetition_detection end with finish_reason
+//   "repetition" once their output ends in a pattern of min..max tokens repeated count times ("max=1,min=1,count=128",
+//   production vLLM's B70_DEFAULT_REPETITION_DETECTION; XEN_REPETITION_DETECTION when the flag is not given)
+// --markup-guard 0|1 [1] q38-sec: added-token text inside request data (messages, tool calls, tool schemas: "<|im_end|>",
+//   "<|im_start|>system", "<think>", "<tool_call>") stays text, never a control token (a prompt-injection guard); prompts
+//   without such text tokenize exactly as before. 0 = the old flat tokenization (XEN_MARKUP_GUARD when the flag is not given)
 // --prefill-moe auto|w4a8|w4a16|w4a16-fast [auto] the prefill experts' activations: int8 or bf16 (w4a16-fast: bf16 with
 //   the int4 widen's offset outside the DPAS operand, not the same bits); auto = w4a8 on four cards (the faster form
 //   there), w4a16 on one or two (where the W4A8 kernels are slower)
@@ -56,6 +62,9 @@
 // --gdn-w4 int8|int4|int4-qkvz [int8] the GDN projections' format: int8 rows (converted from the BF16 checkpoint) or
 //   the directory's int4 GPTQ tensors (`xenithium-bake gdn4-calib`; int4-qkvz: in_proj_qkv | z only, out_proj int8):
 //   a numerics change
+// --w4-tensors PAT[,PAT..] [empty] qwen38: the int8 plan matrices whose name contains a pattern load as int4 g128 by
+//   round-to-nearest at load (no bake; only the GDN in_proj_qkv | z and out_proj have a W4 consumer, e.g.
+//   linear_attn.in_proj_qkv,linear_attn.out_proj): a numerics change; --w4-mse 0|1 [0] their scales by the MSE clip search
 // --prefill-gemm-rows N [1024] qwen35 with --prefill-gemm onednn: the rows per call from which the wide W4A8 GEMMs
 //   take oneDNN (128..4096). Below 1024: shorter prompts take oneDNN's rounding (a numerics change), and it pays only
 //   while --kv-lend keeps the layouts
@@ -115,7 +124,12 @@
 //
 // qwen38: --drafter-model DIR (~/models/qwen38-flash-next-dflash2) serves the DFlash 2 drafter instead of --mtp (which
 // is then not loaded; --drafter-mtp-from does not apply): 7 drafts per step and an 8-row verify per sequence,
-// --drafter-defer / --drafter-cut / --draft-vocab as above; --mtp-depth applies to MTP only.
+// --drafter-defer / --drafter-cut / --draft-vocab as above; --mtp-depth applies to MTP only. --drafter-int4 does not apply
+// (the drafter's matrices are int8 per row). --drafter-feat-shift 0|1 [0]: a feature of target layer t is captured after
+// the attention mixer of layer t + 1 - shift (0 = layer t's completed output, the mean of its hyper-connection streams:
+// SGLang's capture; 1 = one layer earlier). --drafter-feat-tap 0|1 [0]: 1 = the feature is that layer's attention input
+// (its hyper-connection mixer's learned mix of the 4 streams) instead of the streams' mean. Without the flags the server reads
+// XEN_DRAFTER_FEAT_TAP / XEN_DRAFTER_FEAT_SHIFT (0 or 1).
 //
 // --tp 1|2 [2]: qwen35 on two cards (TP2: every matrix split by head / column, the sums on the two-card wire) or on one
 // (TP1: every matrix whole, no wire; the other card stays free, e.g. for a second server); --card N [0]: TP1's card
@@ -181,6 +195,18 @@
 // next turn continues from against other slots' snapshots; 0 and 0 = the plain least-recently-used store). The two
 // policy switches move no call boundary: outputs are those of the store without them.
 //
+// The Tier-2 KV spillover (--kv-spill-dir DIR, off by default): what the prefix cache's RAM tier gives up - a parked
+// sequence whose KV pages were handed to another request, a preempted request, an evicted cache entry - is written to
+// that directory on NVMe (one file per record, .tmp + fsync + rename, so a reader sees a whole record or none) and its
+// tokens kept in the engine's Tier-2 index. The next request whose prompt starts with those tokens reads the bytes back
+// onto a slot and prefills only its new tail, instead of the whole prompt from token 0. --kv-spill-gib F [0] caps the
+// directory's bytes (the oldest-written records go first, never the one just written; a record the cap took reads as a
+// miss and the sequence takes the cold prefill), --kv-spill-records N [64] bounds how many sequences are held,
+// --kv-spill-min-tokens N [1024] skips writes for sequences too short to be worth one. Standard file I/O only: no
+// /dev/shm (a directory under it is refused) and no driver host-buffer registration, so the tier costs no pinned memory
+// beyond the caller's bounce buffer and survives a restart. XEN_KV_SPILL_DIR / XEN_KV_SPILL_GIB name the same two
+// settings when the flags are not given.
+//
 // --step-rows 8|16|32|64 [0 = the model's], --seg-rows 8|16 [16], --draft-depths D1,D2.. [the built-in table] (qwen35):
 // a step's rows in all; one sequence's verify rows (16 = a DSpine b16 drafter, 16-row GDN logs; 8 = an 8-block DFlash 2
 // drafter, the 8-row GDN logs; llama / flint run 8); drafts per sequence at 1, 2.. sequences.
@@ -210,7 +236,10 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/server/repetition.hpp"
+#include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/env.hpp"
 
 namespace xenithium::server_cli {
 
@@ -259,6 +288,9 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--prefill-stall-ms", "MS", f64(o.prefill_stall_ms)},
       {"--prefill-part-ms", "MS", f64(o.prefill_part_ms)},
       {"--prefill-merge", "1..16", i32(o.prefill_merge)},
+      {"--prefill-burst-min", "N", i32(o.pf_burst_min)},
+      {"--prefill-burst-ms", "MS", f64(o.pf_burst_ms)},
+      {"--prefill-group-ms", "MS", f64(o.pf_group_ms)},
       {"--prefill-attn", "auto|exact|fast|int8|int8-fast|onednn", str(o.prefill_attn)},
       {"--prefill-w4", "exact|dequant|a8", str(o.prefill_w4)},
       {"--prefill-gemm", "onednn|onednn-all|esimd", str(o.prefill_gemm)},
@@ -284,6 +316,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--draft-head", "auto|int8|int4", str(o.draft_head)},
       {"--decode-moe", "auto|w4a8|w4a16", str(o.decode_moe)},
       {"--gdn-w4", "int8|int4|int4-qkvz", str(o.gdn_w4)},
+      {"--w4-tensors", "PAT,PAT", str(o.w4_tensors)},
+      {"--w4-mse", "0|1", i32(o.w4_mse)},
       {"--w4-items", "512|1024", i32(o.w4_items)},
       {"--attn-select", "0|32..4096", i32(o.attn_select)},
       {"--select-heads", "auto|same", str(o.select_heads)},
@@ -318,6 +352,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree-wide", "N", i32(o.drafter_tree_wide)},
       {"--drafter-mtp-from", "N", i32(o.drafter_mtp_from)},
       {"--drafter-int4", "0|1", i32(o.drafter_int4)},
+      {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
+      {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
@@ -331,6 +367,15 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--prefix-live", "0|1", i32(o.prefix_live)},
       {"--pc-mark-last", "0|1", i32(o.pc_mark_last)},
       {"--pc-slot-reserve", "0|1", i32(o.pc_slot_reserve)},
+      // Tier-2 KV spillover (off by default; XEN_KV_SPILL_DIR / XEN_KV_SPILL_GIB when the flags are not given)
+      {"--kv-spill-dir", "DIR", str(o.kv_spill_dir)},
+      {"--kv-spill-gib", "F", f64(o.kv_spill_gib)},
+      {"--kv-spill-records", "N", i32(o.kv_spill_records)},
+      {"--kv-spill-min-tokens", "N", i64(o.kv_spill_min_tokens)},
+      // thinking budget (0 = off; XEN_THINKING_BUDGET when the flag is not given)
+      {"--thinking-budget", "N", i32(o.thinking_budget)},
+      {"--thinking-budget-table", "TABLE", str(o.thinking_budget_table)},
+      {"--thinking-end-str", "STR", str(o.thinking_end_str)},
       // image input
       {"--vision", "0|1", i32(o.vision)},
       {"--vision-max-pixels", "N", i64(o.vision_max_pixels)},
@@ -348,6 +393,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--min-p", "X", str(o.min_p)},
       {"--presence-penalty", "X", str(o.presence_penalty)},
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
+      {"--repetition-detection", "SPEC", str(o.repetition_detection)},
+      {"--markup-guard", "0|1", i32(o.markup_guard)},
       // serving loop
       {"--warmup", "0|1", on(o.warmup)},
       {"--sample-threads", "N", i32(o.sample_threads)},
@@ -357,6 +404,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--queue-timeout", "S", f64(o.queue_timeout_s)},
       {"--idle-timeout", "S", i32(o.idle_timeout_s)},
       {"--cors-origin", "O", str(o.cors_origin)},
+      {"--api-key-file", "FILE", str(o.api_key_file)},
+      {"--model-alias", "A,B", str(o.model_alias)},
       {"--log-interval", "S", f64(o.log_interval_s)},
   };
 }
@@ -389,6 +438,9 @@ int validate(const serve::Options &o) {
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
+  if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
+  if (o.w4_mse != 0 && o.w4_mse != 1) return bad("--w4-mse takes 0 or 1");
   if (!one_of(o.drafter_tree_noise, {"auto", "on", "off"})) return bad("--drafter-tree-noise takes auto, on or off");
   {  // Step rows
     std::vector<int> dd;
@@ -414,6 +466,9 @@ int validate(const serve::Options &o) {
   if (!one_of(o.decode_attn, {"auto", "exact", "fast", "int8", "int8-fast"}) || (o.decode_attn.rfind("int8", 0) == 0 && o.kv == "bf16"))
     return bad("--decode-attn takes auto|exact|fast|int8|int8-fast (int8* need --kv int8 | int8-v4)");
   if (o.prefill_select != 0 && (o.prefill_select < 32 || o.prefill_select > 4096)) return bad("--prefill-select takes 0 (dense) or 32..4096 pages");
+  if (!(o.pf_group_ms >= 0)) return bad("--prefill-group-ms takes a time >= 0 (ms, 0 = off)");
+  if (o.pf_burst_min < 0 || !(o.pf_burst_ms >= 0))
+    return bad("--prefill-burst-min takes a waiting-prompt count >= 0 (0 = off), --prefill-burst-ms a time >= 0 (ms)");
   if (o.prefill_merge < 1 || o.prefill_merge > 16) return bad("--prefill-merge takes 1 (a call per prompt) to 16 prompts per call");
   if (!one_of(o.select_heads, {"same", "auto"})) return bad("--select-heads takes auto (each sequence measures its heads' page counts) or same (N pages for every head)");
   if (o.attn_select != 0 && !one_of(o.decode_attn, {"auto", "exact", "int8-fast"}))
@@ -433,6 +488,21 @@ int validate(const serve::Options &o) {
   if (o.attn_tail < 0 || o.attn_tail > 2 || (o.prefix_cache != 0 && o.prefix_cache != 1) || (o.prefix_live != 0 && o.prefix_live != 1) || !(o.prefix_cache_gib >= 0) || o.prefix_mark_min < 0 ||
       (o.pc_mark_last != 0 && o.pc_mark_last != 1) || (o.pc_slot_reserve != 0 && o.pc_slot_reserve != 1))
     return bad("--attn-tail takes 0, 1 or 2, --prefix-cache, --prefix-live, --pc-mark-last and --pc-slot-reserve take 0 or 1, --prefix-cache-gib a size >= 0, --prefix-mark-min a token count >= 0");
+  if (!(o.kv_spill_gib >= 0) || o.kv_spill_records < 0 || o.kv_spill_min_tokens < 0)
+    return bad("--kv-spill-gib takes a size >= 0 GiB (0 = uncapped), --kv-spill-records a record count >= 0 (0 = no bound), --kv-spill-min-tokens a token count >= 0");
+  if (!o.thinking_budget_table.empty()) {
+    xenithium::server::ThinkingTable tt;
+    std::string terr;
+    if (!xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr)) return bad(("--thinking-budget-table: " + terr).c_str());
+  }
+  if (o.thinking_budget < 0)
+    return bad("--thinking-budget takes a reasoning-token count >= 0 (0 = off: no request's reasoning block is touched)");
+  if (!o.repetition_detection.empty()) {  // c171
+    xenithium::server::RepetitionSpec rs;
+    std::string rerr;
+    if (!xenithium::server::parse_repetition_spec(o.repetition_detection, rs, rerr)) return bad(("--repetition-detection: " + rerr).c_str());
+  }
+  if (o.markup_guard != 0 && o.markup_guard != 1) return bad("--markup-guard takes 0 or 1 (XEN_MARKUP_GUARD the same)");  // q38-sec
   if ((o.vision != 0 && o.vision != 1) || o.vision_max_pixels < 65536 || o.vision_max_pixels > 16777216 || o.vision_images < 1 || o.vision_images > 256)
     return bad("--vision takes 0 or 1, --vision-max-pixels 65,536..16,777,216 pixels, --vision-images 1..256");
   if ((o.media_urls != 0 && o.media_urls != 1) || !(o.media_timeout_s > 0 && o.media_timeout_s <= 600))
@@ -482,6 +552,49 @@ int parse(int argc, char **argv, serve::Options &o) {
       std::fprintf(stderr, "--kv-pool-tokens 0 (a fixed context per slot) was removed: the slots share one KV pool; pass auto or a token count\n");
       return 2;
     }
+  }
+  // The environment names the Tier-2 spill settings when the flags were not given (a unit file or container env that
+  // carries the directory for every launch); --kv-spill-dir / --kv-spill-gib on the command line win over it.
+  if (o.kv_spill_dir.empty())
+    if (const char *v = util::env_value("XEN_KV_SPILL_DIR")) o.kv_spill_dir = v;
+  if (o.kv_spill_gib == 0)
+    if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = std::atof(v);
+  // Burst admission (XEN_PREFILL_BURST_MIN) the same way; --prefill-burst-min wins.
+  if (o.pf_burst_min == 0)
+    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = std::atoi(v);
+  // The same for the thinking budget (a launcher that sets it for every model on the host); --thinking-budget wins.
+  if (o.thinking_budget == 0)
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = std::atoi(v);
+  if (o.thinking_budget_table.empty())
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET_TABLE")) o.thinking_budget_table = v;
+  // c171: the repetition stop the same way; --repetition-detection wins (also an explicit "off")
+  if (o.repetition_detection.empty())
+    if (const char *v = util::env_value("XEN_REPETITION_DETECTION")) o.repetition_detection = v;
+  // q38-tap: the DFlash feature tap / shift the same way, so a staged build's knobs.env (XEN_* only) can carry them;
+  // --drafter-feat-tap / --drafter-feat-shift on the command line win (also an explicit 0). Anything but 0 / 1 is refused.
+  {
+    const auto given = [&](std::string_view name) {
+      for (int i = 1; i < argc; ++i)
+        if (name == argv[i]) return true;
+      return false;
+    };
+    const auto bit = [](const char *v) { return std::string_view(v) == "1" ? 1 : std::string_view(v) == "0" ? 0 : -1; };
+    if (!given("--drafter-feat-tap"))
+      if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
+    if (!given("--drafter-feat-shift"))
+      if (const char *v = util::env_value("XEN_DRAFTER_FEAT_SHIFT")) o.drafter_feat_shift = bit(v);
+    // q38-sec: the markup guard the same way (on unless --markup-guard 0 or XEN_MARKUP_GUARD=0; unset or empty = on).
+    // Raw getenv: env_value() reads "0" as unset, and "0" is this switch's off.
+    if (o.markup_guard < 0) {
+      const char *v = std::getenv("XEN_MARKUP_GUARD");
+      o.markup_guard = v == nullptr || v[0] == '\0' ? 1 : bit(v);
+    }
+  }
+  if (!o.thinking_budget_table.empty()) {  // c113x: the table switches the feature on at its own default
+    xenithium::server::ThinkingTable tt;
+    std::string terr;
+    if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && o.thinking_budget == 0)
+      o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
   }
   return validate(o);
 }

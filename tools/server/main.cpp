@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -164,7 +165,7 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
 }
 
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms) {
+                               double arch_part_ms, const text::Tokenizer &tok) {
   core::BatchConfig bc;
   bc.model = info;
   bc.eos_ids = eos;
@@ -172,6 +173,9 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
   bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
+  bc.pf_burst_min = o.pf_burst_min;
+  bc.pf_burst_ms = o.pf_burst_ms;
+  bc.pf_group_ms = o.pf_group_ms;
   bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
@@ -180,6 +184,12 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.prefix_mark_last = o.pc_mark_last != 0;  // the snapshot store's policy (on by default; 0 / 0 = the plain LRU store)
   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
   bc.prefix_fork_unshared = xenithium::util::env_flag("XEN_PC_FORK_UNSHARED");  // a switch the server reads (unset = off)
+  // Tier-2 spill (model/kv_spill.hpp): off with no directory named, and inert unless the model opened its store (the
+  // backend does that from the same option; a model without one runs exactly as before).
+  bc.kv_spill_dir = o.kv_spill_dir;
+  bc.kv_spill_gib = o.kv_spill_gib;
+  bc.kv_spill_records = o.kv_spill_records;
+  bc.kv_spill_min_tokens = o.kv_spill_min_tokens;
   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;
@@ -187,6 +197,14 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.conf_rows = o.conf_rows != 0;
+  // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): the closing string is encoded once here, with the
+  // checkpoint's own tokenizer, so the engine injects tokens the model was trained on. Without either the closing
+  // string's tokens or the block's own end token there is nothing to inject, and the engine leaves every request alone.
+  bc.thinking_budget = o.thinking_budget;
+  if (o.thinking_budget > 0) {
+    bc.thinking_close = tok.encode(o.thinking_end_str);
+    bc.thinking_end = tok.token_id("</think>");
+  }
   return bc;
 }
 
@@ -294,7 +312,13 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
+    if (o.thinking_budget > 0) {
+      const std::string end_note =
+          bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
+      std::fprintf(stderr, "server: thinking budget %d reasoning tokens, then %zu close token(s)%s\n", o.thinking_budget,
+                   bc.thinking_close.size(), end_note.c_str());
+    }
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
@@ -310,6 +334,38 @@ int server_main(int argc, char **argv) {
   scfg.idle_timeout_s = o.idle_timeout_s;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
+  if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
+    std::ifstream kf(o.api_key_file);
+    std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ' || key.back() == '\t')) key.pop_back();
+    if (key.empty()) {
+      std::fprintf(stderr, "server: --api-key-file %s is missing or empty; refusing to start without the key\n", o.api_key_file.c_str());
+      return 2;
+    }
+    scfg.api_key = key;
+    std::fprintf(stderr, "server: API key auth on for /v1/* (key from file, %zu bytes)\n", key.size());
+  }
+  for (size_t a = 0; a < o.model_alias.size();) {
+    size_t b = o.model_alias.find(',', a);
+    if (b == std::string::npos) b = o.model_alias.size();
+    if (b > a) scfg.model_aliases.push_back(o.model_alias.substr(a, b - a));
+    a = b + 1;
+  }
+  if (!o.thinking_budget_table.empty()) {  // c113x: per-effort budgets (validated at option parsing)
+    std::string terr;
+    xenithium::server::parse_thinking_table(o.thinking_budget_table, scfg.thinking, terr);
+    std::fprintf(stderr, "server: thinking budget table on (%zu efforts, default %d)\n", scfg.thinking.by_effort.size(), scfg.thinking.def);
+  }
+  if (!o.repetition_detection.empty()) {  // c171: the default repetition stop of chat requests (validated at option parsing)
+    std::string rerr;
+    xenithium::server::parse_repetition_spec(o.repetition_detection, scfg.repetition, rerr);
+    if (scfg.repetition.on)
+      std::fprintf(stderr, "server: repetition stop on for chat requests without their own (pattern %d..%d tokens x %d)\n",
+                   scfg.repetition.min_pattern, scfg.repetition.max_pattern, scfg.repetition.min_count);
+  }
+  scfg.markup_guard = o.markup_guard != 0;  // q38-sec
+  std::fprintf(stderr, "server: markup guard %s\n", scfg.markup_guard ? "on (request text never becomes a control token)"
+                                                                       : "OFF (--markup-guard 0 / XEN_MARKUP_GUARD=0: the old flat tokenization)");
   scfg.eos_ids = eos;
   scfg.vocab = vocab;  // token masks cover the logits row (structured output); 0 with the stub
   scfg.media = backend ? backend->media() : nullptr;  // Image input (--vision 1)

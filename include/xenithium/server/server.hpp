@@ -29,6 +29,9 @@
 #include "xenithium/util/machine.hpp"
 #include "xenithium/util/secrets.hpp"
 #include "xenithium/server/http.hpp"
+#include "xenithium/server/chat_request.hpp"
+#include "xenithium/server/repetition.hpp"
+#include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/fetch.hpp"
@@ -87,6 +90,20 @@ struct Config {
   size_t max_output_buffer = 64ull * 1024 * 1024;  // per connection; a slower reader is dropped
   int idle_timeout_s = 300;  // close a connection with no traffic and no request; 0 = never
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
+  // c112x: non-empty = every /v1/* route needs "Authorization: Bearer <api_key>" (401 otherwise); /health, /ping, /version and
+  // /metrics stay open, as in vLLM. Empty = no auth (the old behaviour).
+  std::string api_key;
+  // c112x: model names a request may send besides the served name (exact match; /v1/models still lists the served name only).
+  std::vector<std::string> model_aliases;
+  // c113x: per-effort thinking budgets (on = the table decides every chat request's budget; see thinking_budget.hpp).
+  ThinkingTable thinking;
+  // c171: the default n-gram repetition stop of chat requests (off = none; a request's own repetition_detection wins;
+  // see repetition.hpp). Production vLLM's B70_DEFAULT_REPETITION_DETECTION.
+  RepetitionSpec repetition;
+  // q38-sec: the markup guard (text::ChatOptions::spans + Tokenizer::encode_guarded): added-token text inside request
+  // data (messages, tool calls, tool schemas) is ordinary text, never a control token; prompts whose data holds none get
+  // the same ids as without it. --markup-guard 0 / XEN_MARKUP_GUARD=0 = the old flat tokenization of the rendered text.
+  bool markup_guard = true;
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;

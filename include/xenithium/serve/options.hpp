@@ -45,6 +45,9 @@ struct Options {
   int prefill_chunk = 0;  // 0 = the arch's
   double prefill_stall_ms = 100;
   double prefill_part_ms = -1;  // -1 = the arch's
+  int pf_burst_min = 0;       // --prefill-burst-min N: waiting prompts that start a burst of prefill calls without decode steps (0 = off)
+  double pf_burst_ms = 300;   // --prefill-burst-ms MS: the longest a burst runs since the last decode step
+  double pf_group_ms = 0;     // --prefill-group-ms MS: a burst's merged call stops at this predicted time (0 = off)
   int prefill_merge = 16;  // qwen35: the waiting prompts one prefill call may carry; 1 = one each
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
@@ -71,6 +74,11 @@ struct Options {
   std::string draft_head = "auto";
   std::string decode_moe = "w4a16";  // qwen38: auto | w4a8 | w4a16
   std::string gdn_w4 = "int8";  // qwen38
+  // qwen38: plan matrices (int8 rows at load) whose name contains one of these comma-separated patterns load as int4 g128
+  // by round-to-nearest instead (ModelOptions::w4_tensors: GDN in_proj_qkv | z and out_proj only, the matrices with a W4
+  // consumer); empty = none. w4_mse 1: their scales by the MSE clip search (ModelOptions::w4_mse)
+  std::string w4_tensors;
+  int w4_mse = 0;
   int w4_items = 1024;  // qwen35
   int attn_select = 0;  // qwen35
   int prefill_select = 0;  // qwen35: page-selected prefill attention, pages; 0 = dense
@@ -103,6 +111,12 @@ struct Options {
   // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,
   // always, off)
   std::string drafter_tree_noise = "auto";
+  // qwen38 with a DFlash drafter: a feature of target layer t is captured after the attention mixer of layer t + 1 -
+  // shift (0 = the completed output of layer t, SGLang's capture; ModelOptions::dflash_feat_shift)
+  int drafter_feat_shift = 0;
+  // 0 = a feature is the mean of the hyper-connection streams, 1 = the capture layer's attention input (its HC mix;
+  // ModelOptions::dflash_feat_tap)
+  int drafter_feat_tap = 0;
   // qwen35 step rows:
   // step_rows: a step's rows in all, 8, 16 or 32 (llama / flint run 8 at any setting; 8 needs slots <= 8);
   // seg_rows: one sequence's verify, 8 or 16 (16 = the default: a drafter trained on a 16-token block, DSpine b16;
@@ -144,6 +158,30 @@ struct Options {
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
 
+  // ---- Tier-2 KV spillover (core:BatchConfig, model/kv_spill.hpp) ----
+  // What the prefix cache's RAM tier gives up (a parked sequence whose KV pages were taken, a preempted request, an
+  // evicted cache entry) is written to a directory on NVMe and read back when the same conversation comes back, instead
+  // of the whole prompt being prefilled again. Off ("") by default: then no part of it runs and the prefix cache
+  // behaves exactly as without the feature. XEN_KV_SPILL_DIR / XEN_KV_SPILL_GIB name the same two settings when the
+  // flags are not given; a flag always wins over its environment.
+  std::string kv_spill_dir;
+  double kv_spill_gib = 0;  // the byte cap over the directory; 0 = uncapped (the filesystem's own room is the limit)
+  int kv_spill_records = 64;  // at most this many sequences held on disk, least recently used first (0 = no bound)
+  int64_t kv_spill_min_tokens = 1024;  // a sequence shorter than this is not worth a write: the cold prefill is taken
+
+  // ---- thinking budget (core:BatchConfig, engine:SamplingParams::reasoning_open) ----
+  // A chat that starts inside its reasoning block may spend at most this many reasoning tokens before the engine closes
+  // the block for it and lets it answer (0 = off: nothing of it runs, every request decodes as before). The closing text
+  // is encoded with the checkpoint's tokenizer at launch; the engine emits it in place of the model's picks, one token
+  // per step, and the request keeps the rest of its max_tokens for the answer. XEN_THINKING_BUDGET names the same
+  // setting when the flag is not given; the flag wins.
+  int thinking_budget = 0;
+  // c113x: per-effort budgets like production vLLM, "minimal=512,low=512,medium=2048,high=4096,xhigh=8192,max=12288,ultra=12288,default=8192"
+  // (empty = one budget for every request). XEN_THINKING_BUDGET_TABLE names the same setting when the flag is not given.
+  // With a table and no --thinking-budget, the engine-wide budget is the table's default (else its largest entry).
+  std::string thinking_budget_table;
+  std::string thinking_end_str = "\n\nI have thought enough; time to answer.\n</think>\n\n";
+
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
@@ -161,6 +199,13 @@ struct Options {
   // generation_config.json (the engine's defaults for what that file leaves out: temperature 1, top_p 1, top_k off,
   // min_p 0, penalties off). A request's own value always wins.
   std::string temperature, top_p, top_k, min_p, presence_penalty, repetition_penalty;
+  // c171: the n-gram repetition stop of chat requests that send no repetition_detection of their own (production vLLM's
+  // B70_DEFAULT_REPETITION_DETECTION): "max=1,min=1,count=128" = one token 128 times in a row ends the choice with
+  // finish_reason "repetition". Empty = off. XEN_REPETITION_DETECTION names the same setting when the flag is not given.
+  std::string repetition_detection;
+  // q38-sec: 1 = the markup guard (request text such as "<|im_end|>" or "<think>" never becomes a control token; the
+  // default), 0 = the old flat tokenization of the rendered prompt. -1 = not given: XEN_MARKUP_GUARD, else 1.
+  int markup_guard = -1;
 
   // ---- serving loop ----
   bool warmup = true;
@@ -169,6 +214,8 @@ struct Options {
   std::string queue_policy = "fifo";
   double queue_aging_s = 10, queue_timeout_s = 0;
   int idle_timeout_s = 300;
+  std::string api_key_file;  // c112x: file holding the API key; /v1/* then needs "Authorization: Bearer <key>" (the key is never an argument)
+  std::string model_alias;   // c112x: comma list of extra model names a request may send besides served_name
   std::string cors_origin = "*";
   double log_interval_s = 10;
 };

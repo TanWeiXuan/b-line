@@ -41,7 +41,7 @@ static uint16_t bits(bf16 v) {
 // volatile temporaries (no reassociation). pair_reduce at 1-16 rows, pair_reduce_rows at 17-63, three calls each with the
 // parity alternating; the int8 wire is refused.
 static void test_quad(const xenithium::l0::Loader &loader) {
-  constexpr int kC = 4, kRowsMax = 64, kNMax = 5120, kCalls = 3;
+  constexpr int kC = 4, kRowsMax = 160, kNMax = 5120, kCalls = 3;
   xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
   float *part[kC];
   bf16 *out[kC];
@@ -63,7 +63,7 @@ static void test_quad(const xenithium::l0::Loader &loader) {
   int parity = 0;
   for (const bool b16 : {false, true})
     for (const int n : {2560, 5120, 1152})
-      for (const int rows : {1, 2, 3, 4, 5, 8, 12, 16, 17, 40, 63}) {
+      for (const int rows : {1, 2, 3, 4, 5, 8, 12, 16, 17, 40, 63, 64, 65, 96, 128, 130}) {
         size_t bad = 0, differ = 0;
         for (int call = 0; call < kCalls; ++call) {
           std::vector<float> h[kC];
@@ -602,7 +602,7 @@ static void test_owner(const xenithium::l0::Loader &loader) {
   for (const bool with_copy : {false, true})
   for (const bool same_parity : {false, true})
     for (const int n : {2560, 10240, 1152, 1088})
-      for (const int rows : {4, 5, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 33, 47, 48, 63, 64}) {
+      for (const int rows : {4, 5, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 33, 47, 48, 63, 64, 65, 96, 127, 128}) {
         // armed: the mailbox still runs below the copy thresholds (11; the sums at 12 .. 23), the copies from them
         if (with_copy ? rows < 11 : rows > 32 || rows == 11 || rows == 12 || rows == 23 || rows == 24) continue;
         copy = with_copy;
@@ -1013,8 +1013,8 @@ static void test_peer_vs_host_cards(const xenithium::l0::Loader &loader, int C) 
   if (C == k::kWireCardsMax) {
     for (const bool graph : {false, true})
       for (const int n : {2560, 10240, 1024, 1152})
-        for (const int rows : {4, 6, 11, 12, 23, 24, 32, 64}) {
-          if (graph && (n == 10240 || rows == 6 || rows == 11 || rows == 23)) continue;  // graph subset covers mailbox/copy boundaries + widths
+        for (const int rows : {4, 6, 11, 12, 23, 24, 32, 64, 65, 96, 128}) {
+          if (graph && (n == 10240 || rows == 6 || rows == 11 || rows == 23 || rows == 65)) continue;  // graph subset covers mailbox/copy boundaries + widths + 128 rows
           std::vector<float> h[k::kWireCardsMax];
           for (int c = 0; c < C; ++c) {
             h[c].resize(static_cast<size_t>(rows) * n);
@@ -1411,7 +1411,7 @@ static void test_peer_vs_host_cards(const xenithium::l0::Loader &loader, int C) 
 int main() {
   const auto loader = xenithium::l0::Loader::open();
   xenithium::Fabric f(loader, {0, 1}, false);
-  constexpr int kRowsMax = 64, kNMax = 5120, kCalls = 3;
+  constexpr int kRowsMax = 160, kNMax = 5120, kCalls = 3;
   float *part[2];
   bf16 *out[2];
   uint32_t *inbox[2], *rinbox[2], *err[2];
@@ -1431,7 +1431,7 @@ int main() {
   int parity = 0;
   for (const bool b16 : {false, true})
     for (const int n : {2560, 5120, 1152})
-      for (const int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 23, 40, 63}) {
+      for (const int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 23, 40, 63, 64, 96, 128, 130}) {
         size_t bad = 0;
         for (int call = 0; call < kCalls; ++call) {
           std::vector<float> h[2];

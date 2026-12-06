@@ -745,7 +745,7 @@ void test_pick_one(xenithium::Device &dev) {
   auto &q = dev.compute();
   using MK = xenithium::l0::MemKind;
   for (const int n : {124160, 4097, 4096, 16, 1}) {
-    for (const int rows : {1, 4, 8, 16}) {  // 16 = kPickMaxRows
+    for (const int rows : {1, 4, 8, 16, 64, 128}) {  // up to kPickMaxRows (128)
       const auto lg = make_logits(rows, n, 11u + n + rows, 0);
       auto *d_l = dev.alloc<float>(lg.size(), MK::Device);
       auto *d_t = dev.alloc<int32_t>(rows, MK::Device);
@@ -767,11 +767,11 @@ void test_pick_one(xenithium::Device &dev) {
 }
 
 // C = 2 or 4 cards (four: the two-hop pick, PickWire:peer2_inbox), the vocabulary in C parts.
-void test_pick_cards(const xenithium::l0::Loader &loader, const int rows, const int C) {  // rows 4 and 16
+void test_pick_cards(const xenithium::l0::Loader &loader, const int rows, const int C) {  // rows up to 128
   std::vector<size_t> ids;
   for (int c = 0; c < C; ++c) ids.push_back(static_cast<size_t>(c));
   xenithium::Fabric fab(loader, ids);
-  const int n = 248320 / C, steps = 40;
+  const int n = 248320 / C, steps = rows > 32 ? 8 : 40;
   const size_t words = C == 4 ? k::kPickWireWords4 : k::kPickWireWords;
   std::vector<k::PickWire> w(C);
   std::vector<void *> scratch(C);
@@ -886,7 +886,7 @@ int main() {
     test_logprob(dev);
     test_logprob_rows(dev);
     if (loader.size() > 1) test_pick_cards(loader, 4, 2), test_pick_cards(loader, 16, 2);
-    if (loader.size() >= 4) test_pick_cards(loader, 4, 4), test_pick_cards(loader, 16, 4);  // TP4
+    if (loader.size() >= 4) test_pick_cards(loader, 4, 4), test_pick_cards(loader, 16, 4), test_pick_cards(loader, 64, 4), test_pick_cards(loader, 128, 4);  // TP4
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     return 1;

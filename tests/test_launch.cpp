@@ -762,6 +762,18 @@ void test_validate(const std::string &root) {
     };
     expect(errs_f({}).empty() && errs_f({{"XEN_DRAFT_DEPTHS", "7,3,1"}}).empty() && errs_f({{"XEN_DRAFT_DEPTHS", "7,7"}}) == "XEN_DRAFT_DEPTHS;",
            "flint: draft depths checked against its 8-row steps");
+    // 128-row opt-in step cap: accepted on qwen38 TP4, refused on qwen38 TP2 and qwen35
+    auto errs_128 = [&](const std::string &arch, const std::string &tp) {
+      Values w = defaults_of(cat);
+      w["XEN_STEP_ROWS"] = "128";
+      w["XEN_Q38_TP"] = tp;
+      std::string keys;
+      for (const auto &i : validate(cat, w, arch, root))
+        if (i.error && i.key == "XEN_STEP_ROWS") keys += i.key + ";";
+      return keys;
+    };
+    expect(errs_128("qwen38", "4").empty() && errs_128("qwen38", "2") == "XEN_STEP_ROWS;" && errs_128("qwen35", "4") == "XEN_STEP_ROWS;",
+           "XEN_STEP_ROWS=128 accepted on qwen38 TP4, refused on qwen38 TP2 and qwen35");
   }
   {  // XEN_HOT past the model's total: a warning (the load caps it), not an error
     Values v2 = defaults_of(cat);

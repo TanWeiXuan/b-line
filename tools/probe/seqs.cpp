@@ -477,7 +477,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   }
   if (pf_chunk > 0) mo.prefill_chunk = pf_chunk;  // --pf-chunk (the served TP4 setup reads 4,096-row chunks)
   mo.slots = nseq;
-  // XEN_PROBE_STEP_ROWS_CAP=64, the model's steps of up to 64 rows (ModelOptions:step_rows_cap)
+  // XEN_PROBE_STEP_ROWS_CAP=64|128, the model's steps of up to 64 or 128 rows (ModelOptions:step_rows_cap)
   if (const char *cap = std::getenv("XEN_PROBE_STEP_ROWS_CAP")) mo.step_rows_cap = std::atoi(cap);
   mo.context = std::max<int64_t>(context, P + 37 * nseq + 8LL * G + 64);
   // XEN_PROBE_SEQS_CTX = "C,C..." times the XEN_PROBE_SEQS_TIME shapes at C tokens of context per
@@ -689,9 +689,9 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
   // ---- 4c: the 16-row shape, n segments x r rows (8 x 2, 4 x 4), teacher-forced, commits per slot
   // pattern; == each slot alone, bit for bit ----
   // And the 32-row shape (16 x 2, 8 x 4) where the step holds 32 rows
-  // And the 64-row shape (16 x 3, 16 x 4) where the model carries it (ModelOptions:step_rows_cap)
-  for (const auto &[nd, r] : std::vector<std::pair<int, int>>{{8, 2}, {4, 4}, {16, 2}, {8, 4}, {16, 3}, {16, 4}}) {
-    if (nseq < nd || nd * r > m.step_rows_cap()) continue;
+  // And the 64-row shape (16 x 3, 16 x 4) and 128-row shape (16 x 8, 32 x 4, 64 x 2) where the model carries them
+  for (const auto &[nd, r] : std::vector<std::pair<int, int>>{{8, 2}, {4, 4}, {16, 2}, {8, 4}, {16, 3}, {16, 4}, {16, 8}, {32, 4}, {64, 2}}) {
+    if (nseq < nd || r > m.seg_rows_max() || nd * r > m.step_rows_cap()) continue;
     const int steps = G;
     auto commit_of = [r](int s, int i) { return 1 + ((i + s) % r); };
     constexpr int32_t kJunk = 13;
@@ -705,7 +705,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
         for (int j = 0; j < r; ++j) t[j] = j < c ? slot_text(s, base + p[static_cast<size_t>(s)] + j) : kJunk;
       };
       for (int i = 0; i < steps; ++i) {
-        int32_t t[16][4];
+        int32_t t[k::kMaxSegs][k::kGdnMaxRows];
         std::vector<q38::Model::SeqRows> segs;
         std::vector<int> in, cs;
         for (int s = 0; s < nd; ++s) {
@@ -757,7 +757,16 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
     if (nseq >= 16 && m.seg_rows_max() >= 8)  // segments of 5-8 rows (the DFlash drafter loaded), two classes, 33-64 rows
       for (const Lay L : {Lay{8, 4, 16, 2}, Lay{6, 5, 16, 3}, Lay{8, 2, 16, 3}, Lay{5, 6, 16, 3}, Lay{8, 6, 16, 1}, Lay{7, 3, 16, 2}})
         lays.push_back(L);
-    const int ns = std::min(nseq, nseq >= 8 ? 16 : 6), steps = std::max(G, static_cast<int>(lays.size()));  // every layout once at least
+    if (nseq >= 32 && m.step_rows_cap() >= k::kMaxRows)  // 128-row opt-in: two-class 65..128-row layouts (32-64 slots)
+      for (const Lay L : {Lay{4, 16, 32, 2}, Lay{4, 24, 32, 2}})
+        lays.push_back(L);
+    if (nseq >= 64 && m.step_rows_cap() >= k::kMaxRows)
+      for (const Lay L : {Lay{2, 48, 64, 1}, Lay{2, 63, 64, 1}})
+        lays.push_back(L);
+    const int ns = m.step_rows_cap() >= k::kMaxRows && nseq >= 64 ? 64
+                 : m.step_rows_cap() >= k::kMaxRows && nseq >= 32 ? 32
+                                                                  : std::min(nseq, nseq >= 8 ? 16 : 6);
+    const int steps = std::max(G, static_cast<int>(lays.size()));  // every layout once at least
     auto commit_of = [](int s, int i, int r) { return r == 1 ? 1 : 1 + ((i + s) % r); };
     constexpr int32_t kJunk = 13;
     // step i: layout lays[i % size], segment j = slot (i + j) % ns, the first k of B rows, the rest B2 (n segments, n <= ns)
@@ -779,7 +788,7 @@ int cmd_seqs_run(const std::string &model, const std::string &ppl, int nseq, int
       for (int i = 0; i < steps; ++i) {
         std::vector<int> slots, rr;
         plan(i, slots, rr);
-        int32_t t[16][8];
+        int32_t t[k::kMaxSegs][k::kGdnMaxRows];
         std::vector<int> cs;
         for (size_t j = 0; j < slots.size(); ++j) {
           const int s = slots[j];

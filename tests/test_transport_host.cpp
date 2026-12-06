@@ -379,6 +379,9 @@ void test_thresholds_coalescing_and_ranges() {
   expect(!u::should_coalesce_host_d2h(7, 14, 28, kRowBytes), "coalesce: card 1 at 28 rows (7-row gap 70 KiB > 64 KiB)");
   expect(!u::should_coalesce_host_d2h(8, 16, 32, kRowBytes), "coalesce: card 1 at 32 rows (gap 80 KiB > 64 KiB)");
   expect(!u::should_coalesce_host_d2h(16, 32, 64, kRowBytes), "coalesce: card 1 at 64 rows (gap 160 KiB > 64 KiB)");
+  expect(!u::should_coalesce_host_d2h(24, 48, 96, kRowBytes), "coalesce: card 1 at 96 rows (gap 240 KiB > 64 KiB)");
+  expect(!u::should_coalesce_host_d2h(32, 64, 128, kRowBytes), "coalesce: card 1 at 128 rows (gap 320 KiB > 64 KiB)");
+  expect(!u::should_coalesce_host_d2h(64, 96, 128, kRowBytes), "coalesce: card 2 at 128 rows (gap 320 KiB > 64 KiB)");
   expect(u::should_coalesce_host_d2h(1, 2, 4, u::kHostCoalesceMaxGapBytes), "coalesce: exact 64 KiB gap coalesces");
   expect(!u::should_coalesce_host_d2h(1, 2, 4, u::kHostCoalesceMaxGapBytes + 1), "coalesce: 64 KiB + 1 B gap does not coalesce");
   expect(u::should_coalesce_host_d2h(8, 16, 32, 8192), "coalesce: 8 rows x 8192 B == 64 KiB coalesces");
@@ -386,10 +389,10 @@ void test_thresholds_coalescing_and_ranges() {
   expect(!u::should_coalesce_host_d2h(2, 2, 8, kRowBytes), "coalesce: empty own range rejected");
   expect(!u::should_coalesce_host_d2h(4, 2, 8, kRowBytes), "coalesce: inverted own range rejected");
 
-  // Exact partition invariant of quad_cross_rc_rows for every rows in [4, 64] and every card in [0, 3]
+  // Exact partition invariant of quad_cross_rc_rows for every rows in [4, 128] and every card in [0, 3]
   auto own_lo = [](int c, int rows) { return rows * c / 4; };
   auto own_hi = [](int c, int rows) { return rows * (c + 1) / 4; };
-  for (int rows = 4; rows <= 64; ++rows) {
+  for (int rows = 4; rows <= 128; ++rows) {
     for (int c = 0; c < 4; ++c) {
       const int p = c ^ 1;
       const u::CrossRcRowRange cross = u::quad_cross_rc_rows(c, rows);
@@ -409,7 +412,7 @@ void test_thresholds_coalescing_and_ranges() {
       expect(exact, "quad_cross_rc_rows exact partition: rows=" + std::to_string(rows) + " card=" + std::to_string(c));
     }
   }
-  pass("copy-path thresholds, D2H coalescing, and quad_cross_rc_rows exact partition (rows 4..64)");
+  pass("copy-path thresholds, D2H coalescing, and quad_cross_rc_rows exact partition (rows 4..128)");
 }
 
 // Round fp32 to bf16 bits (IEEE round-to-nearest-even) matching SYCL bfloat16 conversion.
@@ -431,7 +434,7 @@ void test_cpu_hybrid_routing_and_bit_exact() {
   // Verifies:
   //   - ZERO cross-RC device-to-device memory accesses across every hybrid/host mode
   //   - 0-bit / 0-ULP difference vs peer reference across every row, column, and parity
-  constexpr int kC = 4, kH = 256, kMaxR = 64, kOwnMax = 16;
+  constexpr int kC = 4, kH = 256, kMaxR = 128, kOwnMax = 32;
   static_assert(kOwnMax >= (kMaxR + kC - 1) / kC, "kOwnMax must cover ceil(kMaxR / kC) for uneven row splits");
   auto own_lo = [](int c, int rows) { return rows * c / kC; };
   auto own_hi = [](int c, int rows) { return rows * (c + 1) / kC; };
@@ -455,7 +458,7 @@ void test_cpu_hybrid_routing_and_bit_exact() {
   int cross_rc_gpu_accesses = 0;
   int bit_mismatches = 0;
 
-  for (int rows : {4, 5, 6, 7, 8, 11, 12, 16, 23, 24, 31, 32, 63, 64}) {
+  for (int rows : {4, 5, 6, 7, 8, 11, 12, 16, 23, 24, 31, 32, 63, 64, 65, 95, 96, 127, 128}) {
     for (int parity = 0; parity < 2; ++parity) {
       std::array<std::vector<float>, kC> part;
       for (int c = 0; c < kC; ++c) {
@@ -661,8 +664,8 @@ void test_cpu_hybrid_routing_and_bit_exact() {
   }
 
   expect(cross_rc_gpu_accesses == 0, "hybrid routing simulation: 0 cross-RC GPU accesses");
-  expect(bit_mismatches == 0, "hybrid routing simulation: 0 bf16 bit mismatches vs peer across rows 4..64");
-  pass("CPU simulation: hybrid WireQuad, OwnerMail, OwnerSumCopy & OwnerShare (0 cross-RC GPU accesses, 0 bit mismatches)");
+  expect(bit_mismatches == 0, "hybrid routing simulation: 0 bf16 bit mismatches vs peer across rows 4..128");
+  pass("CPU simulation: hybrid WireQuad, OwnerMail, OwnerSumCopy & OwnerShare up to 128 rows (0 cross-RC GPU accesses, 0 bit mismatches)");
 }
 
 void test_owner_boxes_xor_routing() {

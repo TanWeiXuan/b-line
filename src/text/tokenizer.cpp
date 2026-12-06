@@ -869,9 +869,11 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, std::span<const Te
     while (span < as_text.size() && as_text[span].end <= i) ++span;
     const bool literal = span < as_text.size() && as_text[span].begin <= i;
     if (!literal && m.added_first[static_cast<uint8_t>(text[i])]) {
+      // A match must not reach into the next as_text span either (a control token cannot straddle template and data).
+      const size_t limit = span < as_text.size() ? as_text[span].begin : text.size();
       const Impl::Added *hit = nullptr;
       for (const Impl::Added &a : m.added)
-        if (text.compare(i, a.text.size(), a.text) == 0) {
+        if (i + a.text.size() <= limit && text.compare(i, a.text.size(), a.text) == 0) {
           hit = &a;  // sorted longest first
           break;
         }
@@ -887,6 +889,35 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, std::span<const Te
   }
   m.segment(text.substr(seg), out, seg == 0);
   return out;
+}
+
+std::vector<int32_t> Tokenizer::encode_guarded(std::string_view text, const std::vector<xenithium::text::TextSpan> &spans) const {
+  if (spans.empty()) return encode(text);
+  bool sane = spans.front().begin == 0;
+  for (size_t k = 1; sane && k < spans.size(); ++k) sane = spans[k].begin >= spans[k - 1].begin && spans[k].begin <= text.size();
+  if (!sane) {  // a format bug: treat the whole text as data (no control token from it at all)
+    const TextSpan all{0, text.size()};
+    return encode(text, std::span<const TextSpan>(&all, 1));
+  }
+  // Project non-special spans into upstream's [begin, end) as_text ranges (including zero-length data barriers so an
+  // added token cannot straddle across an empty data span between two template fragments).
+  std::vector<TextSpan> as_text;
+  as_text.reserve(spans.size());
+  for (size_t k = 0; k < spans.size(); ++k) {
+    if (spans[k].special) continue;
+    const size_t b = spans[k].begin;
+    const size_t e = k + 1 < spans.size() ? spans[k + 1].begin : text.size();
+    if (!as_text.empty() && as_text.back().end == b) as_text.back().end = e;
+    else as_text.push_back({b, e});
+  }
+  return encode(text, as_text);
+}
+
+std::vector<std::string> Tokenizer::added_texts() const {
+  std::vector<std::string> r;
+  r.reserve(impl_->added.size());
+  for (const Impl::Added &a : impl_->added) r.push_back(a.text);
+  return r;
 }
 
 int32_t Tokenizer::vocab_size() const { return impl_->n_ids; }

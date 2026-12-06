@@ -6,6 +6,8 @@
 // holds.
 #include "xenithium/text/chat_formats.hpp"
 
+#include <array>
+
 #include "chat_internal.hpp"
 
 namespace xenithium::text {
@@ -16,6 +18,145 @@ using chat::detail::Value;
 using namespace chat::detail;
 
 namespace {
+
+// q38-sec (markup guard) for the Jinja path: the interpreter cannot say which output bytes came from the request, so every
+// occurrence of a guarded text (the tokenizer's added tokens: "<|im_end|>", "<think>", "<tool_call>", ...) inside request
+// data is wrapped in two Unicode noncharacters before the render, U+FDD0 ... U+FDD1, and the render's output is unwrapped
+// into data spans (ChatOptions::spans) for Tokenizer::encode_guarded. A data string's tail that is the start of a guarded
+// text ("...<think" before the template's ">") is wrapped too, so a token cannot straddle data and template text.
+// Request text without any guarded text or marker code point passes through untouched: the render and the ids of such a
+// prompt are exactly the unguarded ones. U+FDD0 / U+FDD1 inside request data (noncharacters, never interchanged text)
+// become U+FFFD while the guard is on, so request data cannot fake a marker.
+class Marker {
+ public:
+  explicit Marker(const std::vector<std::string> *guard) : g_(guard && !guard->empty() ? guard : nullptr) {
+    if (g_)
+      for (const auto &t : *g_)
+        if (!t.empty()) first_[static_cast<uint8_t>(t[0])] = true;
+  }
+  bool on() const { return g_ != nullptr; }
+  bool used() const { return used_; }
+
+  std::string mark(std::string_view s) const {
+    if (!g_) return std::string(s);
+    bool any = false;
+    for (const char ch : s)
+      if (first_[static_cast<uint8_t>(ch)] || static_cast<uint8_t>(ch) == 0xEF) {
+        any = true;
+        break;
+      }
+    if (!any) return std::string(s);
+    std::string o;
+    o.reserve(s.size() + 16);
+    for (size_t i = 0; i < s.size();) {
+      const uint8_t ch = static_cast<uint8_t>(s[i]);
+      if (is_marker(s, i)) {  // a marker code point in the request: U+FFFD
+        o += kRepl;
+        i += 3;
+        continue;
+      }
+      if (first_[ch]) {
+        const std::string *hit = nullptr;
+        for (const auto &t : *g_)
+          if (!t.empty() && s.compare(i, t.size(), t) == 0 && (!hit || t.size() > hit->size())) hit = &t;
+        if (hit) {
+          (o += kOpen).append(*hit) += kClose;
+          used_ = true;
+          i += hit->size();
+          continue;
+        }
+        const std::string_view rest = s.substr(i);  // the data ends in the start of a guarded text
+        bool head = false;
+        for (const auto &t : *g_)
+          if (t.size() > rest.size() && t.compare(0, rest.size(), rest) == 0) {
+            head = true;
+            break;
+          }
+        if (head) {
+          (o += kOpen).append(rest) += kClose;
+          used_ = true;
+          break;
+        }
+      }
+      o += static_cast<char>(ch);
+      ++i;
+    }
+    return o;
+  }
+
+  // A request value with every string (object keys included) marked.
+  Value value(const Value &v) const {
+    if (!g_) return v;
+    switch (v.type) {
+      case Type::string: return Value::string(mark(v.str));
+      case Type::array: {
+        Value a = Value::array();
+        for (const auto &x : v.arr) a.push(value(x));
+        return a;
+      }
+      case Type::object: {
+        Value o = Value::object();
+        for (const auto &kv : v.obj) o.set(mark(kv.first), value(kv.second));
+        return o;
+      }
+      default: return v;
+    }
+  }
+
+  // A message's content as one string (a template that does not iterate the parts): the text parts marked, the media
+  // placeholders (kImagePart / kVideoPart: the template's own scaffold) as they are.
+  std::string joined(const Message &m, std::string_view sep) const {
+    std::string s;
+    for (size_t k = 0; k < m.parts.size(); ++k) {
+      if (k) s += sep;
+      s += k < m.image.size() && m.image[k] ? m.parts[k] : mark(m.parts[k]);
+    }
+    return s;
+  }
+
+  // The rendered text without the markers; spans = its data / scaffold spans (ascending from 0, no empty span). An open
+  // marker without its close (a template that cut a marked string) keeps the rest as data: the safe side.
+  static void unmark(std::string &t, std::vector<text::TextSpan> &spans) {
+    std::vector<text::TextSpan> raw{{0, true}};
+    std::string o;
+    o.reserve(t.size());
+    int depth = 0;
+    for (size_t i = 0; i < t.size();) {
+      if (is_marker(t, i)) {
+        if (static_cast<uint8_t>(t[i + 2]) == 0x90) {
+          if (depth++ == 0) raw.push_back({o.size(), false});
+        } else if (depth > 0 && --depth == 0) {
+          raw.push_back({o.size(), true});
+        }
+        i += 3;
+        continue;
+      }
+      o += t[i++];
+    }
+    t.swap(o);
+    spans.clear();
+    for (size_t k = 0; k < raw.size(); ++k) {
+      if (k + 1 < raw.size() && raw[k + 1].begin == raw[k].begin) continue;  // empty: the next one starts here too
+      if (!spans.empty() && spans.back().special == raw[k].special) continue;  // the same kind goes on
+      spans.push_back(raw[k]);
+    }
+    if (spans.empty() || spans.front().begin != 0) spans.insert(spans.begin(), {0, true});
+  }
+  static void strip(std::string &t) {  // an error message the template built from marked data
+    std::vector<text::TextSpan> unused;
+    unmark(t, unused);
+  }
+
+ private:
+  static constexpr std::string_view kOpen = "\xEF\xB7\x90", kClose = "\xEF\xB7\x91", kRepl = "\xEF\xBF\xBD";
+  static bool is_marker(std::string_view s, size_t i) {
+    return i + 3 <= s.size() && static_cast<uint8_t>(s[i]) == 0xEF && static_cast<uint8_t>(s[i + 1]) == 0xB7 &&
+           (static_cast<uint8_t>(s[i + 2]) == 0x90 || static_cast<uint8_t>(s[i + 2]) == 0x91);
+  }
+  const std::vector<std::string> *g_;
+  std::array<bool, 256> first_{};
+  mutable bool used_ = false;
+};
 
 class Glm47Chat final : public text::ChatFormat {
  public:
@@ -109,11 +250,15 @@ class JinjaChat final : public text::ChatFormat {
       : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer) {}
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
+    if (opt.spans) opt.spans->clear();
     std::vector<Message> msgs;
     if (!normalise_messages(messages, msgs, err, keep_developer_, opt.images)) return false;
     std::vector<Value> tl;
     const bool have_tools = tools && !tools->is_null();
     if (have_tools && !normalise_tools(*tools, tl, err)) return false;
+    // q38-sec: with a guard, every string the request brings in (message text, reasoning, tool calls, tool schemas,
+    // chat_template_kwargs values) is marked; without one (or without spans) mk passes everything through unchanged
+    const Marker mk(opt.spans ? opt.guard : nullptr);
     const bool parts = tpl_->iterates_content();
     Value conv = Value::array();
     for (const auto &m : msgs) {
@@ -127,40 +272,40 @@ class JinjaChat final : public text::ChatFormat {
             part.set("type", Value::string(m.image[k] == 2 ? "video" : "image"));
           } else {
             part.set("type", Value::string("text"));
-            part.set("text", Value::string(m.parts[k]));
+            part.set("text", Value::string(mk.mark(m.parts[k])));
           }
           c.push(std::move(part));
         }
         o.set("content", std::move(c));
       } else {
-        o.set("content", Value::string(m.joined("\n")));
+        o.set("content", Value::string(mk.on() ? mk.joined(m, "\n") : m.joined("\n")));
       }
-      if (m.reasoning) o.set("reasoning_content", *m.reasoning);
+      if (m.reasoning) o.set("reasoning_content", mk.value(*m.reasoning));
       if (!m.calls.empty()) {
         Value calls = Value::array();
         for (const auto &c : m.calls) {
           Value fn = Value::object();
-          fn.set("name", Value::string(c.name));
-          fn.set("arguments", c.args);
+          fn.set("name", Value::string(mk.mark(c.name)));
+          fn.set("arguments", mk.value(c.args));
           Value call = Value::object();
-          call.set("id", Value::string(c.id));
+          call.set("id", Value::string(mk.mark(c.id)));
           call.set("type", Value::string("function"));
           call.set("function", std::move(fn));
           calls.push(std::move(call));
         }
         o.set("tool_calls", std::move(calls));
       }
-      if (m.tool_call_id) o.set("tool_call_id", *m.tool_call_id);
+      if (m.tool_call_id) o.set("tool_call_id", mk.value(*m.tool_call_id));
       conv.push(std::move(o));
     }
     Value ctx = globals_;
     if (opt.kwargs && opt.kwargs->is_object())  // null kwargs are dropped (the template sees them undefined)
       for (const auto &kv : opt.kwargs->obj)
-        if (!kv.second.is_null()) ctx.set(kv.first, kv.second);
+        if (!kv.second.is_null()) ctx.set(kv.first, mk.value(kv.second));
     ctx.set("messages", std::move(conv));
     if (have_tools) {
       Value t = Value::array();
-      for (auto &x : tl) t.push(std::move(x));
+      for (auto &x : tl) t.push(mk.on() ? mk.value(x) : std::move(x));
       ctx.set("tools", std::move(t));
     } else {
       ctx.set("tools", Value());
@@ -172,8 +317,13 @@ class JinjaChat final : public text::ChatFormat {
     };
     flag("enable_thinking", opt.enable_thinking);
     flag("preserve_thinking", opt.preserve_thinking);
-    if (opt.reasoning_effort) ctx.set("reasoning_effort", *opt.reasoning_effort);
-    return tpl_->render(ctx, out, err);
+    if (opt.reasoning_effort) ctx.set("reasoning_effort", mk.value(*opt.reasoning_effort));
+    if (!tpl_->render(ctx, out, err)) {
+      if (mk.used()) Marker::strip(err);
+      return false;
+    }
+    if (mk.used()) Marker::unmark(out, *opt.spans);  // else: no request text needed a guard, no spans (the flat ids)
+    return true;
   }
   bool thinking(const Value *v) const override { return base_->thinking(v); }
   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }

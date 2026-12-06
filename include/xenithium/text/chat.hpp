@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xenithium/text/tokenizer.hpp"  // TextSpan
 #include "xenithium/util/json.hpp"
 
 namespace xenithium::text {
@@ -29,6 +30,13 @@ struct ChatOptions {
   // The server has image input: image_url content parts render as the template's image placeholder (one per
   // image, in message order); false = they are refused (400).
   bool images = false;
+  // q38-sec (markup guard): not null = the format reports which bytes of the rendered text are request data, as spans
+  // ascending from 0 (Tokenizer::encode_guarded then matches added tokens only outside them: "<|im_end|>", "<think>" or
+  // "<tool_call>" inside a message, a tool call or a tool schema stays text). `guard` = the texts to keep as text when they
+  // occur in request data (Tokenizer::added_texts()); the Jinja path needs it, the built-in renderers mark their data
+  // directly. A format that cannot tell leaves spans empty (the flat encode, as before).
+  std::vector<TextSpan> *spans = nullptr;
+  const std::vector<std::string> *guard = nullptr;
 };
 
 // One piece of parsed output, in order.

@@ -2,6 +2,8 @@
 // qwen35 checkpoints ship it byte for byte.
 #include "chat_internal.hpp"
 
+#include <algorithm>
+
 namespace xenithium::text::chat::detail {
 
 // ---- the template --------------------------------------------------------------------------------
@@ -26,10 +28,64 @@ constexpr std::string_view kEffortLow =
     "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
     "the conclusion without unnecessary elaboration.";
 
+namespace {
+
+// q38-sec (markup guard): request data appended to the prompt is recorded as a data span (ChatOptions::spans), so the
+// tokenizer never turns its "<|im_end|>" / "<think>" / "<tool_call>" text into control tokens. sp null = no spans.
+struct DataSpans {
+  std::vector<text::TextSpan> *sp;
+  std::string &out;
+  void begin() const {
+    if (!sp) return;
+    if (sp->size() > 1 && sp->back().special && sp->back().begin == out.size()) sp->pop_back();  // data right after data
+    if (sp->empty() || sp->back().special) sp->push_back({out.size(), false});
+  }
+  void end() const {
+    if (sp && !sp->empty() && !sp->back().special) {
+      if (sp->back().begin == out.size()) sp->pop_back();  // nothing was appended
+      else sp->push_back({out.size(), true});
+    }
+  }
+  void data(std::string_view s) const {
+    if (s.empty()) return;
+    begin();
+    out.append(s);
+    end();
+  }
+  void tojson(const Value &v) const {  // `x | tojson`: json.dumps, keys unsorted
+    begin();
+    json::write(v, out, json::Style::python);
+    end();
+  }
+  // A message's stripped content (`stripped` lies inside `full` = m.content()): its text parts as data, its media
+  // placeholders (kImagePart / kVideoPart) as the template's own text.
+  void content(const Message &m, const std::string &full, std::string_view stripped) const {
+    if (!sp) {
+      out.append(stripped);
+      return;
+    }
+    const size_t lo = static_cast<size_t>(stripped.data() - full.data()), hi = lo + stripped.size();
+    size_t at = 0;
+    for (size_t k = 0; k < m.parts.size(); ++k) {
+      const size_t b = std::max(at, lo), e = std::min(at + m.parts[k].size(), hi);
+      if (b < e) {
+        const std::string_view piece(full.data() + b, e - b);
+        if (k < m.image.size() && m.image[k]) out.append(piece);
+        else data(piece);
+      }
+      at += m.parts[k].size();
+    }
+  }
+};
+
+}  // namespace
+
 bool render_template_qwen38(const std::vector<Message> &msgs, const std::vector<Value> *tools,
                      const text::ChatOptions &opt, std::string &out, std::string &err) {
   using text::Flag;
   out.clear();
+  if (opt.spans) opt.spans->assign(1, text::TextSpan{0, true});
+  const DataSpans ds{opt.spans, out};
   // reasoning_effort|default('xhigh') replaces only an undefined value (a null one counts as undefined);
   // anything defined must be one of the three names, else the raise prints it with str.
   std::string_view instructions;
@@ -55,15 +111,19 @@ bool render_template_qwen38(const std::vector<Message> &msgs, const std::vector<
     out += kToolsIntro;
     for (const auto &t : *tools) {
       out += '\n';
-      json::write(t, out, json::Style::python);  // `tool | tojson`: json.dumps, keys unsorted
+      ds.tojson(t);  // `tool | tojson`: json.dumps, keys unsorted
     }
     out += kToolsOutro;
-    if (!sys.empty()) out.append("\n\n").append(sys);
+    if (!sys.empty()) {
+      out.append("\n\n");
+      ds.content(msgs[0], sys_full, sys);
+    }
     out += "<|im_end|>\n";
   } else if (!sys.empty()) {
     out += "<|im_start|>system\n";
     if (!instructions.empty()) out.append(instructions).append("\n\n");
-    out.append(sys).append("<|im_end|>\n");
+    ds.content(msgs[0], sys_full, sys);
+    out.append("<|im_end|>\n");
   } else if (!instructions.empty()) {
     out.append("<|im_start|>system\n").append(instructions).append("<|im_end|>\n");
   }
@@ -90,23 +150,32 @@ bool render_template_qwen38(const std::vector<Message> &msgs, const std::vector<
     if (m.role == "system") {
       if (i != 0) return fail(err, "System message must be at the beginning.");
     } else if (m.role == "user") {
-      out.append("<|im_start|>user\n").append(content).append("<|im_end|>\n");
+      out.append("<|im_start|>user\n");
+      ds.content(m, full, content);
+      out.append("<|im_end|>\n");
     } else if (m.role == "assistant") {
       std::string_view reasoning;
       if (m.reasoning && m.reasoning->is_string()) reasoning = py_strip(m.reasoning->str);
-      if (keep_thinking || i > last_query)
-        out.append("<|im_start|>assistant\n<think>\n").append(reasoning).append("\n</think>\n\n").append(content);
-      else
-        out.append("<|im_start|>assistant\n").append(content);
+      if (keep_thinking || i > last_query) {
+        out.append("<|im_start|>assistant\n<think>\n");
+        ds.data(reasoning);
+        out.append("\n</think>\n\n");
+      } else {
+        out.append("<|im_start|>assistant\n");
+      }
+      ds.content(m, full, content);
       for (size_t k = 0; k < m.calls.size(); ++k) {
         const ToolCall &c = m.calls[k];
         if (k > 0) out += "\n<tool_call>\n<function=";
         else out += content.empty() ? "<tool_call>\n<function=" : "\n\n<tool_call>\n<function=";
-        out.append(c.name).append(">\n");
+        ds.data(c.name);
+        out.append(">\n");
         for (const auto &kv : c.args.obj) {
-          out.append("<parameter=").append(kv.first).append(">\n");
-          if (kv.second.is_string()) out += kv.second.str;
-          else json::write(kv.second, out, json::Style::python);
+          out.append("<parameter=");
+          ds.data(kv.first);
+          out.append(">\n");
+          if (kv.second.is_string()) ds.data(kv.second.str);
+          else ds.tojson(kv.second);
           out += "\n</parameter>\n";
         }
         out += "</function>\n</tool_call>";
@@ -115,7 +184,9 @@ bool render_template_qwen38(const std::vector<Message> &msgs, const std::vector<
     } else if (m.role == "tool") {
       // loop.previtem is a (truthy) message on every iteration but the first.
       if (i > 0 && msgs[i - 1].role != "tool") out += "<|im_start|>user";
-      out.append("\n<tool_response>\n").append(content).append("\n</tool_response>");
+      out.append("\n<tool_response>\n");
+      ds.content(m, full, content);
+      out.append("\n</tool_response>");
       if (i == n - 1 || msgs[i + 1].role != "tool") out += "<|im_end|>\n";
     } else {
       return fail(err, "Unexpected message role.");

@@ -1,3 +1,55 @@
+# B-Line: Qwen3.8-Flash-Next on Intel Arc Pro, built on Xenithium
+
+> **Unofficial modified copy.** B-Line is Xenithium by Niluthon (upstream commit `ab8e45b`) with changes for
+> Qwen3.8-Flash-Next and Intel Arc Pro B70 / B65 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
+> the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md); Qwen3.8 guide:
+> [docs/qwen38.md](docs/qwen38.md); one-command install: [docs/install.md](docs/install.md); licence and notices:
+> [LICENSE](LICENSE), [NOTICE](NOTICE). The title and the section below ("Qwen3.8-Flash-Next on Intel Arc Pro B70") are
+> ours; the rest of this README is upstream's, unchanged.
+
+## Qwen3.8-Flash-Next on Intel Arc Pro B70 (B-Line)
+
+**Credit:** Xenithium is Niluthon's native C++20 / SYCL / ESIMD inference engine (Apache-2.0); B-Line is our unofficial
+modified fork on top of it. **Qwen3.8-Flash-Next** is Qwen's model. The public W4A16 int4 checkpoint is Intel's
+([Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound)).
+Speculative decoding uses the third-party **DFlash 2** drafter architecture (credit RadixArk and the upstream drafter
+author, [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)); B-Line
+**never re-hosts** any drafter or third-party weights — the installer downloads directly from Hugging Face to your disk.
+
+Community reports with other inference engines see roughly **~85 tok/s on 1x Arc Pro B70** and **under 150 tok/s on
+4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measures **~300 tok/s (1 user) / ~760 tok/s (16 users
+total) / ~940 tok/s (64 users total)** on upstream Xenithium's hard benchmark (all 58.03 GiB of symmetric int4 experts
+in VRAM, `int8` token-split KV cache, DFlash 2 drafter, 64 slots).
+
+| Setup | Cards | Transport (`XEN_P2P_MODE`) | 1 user (tok/s) | 16 users total (tok/s) | 64 users total (tok/s) | Notes |
+|---|---:|---|---:|---:|---:|---|
+| **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~300** | **~760** | **~940** | Measured on upstream hard bench (all 58 GiB experts in VRAM; final release-build re-check before publish) |
+| **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (auto-selected) | *pending card run* | *pending card run* | *pending card run* | Safe across PCIe root complexes (zero peer BAR writes; prevents EPYC Data Fabric CTO resets) |
+| **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — *(max 16 slots)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM |
+| **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~88.4 *(community ref)* | — *(4 slots)* | — | ~40 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 64 GiB free RAM |
+| Other engines (community reports) | 1x / 4x B70 | — | ~85 (1x) / <150 (4x) | — | — | Public community reports |
+
+### One-command install (with automatic PCIe root-complex safety checks)
+
+On Ubuntu 26.04 (kernel 7.0+) with 1–8 Intel Arc Pro B70 / B65 cards (32 GB):
+
+```bash
+scripts/install.sh --model qwen38 --dry-run    # checks cards, PCIe root complexes, RAM, disk; changes nothing
+scripts/install.sh --model qwen38              # unpacks runtime 26.44, builds, downloads Intel AutoRound + drafter, serves
+```
+
+Before touching the GPUs, `scripts/install.sh --model qwen38` runs `scripts/b70/check-pcie-topo.py` (sysfs + `lspci -Dtv`
+fallback): if all 4 cards share **one PCIe root complex**, it uses direct P2P (`XEN_P2P_MODE=peer`) for full speed; if
+cards span multiple root complexes (or topology cannot be read), it **automatically switches to safe host-staged mode
+(`XEN_P2P_MODE=host`)** and refuses `--p2p peer` across root complexes unless `--unsafe-cross-rc` is explicitly passed.
+
+- **[docs/qwen38.md](docs/qwen38.md):** hardware & VRAM/RAM breakdown, why one PCIe root complex matters (and host-staged mode across complexes), 1-card & 2-card RAM-expert modes, expected speeds, settings, manual setup, and our two-phase model-download plan (Intel AutoRound int4 now; B-Line's own int4 with generic calibration only later after quality checks).
+- **[docs/install.md](docs/install.md):** `scripts/install.sh --model qwen38` flags, multi-copy router (`scripts/bline-router.py`), `scripts/bline-ctl.sh`, and `--uninstall`.
+- **[docs/transport.md](docs/transport.md):** host-staged transport (`XEN_P2P_MODE=host|topo`) design and opt-in dual-RC switches.
+- **[CHANGES.md](CHANGES.md):** full list of B-Line modifications over upstream `ab8e45b`.
+
+---
+
 <div align="center">
 
 

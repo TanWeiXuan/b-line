@@ -93,7 +93,7 @@ XEN_SPIN_BACKOFF=128
 
 Host-staged mode moves the exact same bytes and preserves the exact FP32 summation order (`opaque(p0 + p1) + opaque(p2 + p3)`) as `peer` mode, so outputs are designed to be **bit-identical** to `peer` mode.
 
-- **Host unit tests** (`tests/test_transport_host.cpp`, `ctest -L host`): verifies `XEN_P2P_MODE` and `XEN_SPIN_BACKOFF` parsing plus Linux sysfs PCIe topology classification against fake sysfs trees (shared switch, same root complex / separate root ports like `octo`, cross root complex, cross domain, missing sysfs). *(Passed on host.)*
+- **Host unit tests** (`tests/test_transport_host.cpp`, `ctest -L host`): verifies `XEN_P2P_MODE` and `XEN_SPIN_BACKOFF` parsing plus Linux sysfs PCIe topology classification against fake sysfs trees (shared switch, same root complex / separate root ports, cross root complex, cross domain, missing sysfs). *(Passed on host.)*
 - **GPU bit-exact gate tests** (`tests/test_wire.cpp`, `tests/test_moe.cpp`): runs identical TP2 and TP4 decode, prefill, `PairSplit`, `HcSumNorm`, `moe_decode`, and `moe_rows` workloads in `peer` and `host` modes with SYCL Command Graphs OFF and ON and requires 0 bit mismatches. *(Written; **NOT YET RUN** on GPUs.)*
 
 ## Third-party engines (`tools/peer-off`)

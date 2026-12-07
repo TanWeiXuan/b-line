@@ -221,7 +221,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ps_ = PleSet::from(*dense_, cfg_, nc_);
   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
-  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);  // 
+  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);
   if (fab.host_staged()) {  // XEN_PLE_RESIDENT=1 loads the table into host RAM; otherwise rows read through page cache
     if (fab.host_tuning().ple_overlap)
       std::fprintf(stderr, "qwen38: XEN_P2P_MODE=%s with XEN_HOST_PLE_OVERLAP=1: overlapping PLE read with early layers (spin_backoff=%u)\n",
@@ -268,8 +268,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (const char *mv = util::env_value("XEN_QWEN38_MROPE"); mv && std::string(mv) == "1") {
     if (tier_limit_.size() == 1) {
       mrope_on_ = true;
-      if (cfg_.mrope_section.size() == 3)
+      if (cfg_.mrope_section.size() == 3) {
         for (int i = 0; i < 3; ++i) mrope_sec_[i] = cfg_.mrope_section[static_cast<size_t>(i)];
+      } else if (!cfg_.mrope_section.empty()) {
+        std::fprintf(stderr, "qwen38 model: ignoring mrope_section with %zu entries (expected 3); using defaults {11, 11, 10}\n", cfg_.mrope_section.size());
+      }
       rope_host_.assign(rope_h.begin(), rope_h.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(rope_h.size(), static_cast<size_t>(cap_) * k::kQsaRopeRow)));
     } else {
       std::fprintf(stderr, "qwen38 model: XEN_QWEN38_MROPE=1 ignored (YaRN tiers shift the rope table)\n");
@@ -671,7 +674,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
 
     uint32_t *lane_flags[kPfLaneBufs] = {};
     uint32_t *sel_flags[kPfLaneBufs] = {};
-    lane_flags[0] = K0.pf.flag_lines[0];
     for (int j = 0; j < pf_lane_bufs_; ++j) {
       const int rows_j = j >= kPfLanesMax ? pfm::kSegMax : K0.pf.split.rows_max;
       auto sh = std::make_unique<k::SplitHost>();
@@ -2519,7 +2521,7 @@ void Model::record_step_graph(int rows, int seg_rows, int64_t bound) {
     static const bool rec_log = util::env_flag("XEN_PF_LOG");  // c111x: a graph recorded during serving costs a step's time or more
     if (rec_log)
       std::fprintf(stderr, "graph-record at %.1f rows %d seg %d bound %lld took %.1f ms (alive %d, evicted %lld)\n",
-                   std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), rows, seg_rows, static_cast<long long>(bound), t_.record, graphs_alive() + 1,
+                   std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(), rows, seg_rows, static_cast<long long>(bound), t_.record, graphs_alive(),
                    static_cast<long long>(graphs_evicted_));
     ++graphs_n_;
     graphs_ms_ += t_.record;

@@ -817,7 +817,7 @@ void Model::pf_group_attention(int lane, int layer) {
         rs.log_y = g.y[mb.gp0 ^ 1] + slot * g.slot_y;
         rs.log_ab = g.ab[mb.gp0 ^ 1] + slot * g.slot_ab;
         rs.accept = words + k::kSegAccept;
-        rs.pos = static_cast<int>(mb.pos);
+        rs.pos = opt_.gdn_scan ? static_cast<int>(mb.pos) : -1;
         k::GdnRowsScratch ms = sc;
         ms.yq += rel * ldy;  // the member's rows of the group's qkvz
         ms.y += rel * VW;    // and of the gated rows the group's out stage reads
@@ -2249,9 +2249,9 @@ void Model::pf_rope_rows(const int32_t *ids, int m) {
   const bool any = mrope_chunk_rows(mr, rope_host_.data(), R.pos0, ids, m, cfg_.vocab, d,
                                     [&](int64_t id, model::MropeImage &im) { return vis_->image(id, im); }, pf_rope_host_);
   if (!any) return;
-  if (R.pos0 % 4 != 0)
-    std::fprintf(stderr, "qwen38 model: M-RoPE chunk with image rows starts at position %lld (not a multiple of 4): a straddling index block is roped approximately\n",
-                 static_cast<long long>(R.pos0));
+  if (R.pos0 % 4 != 0 || (R.pos0 + m) % 4 != 0)
+    std::fprintf(stderr, "qwen38 model: M-RoPE chunk with image rows [%lld, %lld) not 4-aligned: a straddling index block is roped approximately\n",
+                 static_cast<long long>(R.pos0), static_cast<long long>(R.pos0 + m));
   R.mrope_rows = true;
   sq.mrope_d = d;
 }

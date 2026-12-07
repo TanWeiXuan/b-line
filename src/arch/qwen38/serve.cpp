@@ -95,8 +95,12 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.gdn_w4 = o.gdn_w4 == "int4" ? 3 : o.gdn_w4 == "int4-qkvz" ? 1 : 0;
   {  // --w4-tensors: plan matrices as int4 RTN at load (the model refuses a match without a W4 consumer)
     std::stringstream ss(o.w4_tensors);
-    for (std::string t; std::getline(ss, t, ',');)
-      if (!t.empty()) mo.w4_tensors.push_back(t);
+    for (std::string t; std::getline(ss, t, ',');) {
+      size_t a = 0, b = t.size();
+      while (a < b && (t[a] == ' ' || t[a] == '\t' || t[a] == '\r' || t[a] == '\n')) ++a;
+      while (b > a && (t[b - 1] == ' ' || t[b - 1] == '\t' || t[b - 1] == '\r' || t[b - 1] == '\n')) --b;
+      if (b > a) mo.w4_tensors.push_back(t.substr(a, b - a));
+    }
     mo.w4_mse = o.w4_mse != 0;
     if (!mo.w4_tensors.empty() && mo.gdn_w4 != 0)
       throw serve::OptionError("--w4-tensors with --gdn-w4 " + o.gdn_w4 + ": one int4 source for the GDN projections");

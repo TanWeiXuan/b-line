@@ -99,6 +99,7 @@ void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
 }
 
 void *Fabric::alloc_pair_mailbox(size_t r, size_t partner, size_t bytes) {
+  if (partner >= devs_.size()) throw std::out_of_range("fabric: pair mailbox partner out of range");
   if (p2p_mode_ == util::P2pMode::Peer) return alloc_mailbox(r, bytes);  // the default: exactly the mailbox as before
   if (devs_.size() > 1 && !direct_peer(r, partner)) return ctx_.alloc(bytes, l0::MemKind::Host, nullptr);
   void *p = ctx_.alloc(bytes, l0::MemKind::DevicePeer, devs_.at(r));

@@ -488,6 +488,7 @@ PairSplitEvents quad_split_finish(sycl::queue *const q[], sycl::queue *const sid
     check_split(m, n, sp[c]);
     if (sp[c].cards != C || sp[c].card != c) throw std::invalid_argument("pair_split_finish: four cards in order");
     if (sp[c].host != sp[0].host) throw std::invalid_argument("pair_split_finish: every card must share the same SplitHost");
+    if (host_staged && sp[c].flags != sp[0].flags) throw std::invalid_argument("pair_split_finish: every host-staged card must share the same flag block");
     if (seq == 0 || seq >= kPairSplitSeqs || (side && side[c] && !sp[c].seq_tab)) throw std::invalid_argument("pair_split_finish: seq / its table");
   }
   int share_slot = 0;
@@ -600,6 +601,7 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
   for (int c = 0; c < 2; ++c) {
     check_split(m, n, sp[c]);
     if (sp[c].host != sp[0].host) throw std::invalid_argument("pair_split_finish: both cards must share the same SplitHost");
+    if (host_staged && sp[c].flags != sp[0].flags) throw std::invalid_argument("pair_split_finish: both host-staged cards must share the same flag block");
     if (host_staged && sp[c].card != c) throw std::invalid_argument("pair_split_finish: two cards in order");
     if (seq == 0 || seq >= kPairSplitSeqs || (side && side[c] && !sp[c].seq_tab)) throw std::invalid_argument("pair_split_finish: seq / its table");
   }
@@ -1024,13 +1026,15 @@ template <bool HOST_STAGED>
 inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t want, uint64_t wait_cycles, uint32_t *error,
                               uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
   const uint64_t t0 = esimd::rdtsc();
+  constexpr int kWords = static_cast<int>(kOwnerCopyLineBytes / sizeof(uint32_t)), kLineWords = kWords / kWireCardsMax;
+  static_assert(kLineWords == 16, "host-staged flag line stride");
   if constexpr (HOST_STAGED) {
     auto all_arrived = [&]() SYCL_ESIMD_FUNCTION {
       bool all = true;
 #pragma unroll
       for (int s = 0; s < kWireCardsMax; ++s) {
         if (((from >> s) & 1u) == 0u) continue;
-        const esimd::simd<uint32_t, 4> v = esimd::block_load<uint32_t, 4>(lines + 16 * s, kLineUc);
+        const esimd::simd<uint32_t, 4> v = esimd::block_load<uint32_t, 4>(lines + kLineWords * s, kLineUc);
         all = all && (static_cast<int32_t>(static_cast<uint32_t>(v[0]) - want) >= 0);
       }
       return all;
@@ -1050,7 +1054,6 @@ inline void wait_copy_sources(const uint32_t *lines, unsigned from, uint32_t wan
     esimd::fence<esimd::memory_kind::global, esimd::fence_flush_op::none, esimd::fence_scope::system>();
     return;
   }
-  constexpr int kWords = static_cast<int>(kOwnerCopyLineBytes / sizeof(uint32_t)), kLineWords = kWords / kWireCardsMax;
   auto arrived = [&](esimd::simd<uint32_t, kWords> v) SYCL_ESIMD_FUNCTION {
     bool all = true;
 #pragma unroll
@@ -1198,7 +1201,7 @@ sycl::event share_copy_host(sycl::queue &q, int rows, int n, bf16 *buf, const Ow
     throw std::invalid_argument("owner_share: the copy path's buffers name another buffer for this card");
   const size_t row_bytes = static_cast<size_t>(n) * sizeof(bf16);
   const RowRange own = owner_rows(card, rows);
-  bf16 *stage = cp.host_stage + static_cast<size_t>(parity) * kM * n;
+  bf16 *stage = cp.host_stage + static_cast<size_t>(parity) * kM * static_cast<size_t>(cp.host_n_max);
   const size_t at = static_cast<size_t>(own.lo) * static_cast<size_t>(n), bytes = static_cast<size_t>(own.rows()) * row_bytes;
   // 1 D2H copy of this card's own rows into shared double-buffered host staging (instead of 3 peer copies)
   q.memcpy(stage + at, buf + at, bytes);

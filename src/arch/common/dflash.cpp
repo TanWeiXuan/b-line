@@ -1100,6 +1100,8 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> 
     bf16 *ts[k::kWireCardsMax] = {};
     k::PairSplit sps[k::kWireCardsMax] = {};
     for (size_t c = 0; c < C; ++c) {
+      if (!lend[c].split || lend[c].split_seq != lend[0].split_seq)
+        throw std::invalid_argument("dflash: prefill_ctx requires uniform split descriptors and split_seq across cards");
       qs[c] = &fab_.compute(c);
       parts[c] = lend[c].part;
       ts[c] = lend[c].t;

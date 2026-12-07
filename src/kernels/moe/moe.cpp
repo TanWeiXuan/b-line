@@ -1956,6 +1956,7 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
       else combine_fp32_host<kM, false>(q, s, rows, sc, *wire, parity & 1);
       pw.copy.staged_in_place = true;
     } else {
+      pw.copy.staged_in_place = false;
       combine<kM, CombineSum::fp32>(q, s, rows, sc, MoeWire{}, 0, out);
     }
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);

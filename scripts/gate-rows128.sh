@@ -8,7 +8,7 @@
 #      under XEN_P2P_MODE=host (zero cross-RC GPU traffic).
 #
 # Usage:
-#   BUILD_DIR=build XEN_MODEL=/path/to/qwen38-w4a16 scripts/gate-rows128.sh
+#   ZE_AFFINITY_MASK=4,5,6,7 BUILD_DIR=build XEN_MODEL=/path/to/qwen38-w4a16 scripts/gate-rows128.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -27,8 +27,8 @@ if (( ${#bins[@]} == 0 )); then
 fi
 python3 scripts/esimd-payload-check.py --limit 512 "${bins[@]}"
 
-echo "=== [2/4] Host gates (rows128-host, transport-host, launch) ==="
-ctest --test-dir "$build" -L host -R 'rows128-host|transport-host|launch' --output-on-failure
+echo "=== [2/4] Host gates (rows128-host, transport-host, cli-env-host, pf-dfctx-host, launch) ==="
+ctest --test-dir "$build" -L host -R 'rows128-host|transport-host|cli-env-host|pf-dfctx-host|launch' --output-on-failure
 
 echo "=== [3/4] GPU kernel gates (wire + head + moe up to 128 rows, XEN_P2P_MODE=$p2p_mode) ==="
 XEN_P2P_MODE="$p2p_mode" "$build/xenithium-test-wire"

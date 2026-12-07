@@ -2064,6 +2064,7 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
           own_fl[c].count = static_cast<uint32_t *>(alloc_dev(c, k::kOwnerCopyCountBytes, true));
           own_fl[c].host_staged = staged;
           own_fl[c].spin_backoff = f.spin_backoff();
+          own_fl[c].fused_wait = staged && f.host_tuning().flag_wait;
           const size_t rb = k::owner_sum_copy_elems(H) * sizeof(float);
           own_recv[c] = static_cast<float *>(f.alloc_stage(c, rb));
           mem.push_back(own_recv[c]);
@@ -2164,6 +2165,10 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
               w.owner = e.own_mail, w.owner.card = c;
               w.copy.flags = e.own_fl[c];
               for (int o = 0; o < C; ++o) w.copy.recv[static_cast<size_t>(o)] = e.own_recv[o];
+              if (e.f.host_staged()) {
+                w.copy.min_rows = xenithium::util::owner_sum_copy_min_rows(true, e.f.host_tuning().small_mail);
+                w.copy.batch_copy = e.f.host_tuning().batch_copy;
+              }
               k::moe_decode(e.f.compute(c), e.s[c], rows, e.x_dec[c], e.d[c].w, e.d[c].sc, &w, p, e.d[c].out);
             }
         };

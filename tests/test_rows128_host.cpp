@@ -401,7 +401,22 @@ void test_cli_and_env_switch() {
     expect(parse_line({"xenithium-server", "--model", "/tmp", "--step-rows", bad}, o) == 2,
            std::string("CLI: bad --step-rows ") + bad + " exits 2");
   }
-  pass("CLI --step-rows 128 and XEN_STEP_ROWS=128 env fallback, overrides, and exit-2 refusals");
+  // Composes cleanly with Q4-lesson env fallbacks (XEN_DRAFTER_CUT, XEN_SAMPLE_THREADS, XEN_KV_SPLIT, XEN_PREFIX_LIVE, XEN_PREFILL_GRAPHS)
+  setenv("XEN_STEP_ROWS", "128", 1);
+  setenv("XEN_DRAFTER_CUT", "0", 1);
+  setenv("XEN_SAMPLE_THREADS", "8", 1);
+  setenv("XEN_KV_SPLIT", "tokens", 1);
+  setenv("XEN_PREFIX_LIVE", "1", 1);
+  setenv("XEN_PREFILL_GRAPHS", "1", 1);
+  {
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, o) == -1 && o.step_rows == 128 && o.drafter_cut == 0.0 &&
+               o.sample_threads == 8 && o.kv_split == "tokens" && o.prefix_live == 1 && o.prefill_graphs,
+           "XEN_STEP_ROWS=128 composes cleanly with Q4-lesson env switches");
+  }
+  for (const char *k : {"XEN_STEP_ROWS", "XEN_DRAFTER_CUT", "XEN_SAMPLE_THREADS", "XEN_KV_SPLIT", "XEN_PREFIX_LIVE", "XEN_PREFILL_GRAPHS"})
+    unsetenv(k);
+  pass("CLI --step-rows 128 and XEN_STEP_ROWS=128 env fallback, overrides, Q4-env composition, and exit-2 refusals");
 }
 
 void test_step_budget_tiering_and_depth() {

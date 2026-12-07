@@ -681,7 +681,8 @@ void test_owner_boxes_xor_routing() {
   };
   static_assert(sizeof(SimOwnerBoxes) <= 48, "OwnerBoxes flat scalar layout stays <= 48 B");
 
-  constexpr int kC = 4, kCols = 64, kMaxR = 64, kOwnMax = 16;
+  constexpr int kC = 4, kCols = 64, kMaxR = 128, kOwnMax = 32;
+  static_assert(kOwnMax >= (kMaxR + kC - 1) / kC, "kOwnMax must cover ceil(kMaxR / kC) up to 128 rows");
   constexpr uint32_t kEmpty = 0xFFFFFFFFu;
   auto own_lo = [](int c, int rows) { return rows * c / kC; };
   auto owner_of = [](int r, int rows) { return (kC * r + kC - 1) / rows; };
@@ -727,7 +728,7 @@ void test_owner_boxes_xor_routing() {
       sh_b[c] = resolve(c, sh_ptr, sh_pptr);
     }
 
-    for (const int rows : {4, 5, 6, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 64}) {
+    for (const int rows : {4, 5, 6, 8, 9, 11, 12, 16, 17, 23, 24, 30, 32, 64, 65, 96, 127, 128}) {
       for (int parity = 0; parity < 2; ++parity) {
         std::array<std::vector<float>, kC> part;
         std::array<std::vector<uint16_t>, kC> out;
@@ -834,8 +835,8 @@ void test_owner_boxes_xor_routing() {
     }
   }
   expect(collisions == 0, "OwnerBoxes XOR routing: 0 slot collisions and 0 missing slots");
-  expect(mismatches == 0, "OwnerBoxes XOR routing: 0 bf16 bit mismatches across plain & hybrid modes, rows 4..64");
-  pass("OwnerBoxes flat-scalar XOR routing & bit-exact simulation (plain + hybrid)");
+  expect(mismatches == 0, "OwnerBoxes XOR routing: 0 bf16 bit mismatches across plain & hybrid modes, rows 4..128");
+  pass("OwnerBoxes flat-scalar XOR routing & bit-exact simulation up to 128 rows (plain + hybrid)");
 }
 
 }  // namespace

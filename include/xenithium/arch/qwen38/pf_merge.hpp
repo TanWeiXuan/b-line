@@ -28,7 +28,7 @@ inline constexpr int kMaxLanes = 16;  // = Head::kRows / 4: the head holds one r
 struct Check {
   int n = 0;
   int64_t pos = 0, cap = 0;       // the slot's position and the KV capacity
-  bool text_only = true;          // every id < vocab (an image's rows carry their own rope: M-RoPE is not wired on this arch)
+  bool text_only = true;          // every id < vocab (image rows carry per-row M-RoPE outside merged calls)
   bool broken = false;            // a slot a failed call left
   bool pending = false;           // a verify waits for its commit
   bool pf_committed = false;      // the last call on the slot was a prefill call

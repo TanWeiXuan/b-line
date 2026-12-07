@@ -141,7 +141,8 @@ int main() {
   expect(o.thinking_budget == 8192 && o.thinking_budget_table == kTable, "options: the table switches the engine on at its default (8192)");
   xenithium::serve::Options o2;
   expect(parse_line({"xenithium-server", "--model", "/tmp", "--thinking-budget", "100", "--thinking-budget-table", kTable}, o2) == -1 &&
-             o2.thinking_budget == 100, "options: an explicit --thinking-budget stays as the engine default");
+             o2.thinking_budget == 100 && o2.thinking_budget_table == kTable,
+         "options: an explicit --thinking-budget stays as the engine default");
   xenithium::serve::Options o3;
   expect(parse_line({"xenithium-server", "--model", "/tmp", "--thinking-budget-table", "low=x"}, o3) == 2, "options: a bad table exits 2");
   ::setenv("XEN_THINKING_BUDGET_TABLE", kTable, 1);

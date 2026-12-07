@@ -57,7 +57,11 @@ def main(argv):
     it = iter(argv)
     for a in it:
         if a == "--limit":
-            limit = int(next(it))
+            val = next(it, None)
+            if val is None:
+                print("--limit requires an integer argument", file=sys.stderr)
+                return 2
+            limit = int(val)
         else:
             paths.append(a)
     if not paths:

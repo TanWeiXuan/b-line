@@ -725,15 +725,20 @@ class FakeModel final : public core::StepModel {
   struct SpRec {
     std::vector<int32_t> hist, rows;
     int tier = -1;
+    bool is_kv = false;
   };
   std::map<uint64_t, SpRec> sp_recs;
   uint64_t sp_seq = 0;
   int sp_snap_writes = 0, sp_kv_writes = 0, sp_restores = 0, sp_drops = 0, sp_misses = 0;
   bool spill_on() const override { return spill_enabled; }
   uint64_t snap_spill(int s, int id) override {
-    const FSnap &f = fsnaps.at(static_cast<size_t>(id));
+    if (id < 0 || static_cast<size_t>(id) >= fsnaps.size()) {
+      ++errors, ++snap_errors;
+      return 0;
+    }
+    const FSnap &f = fsnaps[static_cast<size_t>(id)];
     if (!f.used || f.slot != s) ++errors, ++snap_errors;
-    sp_recs[++sp_seq] = {f.hist, {}, f.tier};
+    sp_recs[++sp_seq] = {f.hist, {}, f.tier, false};
     ++sp_snap_writes;
     return sp_seq;
   }
@@ -741,19 +746,19 @@ class FakeModel final : public core::StepModel {
     if (spill_kv_fail) return 0;
     auto r = rows_of(s);
     r.resize(static_cast<size_t>(tokens), -1);
-    sp_recs[++sp_seq] = {{}, std::move(r), -1};
+    sp_recs[++sp_seq] = {{}, std::move(r), -1, true};
     ++sp_kv_writes;
     return sp_seq;
   }
   bool kv_restore(int s, uint64_t key, int64_t tokens) override {
     const auto it = sp_recs.find(key);
-    if (it == sp_recs.end() || kv_held_tokens(s) < tokens) return ++sp_misses, false;
+    if (it == sp_recs.end() || !it->second.is_kv || kv_held_tokens(s) < tokens) return ++sp_misses, false;
     rows_of(s) = it->second.rows;
     return true;
   }
   bool snap_restore_disk(int s, uint64_t key) override {
     const auto it = sp_recs.find(key);
-    if (it == sp_recs.end()) return ++sp_misses, false;
+    if (it == sp_recs.end() || it->second.is_kv) return ++sp_misses, false;
     hist_.at(static_cast<size_t>(s)) = it->second.hist;
     begun_[static_cast<size_t>(s)] = true;
     chk_.resize(hist_.size(), -1);
@@ -1808,11 +1813,14 @@ void test_join_step() {
 // c108x: the qwen38 profile of the merged call (lanes of 64..128 rows, no padding, 16 members, 1,280 rows): 64 prompts of 79
 // rows arrive while one request decodes. Costs scaled down 10x from the measured 37 ms + 0.23 ms per row and 38 ms a step.
 struct StampedCollect final : Collect {
-  std::vector<std::chrono::steady_clock::time_point> t1;  // request 1's event times
+  std::vector<std::chrono::steady_clock::time_point> t1;  // request 1's event times (guarded by Collect::mu)
   void on_events(const core::Event *e, size_t n) override {
     const auto now = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < n; ++i)
-      if (e[i].id == 1) t1.push_back(now);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      for (size_t i = 0; i < n; ++i)
+        if (e[i].id == 1) t1.push_back(now);
+    }
     Collect::on_events(e, n);
   }
 };
@@ -1822,10 +1830,8 @@ void test_prefill_merge_qwen38() {
   struct Run {
     double ms = 0, max_gap_ms = 0;
     int calls = 0;
-    bool same = true;
     int errors = 0, merged_members = 0;
     std::map<uint64_t, std::vector<int32_t>> toks;
-    int rotated = 0;
     size_t max_group = 0;  // the most members of one merged call
   };
   auto run = [&](bool merge, bool with_cancel, double group_ms = 0, double burst_ms = 150) {
@@ -1864,7 +1870,11 @@ void test_prefill_merge_qwen38() {
     core::SamplingParams p;
     p.temperature = 0;
     p.max_tokens = 1;
-    const size_t mark = c.t1.size();
+    size_t mark = 0;
+    {
+      std::lock_guard<std::mutex> lk(c.mu);
+      mark = c.t1.size();
+    }
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kN; ++i) e.submit(100 + static_cast<uint64_t>(i), prompt_of(20 + i, kLen), p);
     if (with_cancel) e.cancel(100 + 7);  // a member cancelled while its group waits / runs
@@ -1903,7 +1913,10 @@ void test_prefill_merge_qwen38() {
   expect(off.errors == 0 && on.errors == 0, "qwen38 merge: no model misuse");
   expect(off.calls >= kN && on.calls <= 5 && on.merged_members >= 48, "qwen38 merge: 64 prompts of 79 rows take at most 5 prefill calls (off: " + std::to_string(off.calls) + ", on: " + std::to_string(on.calls) + ")");
   bool same = true;
-  for (int i = 0; i < kN; ++i) same = same && on.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+  for (int i = 0; i < kN; ++i) {
+    const uint64_t id = 100 + static_cast<uint64_t>(i);
+    same = same && on.toks.count(id) && off.toks.count(id) && on.toks.at(id) == off.toks.at(id);
+  }
   expect(same, "qwen38 merge: every request's tokens == the same request with merging off");
   expect(on.ms < off.ms * 0.55, "qwen38 merge: the last first token comes in under 55% of the unmerged time (" + std::to_string(on.ms) + " vs " + std::to_string(off.ms) + " ms)");
   expect(on.max_gap_ms <= off.max_gap_ms * 0.75 + 5, "qwen38 merge: the decoder's longest gap is not longer than unmerged (" + std::to_string(on.max_gap_ms) + " vs " + std::to_string(off.max_gap_ms) + " ms)");
@@ -1912,7 +1925,10 @@ void test_prefill_merge_qwen38() {
   {
     const Run cap = run(true, false, 60);
     bool same_cap = true;
-    for (int i = 0; i < kN; ++i) same_cap = same_cap && cap.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+    for (int i = 0; i < kN; ++i) {
+      const uint64_t id = 100 + static_cast<uint64_t>(i);
+      same_cap = same_cap && cap.toks.count(id) && off.toks.count(id) && cap.toks.at(id) == off.toks.at(id);
+    }
     std::printf("  qwen38 merge, group cap 60 ms: largest call %zu members (uncapped %zu), %d calls (uncapped %d); last first token %.0f ms (uncapped %.0f, merging off %.0f)\n",
                 cap.max_group, on.max_group, cap.calls, on.calls, cap.ms, on.ms, off.ms);
     expect(cap.errors == 0, "qwen38 merge group cap: no model misuse");
@@ -1928,7 +1944,10 @@ void test_prefill_merge_qwen38() {
   {
     const Run cap = run(true, false, 25, 60), straight = run(true, false, 25, 250);
     bool same_straight = true;
-    for (int i = 0; i < kN; ++i) same_straight = same_straight && straight.toks.at(100 + static_cast<uint64_t>(i)) == off.toks.at(100 + static_cast<uint64_t>(i));
+    for (int i = 0; i < kN; ++i) {
+      const uint64_t id = 100 + static_cast<uint64_t>(i);
+      same_straight = same_straight && straight.toks.count(id) && off.toks.count(id) && straight.toks.at(id) == off.toks.at(id);
+    }
     std::printf("  qwen38 straight burst: last first token %.0f ms (600 ms-live budget %.0f, merging off %.0f); decoder's longest gap %.0f vs %.0f ms; calls %d vs %d\n",
                 straight.ms, cap.ms, off.ms, straight.max_gap_ms, cap.max_gap_ms, straight.calls, cap.calls);
     expect(straight.errors == 0 && cap.errors == 0, "qwen38 straight burst: no model misuse");
@@ -4349,21 +4368,25 @@ void test_reasoning_wiring(const std::string &tokdir) {
   media.pad = tok.token_id("<|image_pad|>");
   Running r;
   start_server(r, rec, tok, chat.get(), 0, {}, 2, &media, kVocab);
-  auto last = [&] {
+  auto count_and_last = [&] {
     std::lock_guard<std::mutex> lk(rec.mu);
-    return rec.reasoning.empty() ? -1 : (rec.reasoning.back() ? 1 : 0);
+    return std::pair<size_t, int>{rec.reasoning.size(), rec.reasoning.empty() ? -1 : (rec.reasoning.back() ? 1 : 0)};
   };
   int st = 0;
   post(r.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}", &st);
-  expect(st == 200 && last() == 1, "server: a thinking chat request reaches the engine with reasoning_open (" + std::to_string(last()) + ")");
+  auto [n1, l1] = count_and_last();
+  expect(st == 200 && n1 == 1 && l1 == 1, "server: a thinking chat request reaches the engine with reasoning_open (" + std::to_string(l1) + ")");
   post(r.base + "/v1/chat/completions",
        "{\"messages\":[{\"role\":\"user\",\"content\":[" + img_obj + ",{\"type\":\"text\",\"text\":\"hi\"}]}],\"max_tokens\":8}", &st);
-  expect(st == 200 && last() == 1, "server: an image chat request reaches the engine with reasoning_open (" + std::to_string(last()) + ")");
+  auto [n2, l2] = count_and_last();
+  expect(st == 200 && n2 == 2 && l2 == 1, "server: an image chat request reaches the engine with reasoning_open (" + std::to_string(l2) + ")");
   post(r.base + "/v1/chat/completions",
        "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"chat_template_kwargs\":{\"enable_thinking\":false}}", &st);
-  expect(st == 200 && last() == 0, "server: enable_thinking:false leaves reasoning_open off (" + std::to_string(last()) + ")");
+  auto [n3, l3] = count_and_last();
+  expect(st == 200 && n3 == 3 && l3 == 0, "server: enable_thinking:false leaves reasoning_open off (" + std::to_string(l3) + ")");
   post(r.base + "/v1/completions", "{\"prompt\":\"hi\",\"max_tokens\":8}", &st);
-  expect(st == 200 && last() == 0, "server: /v1/completions leaves reasoning_open off (" + std::to_string(last()) + ")");
+  auto [n4, l4] = count_and_last();
+  expect(st == 200 && n4 == 4 && l4 == 0, "server: /v1/completions leaves reasoning_open off (" + std::to_string(l4) + ")");
   r.srv->stop();
   r.th.join();
   stub.stop();
@@ -4384,8 +4407,10 @@ void test_reasoning_wiring(const std::string &tokdir) {
     int st2 = 0;
     const auto v = post(r2.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":64}", &st2);
     const uint64_t cuts = be.stats().thinking_cuts;
-    expect(st2 == 200 && cuts == 1, "server: the thinking budget cuts a chat request over HTTP (cuts " + std::to_string(cuts) + ", status " + std::to_string(st2) + ")");
-    (void)v;
+    const json::Value *msg = v.get_array("choices") && !v.get_array("choices")->arr.empty() ? v.get_array("choices")->arr[0].get_object("message") : nullptr;
+    const std::string *content = msg ? msg->get_string("content") : nullptr;
+    expect(st2 == 200 && cuts == 1 && content && !content->empty(),
+           "server: the thinking budget cuts a chat request over HTTP and leaves non-empty content (cuts " + std::to_string(cuts) + ", status " + std::to_string(st2) + ")");
     r2.srv->stop();
     r2.th.join();
     be.stop();

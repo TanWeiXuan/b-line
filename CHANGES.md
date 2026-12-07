@@ -106,8 +106,6 @@ Details, design rationale, and status (**NOT MEASURED** on GPUs yet): `docs/tran
 - Optional third-party test shim: `tools/peer-off/peer_off.c` + `README.md` (`LD_PRELOAD` forcing
   `zeDeviceCanAccessPeer()` to report `ZE_FALSE`, with documented risks).
 
-## Thinking budgets and reasoning fields
-
 ## round-c113x (c111x + c112x + c113x): diagnostics, warm-up sweep, API key, model alias, per-effort thinking budgets
 - Changed: `XEN_PF_LOG` also logs each speculative step (`src/core/batch_engine.cpp`) and each graph recording / eviction
   (`src/arch/qwen38/model.cpp`) (c111x); `XEN_WARM_SWEEP=1` adds one warm-up wave of staggered short prompts so the decode

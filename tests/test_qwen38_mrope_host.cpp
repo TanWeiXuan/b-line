@@ -70,7 +70,6 @@ struct Case {
   int n = 0, merge = 2;
   std::vector<int32_t> ids;  // text ids 1; image tokens vocab + base + k
   std::vector<Img> imgs;
-  std::vector<int> seg_img;  // per image: index into imgs
   int64_t delta = 0;
   m::Mrope mr;
 };
@@ -81,7 +80,9 @@ bool load_case(const std::string &dir, Case &c) {
   if (text.empty()) return false;
   json::Value idx;
   std::string err;
-  CHECK(json::parse(text, idx, &err), "index.json: %s", err.c_str());
+  const bool parsed = json::parse(text, idx, &err);
+  CHECK(parsed, "index.json: %s", err.c_str());
+  if (!parsed) return false;
   c.n = static_cast<int>(idx.get("n")->num);
   c.merge = static_cast<int>(idx.get("merge")->num);
   c.delta = static_cast<int64_t>(idx.get("delta")->num);
@@ -161,6 +162,8 @@ void run(const std::string &dir) {
 
   // 2. composed rows vs the reference cos / sin; 3. chunked prefill row choice
   std::vector<uint16_t> rows_all(static_cast<size_t>(n) * 64);  // the rope row of every position, as the chunks produce them
+  CHECK(n > 64, "golden length n=%d must exceed cut 64", n);
+  if (n <= 64) return;
   const int cuts[] = {0, 32, 64, n};
   int64_t d = 0;
   size_t cs_exact = 0, cs_total = 0, cs_far = 0;

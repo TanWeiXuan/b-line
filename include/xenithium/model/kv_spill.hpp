@@ -99,7 +99,7 @@ class KvSpill {
 
   KvSpill() = default;
   // The store at `dir`, capped at cap_bytes (0 = uncapped). Creates the directory when missing; refuses one under
-  // /dev/shm (this tier is a filesystem tier, not a shared-memory mapping) and a cap of 0 bytes. false + reason otherwise.
+  // /dev/shm (this tier is a filesystem tier, not a shared-memory mapping). false + reason otherwise.
   // Opening an open store reopens it (the catalog is rebuilt from the new directory); no KvSpillWriter may be running
   // over it then (Model::spill_init stops its writer first).
   bool open(const std::string &dir, uint64_t cap_bytes, std::string *err);

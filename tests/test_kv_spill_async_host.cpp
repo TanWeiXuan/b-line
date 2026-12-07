@@ -126,6 +126,7 @@ bool read_back(sp::KvSpill &s, uint64_t key, std::vector<uint8_t> *out) {
   while (at < m.bytes) {
     const size_t got = in.read(buf.data(), buf.size());
     if (got == 0) break;
+    if (got > m.bytes - at) return false;
     std::memcpy(out->data() + at, buf.data(), got);
     at += got;
   }
@@ -257,7 +258,8 @@ void test_plan() {
       std::vector<bool> used(pool, false);
       for (int i = 0; static_cast<int>(table.size()) < n && i < pool; ++i) {
         int p = all[static_cast<size_t>(i)];
-        for (int k = 0; k < 1 + static_cast<int>(rng() % 8) && static_cast<int>(table.size()) < n && p < pool && !used[static_cast<size_t>(p)]; ++k, ++p) {
+        const int run_len = 1 + static_cast<int>(rng() % 8);
+        for (int k = 0; k < run_len && static_cast<int>(table.size()) < n && p < pool && !used[static_cast<size_t>(p)]; ++k, ++p) {
           used[static_cast<size_t>(p)] = true;
           table.push_back(p);
         }
@@ -517,17 +519,19 @@ struct FsizeLimit {
   using Handler = void (*)(int);
   rlimit old{};
   Handler old_sig = SIG_DFL;
+  bool sig_saved = false;
   bool on = false;
   explicit FsizeLimit(rlim_t bytes) {
     if (::getrlimit(RLIMIT_FSIZE, &old) != 0) return;
     old_sig = std::signal(SIGXFSZ, SIG_IGN);
+    sig_saved = true;
     rlimit lim = old;
     lim.rlim_cur = (old.rlim_max != RLIM_INFINITY && bytes > old.rlim_max) ? old.rlim_max : bytes;
     on = ::setrlimit(RLIMIT_FSIZE, &lim) == 0;
   }
   ~FsizeLimit() {
     if (on) ::setrlimit(RLIMIT_FSIZE, &old);
-    std::signal(SIGXFSZ, old_sig);
+    if (sig_saved) std::signal(SIGXFSZ, old_sig);
   }
 };
 
@@ -1003,13 +1007,13 @@ std::vector<int> random_table(std::mt19937_64 &rng, int pool, int n) {  // runs 
   std::iota(all.begin(), all.end(), 0);
   std::shuffle(all.begin(), all.end(), rng);
   std::vector<bool> used(static_cast<size_t>(pool), false);
-  for (int i = 0; static_cast<int>(table.size()) < n && i < pool; ++i)
-    for (int p = all[static_cast<size_t>(i)], k = 0; k < 1 + static_cast<int>(rng() % 12) && static_cast<int>(table.size()) < n && p < pool &&
-                                                     !used[static_cast<size_t>(p)];
-         ++k, ++p) {
+  for (int i = 0; static_cast<int>(table.size()) < n && i < pool; ++i) {
+    const int run_len = 1 + static_cast<int>(rng() % 12);
+    for (int p = all[static_cast<size_t>(i)], k = 0; k < run_len && static_cast<int>(table.size()) < n && p < pool && !used[static_cast<size_t>(p)]; ++k, ++p) {
       used[static_cast<size_t>(p)] = true;
       table.push_back(p);
     }
+  }
   return table;
 }
 void test_reload_layout(const std::string &dir) {
@@ -1223,7 +1227,8 @@ void test_reopen(const std::string &dir) {
   sp::KvSpillWriter w;
   const bool first = w.start(s, ch.ptrs, 64u << 10), second = w.start(s, ch.ptrs, 64u << 10);
   w.stop();
-  expect(first && !second && w.start(s, ch.ptrs, 64u << 10), "reopen: a running writer refuses a second start(); after stop() it starts again");
+  const bool third = w.start(s, ch.ptrs, 64u << 10);
+  expect(first && !second && third, "reopen: a running writer refuses a second start(); after stop() it starts again");
   w.stop();
   s.open(dir + "-b", 0, &err);
   const uint64_t k2 = s.next_key();

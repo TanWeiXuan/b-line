@@ -1398,7 +1398,7 @@ static void test_peer_vs_host_cards(const xenithium::l0::Loader &loader, int C) 
       }
       const uint32_t erp = ep.take_err(), erh = eh.take_err(), er = erp | erh;
       expect(diff == 0 && er == 0 && reg_ms < 5000.0,
-             tag + " regression hc_sum_combine_norm (fp32+add, rows=61, graph=on, 4x distinct replay, 500ms bound): bit-identical" +
+             tag + " regression hc_sum_combine_norm (fp32+add, rows=61, graph=on, 4x distinct replay, 500ms wait bound <5s wall): bit-identical" +
                  (diff ? " (" + std::to_string(diff) + " differ)" : "") + err_tag(erp, erh) +
                  " (" + std::to_string(static_cast<int>(reg_ms)) + " ms)");
 

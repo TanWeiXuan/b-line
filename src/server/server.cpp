@@ -2244,13 +2244,17 @@ struct Server::Impl final : core::EventSink {
     int n_text = ev.n - (ev.stop_token ? 1 : 0);
     // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
     // completes the pattern ends the choice at the triggering token (post-trigger tokens in a multi-token speculative
-    // event are dropped from text, usage, logprobs, and stop matching, and the engine request is cancelled).
+    // event — including a final stop/length event when repetition fired earlier in the batch — are dropped from text,
+    // usage, logprobs, and stop matching; non-final events cancel the engine request).
     bool repeated = false;
-    if (ch.rep.on() && !final_event) {
+    const bool rep_eligible = ch.rep.on() && (ev.finish == core::Finish::none || ev.finish == core::Finish::stop || ev.finish == core::Finish::length);
+    if (rep_eligible) {
       for (int i = 0; i < n_text; ++i)
         if (ch.rep.feed(ev.tokens[i])) {
-          repeated = true;
-          n_emit = n_text = i + 1;
+          if (!final_event || i + 1 < ev.n) {
+            repeated = true;
+            n_emit = n_text = i + 1;
+          }
           break;
         }
     }

@@ -182,14 +182,15 @@ supervise() {
   done
 }
 
+pid_live() { kill -0 "$1" 2>/dev/null && ! grep -q '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null; }
 stop_pid() {  # PIDFILE NAME : only a process that carries our tag is signalled; a stale file is just removed
   # BLINE_STOP_WAIT seconds after SIGTERM (default 30), then SIGKILL; BLINE_STOP_KILL=0: never SIGKILL (the pid file stays
   # and stop exits 1 when one is still running)
   local f=$1 p
   tagged "$f" "$2" || { rm -f "$f"; return 0; }
   p=$(cat "$f"); kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
-  for _ in $(seq 1 "${BLINE_STOP_WAIT:-30}"); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
-  if kill -0 "$p" 2>/dev/null; then
+  for _ in $(seq 1 "${BLINE_STOP_WAIT:-30}"); do pid_live "$p" || break; sleep 1; done
+  if pid_live "$p"; then
     if [ "${BLINE_STOP_KILL:-1}" = 0 ]; then echo "bline-ctl: $2 (pid $p) still runs ${BLINE_STOP_WAIT:-30} s after SIGTERM; not killed (BLINE_STOP_KILL=0)" >&2; return 1; fi
     kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
   fi

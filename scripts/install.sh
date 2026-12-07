@@ -911,7 +911,7 @@ check_q38_pcie_topology() {
     jjson=$(python3 -I "$TOPO_CHECK" --json --sysfs "$SYSFS" --pci "$bdfs" "${topo_extra[@]}" 2>/dev/null || true)
     [ -n "$jjson" ] || { any_unknown=1; continue; }
     read -r st rcs <<<"$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["status"], ",".join(sorted(d["by_root_complex"].keys())) or "unknown")' "$jjson")"
-    desc=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(", ".join(f"{r[\"bdf\"]} ({r[\"root_complex\"]}, {r[\"source\"]})" for r in d["cards"]))' "$jjson")
+    desc=$(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(", ".join("%s (%s, %s)" % (r["bdf"], r["root_complex"], r["source"]) for r in d["cards"]))' "$jjson")
     info "PCIe topology (${LAY_NAME[$i]}): $desc"
     case $st in
       shared-switch|same-root-complex)

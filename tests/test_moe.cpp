@@ -1020,7 +1020,35 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     std::snprintf(what, sizeof what, "%s vs the one-card reference (free-running, magnitude bound only): %s", who.c_str(), cmp_text(c).c_str());
     expect(c.scaled <= 1.0 / 128, what);
   }
-  // A decode step's rows by owner: the combine as an owner sum (MoeWire:owner). A card's own rows of
+  // BF16 decode wire (MoeWire::bf16: pair16 on TP2, quad16 on TP4): all cards bit-identical, matches moe_ref(..., wire_bf16=true),
+  // zero timeouts, inboxes empty after.
+  {
+    k::MoeRefH dh;
+    for (int c = 0; c < C; ++c) {
+      k::MoeWire w = d[c].wire;
+      w.bf16 = true;
+      k::moe_decode(f.compute(c), s[c], rows, dx[c][0], d[c].w, d[c].sc, &w, 0, dout[c][0]);
+    }
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    for (int c = 0; c < C; ++c) read_h(f.compute(c), s[c], rows, d[c].sc, dh);
+    const auto a = read16(f.compute(0), dout[0][0], static_cast<size_t>(rows) * m.s.hidden);
+    bool b_same = true, b_clean = true;
+    for (int c = 1; c < C; ++c) b_same &= read16(f.compute(c), dout[c][0], a.size()) == a;
+    for (int c = 0; c < C; ++c) {
+      uint32_t e = 0;
+      f.compute(c).memcpy(&e, d[c].wire.error, 4).wait();
+      b_clean &= e == 0;
+      std::vector<uint32_t> box(k::moe_wire_words(s[c]));
+      f.compute(c).memcpy(box.data(), d[c].wire.inbox, box.size() * 4).wait();
+      for (uint32_t v : box) b_clean &= v == k::kMoeMailEmpty;
+    }
+    k::MoeRefOut of16;
+    k::moe_ref(s[0], rows, xs[0].data(), m.ref, of16, &dh, true);
+    const Cmp c16 = compare(a, of16.out, m.s.hidden);
+    std::snprintf(what, sizeof what, "%s (bf16 wire): all cards bit-identical, matches wire_bf16 ref (%s), clean mailboxes", who.c_str(), cmp_text(c16).c_str());
+    expect(b_same && b_clean && cmp_ok(c16), what);
+  }
+  // A decode step's rows by owner: the combine as an owner sum (MoeWire:owner, fp32 and bf16). A card's own rows of
   // out == the four-card wire's, bit for bit; its other rows are not written (a sentinel stays).
   if (C == k::kWireCardsMax) {
     const size_t sum_words = k::owner_sum_words(m.s.hidden);
@@ -1031,41 +1059,50 @@ void test_cards(xenithium::Fabric &f, const Model &m, const char *tag) {
     }
     const bf16 sentinel = bf16(-777.f);
     const uint16_t sentinel_bits = bits_of(std::vector<float>{-777.f})[0];
-    bool own_ok = true, others_untouched = true;
-    int parity = 0;
-    for (const int r : {4, 5, 8, 16, 20, 32, 8}) {
-      const size_t elems = static_cast<size_t>(r) * m.s.hidden;
-      for (int c = 0; c < C; ++c) k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &d[c].wire, parity, dout[c][0]);
-      for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
-      const auto want = read16(f.compute(0), dout[0][0], elems);
-      for (int c = 0; c < C; ++c) {
-        k::MoeWire w = d[c].wire;
-        w.owner = mail, w.owner.card = c;
-        f.compute(c).fill(dout[c][1], sentinel, elems);
-        k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &w, parity, dout[c][1]);
-      }
-      for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
-      for (int c = 0; c < C; ++c) {
-        const auto got = read16(f.compute(c), dout[c][1], elems);
-        for (size_t e = 0; e < elems; ++e) {
-          if (k::row_owner(static_cast<int>(e / m.s.hidden), r) == c) own_ok &= got[e] == want[e];
-          else others_untouched &= got[e] == sentinel_bits;
+    for (const bool b16 : {false, true}) {
+      bool own_ok = true, others_untouched = true;
+      int parity = 0;
+      for (const int r : {4, 5, 8, 16, 20, 32, 8}) {
+        const size_t elems = static_cast<size_t>(r) * m.s.hidden;
+        for (int c = 0; c < C; ++c) {
+          k::MoeWire wq = d[c].wire;
+          wq.bf16 = b16;
+          k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &wq, parity, dout[c][0]);
         }
+        for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+        const auto want = read16(f.compute(0), dout[0][0], elems);
+        for (int c = 0; c < C; ++c) {
+          k::MoeWire w = d[c].wire;
+          w.bf16 = b16;
+          w.owner = mail, w.owner.card = c;
+          f.compute(c).fill(dout[c][1], sentinel, elems);
+          k::moe_decode(f.compute(c), s[c], r, dx[c][0], d[c].w, d[c].sc, &w, parity, dout[c][1]);
+        }
+        for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+        for (int c = 0; c < C; ++c) {
+          const auto got = read16(f.compute(c), dout[c][1], elems);
+          for (size_t e = 0; e < elems; ++e) {
+            if (k::row_owner(static_cast<int>(e / m.s.hidden), r) == c) own_ok &= got[e] == want[e];
+            else others_untouched &= got[e] == sentinel_bits;
+          }
+        }
+        parity ^= 1;
       }
-      parity ^= 1;
+      for (int c = 0; c < C; ++c) f.compute(c).memcpy(&err[c], d[c].wire.error, 4).wait();
+      bool no_timeout = std::all_of(err.begin(), err.end(), [](uint32_t e) { return e == 0; });
+      for (int c = 0; c < C; ++c) {
+        std::vector<uint32_t> box(sum_words);
+        f.compute(c).memcpy(box.data(), mail.inbox[c], box.size() * 4).wait();
+        for (uint32_t v : box) no_timeout &= v == k::kMoeMailEmpty;
+      }
+      std::snprintf(what, sizeof what, "%s (%s): the combine as an owner sum, 4 / 5 / 8 / 16 / 20 / 32 rows: each card's own rows == the four-card wire's",
+                    who.c_str(), b16 ? "bf16" : "fp32");
+      expect(own_ok, what);
+      std::snprintf(what, sizeof what, "%s (%s): the owner sum writes no other card's rows; no mailbox timeout, inboxes empty after",
+                    who.c_str(), b16 ? "bf16" : "fp32");
+      expect(others_untouched && no_timeout, what);
     }
-    for (int c = 0; c < C; ++c) f.compute(c).memcpy(&err[c], d[c].wire.error, 4).wait();
-    bool no_timeout = std::all_of(err.begin(), err.end(), [](uint32_t e) { return e == 0; });
-    for (int c = 0; c < C; ++c) {
-      std::vector<uint32_t> box(sum_words);
-      f.compute(c).memcpy(box.data(), mail.inbox[c], box.size() * 4).wait();
-      for (uint32_t v : box) no_timeout &= v == k::kMoeMailEmpty;
-      f.release(mail.inbox[c]);
-    }
-    std::snprintf(what, sizeof what, "%s: the combine as an owner sum, 4 / 5 / 8 / 16 / 20 / 32 rows: each card's own rows == the four-card wire's", who.c_str());
-    expect(own_ok, what);
-    std::snprintf(what, sizeof what, "%s: the owner sum writes no other card's rows; no mailbox timeout, inboxes empty after", who.c_str());
-    expect(others_untouched && no_timeout, what);
+    for (int c = 0; c < C; ++c) f.release(mail.inbox[c]);
   }
   for (int c = 0; c < C; ++c) {
     for (auto *p : dx[c]) f.release(p);
@@ -1959,6 +1996,7 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
     k::OwnerMail own_mail;
     k::OwnerFlags own_fl[k::kWireCardsMax];
     float *own_recv[k::kWireCardsMax] = {};
+    bf16 *own_stage[k::kWireCardsMax] = {};
     std::vector<bf16 *> x_dec, x_pf, out_pf;
     std::vector<void *> mem;
 
@@ -2069,6 +2107,7 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
           own_recv[c] = static_cast<float *>(f.alloc_stage(c, rb));
           mem.push_back(own_recv[c]);
           q.memset(own_recv[c], 0, rb).wait();
+          if (!staged) own_stage[c] = static_cast<bf16 *>(alloc_dev(c, static_cast<size_t>(k::kMoeRows) * H * sizeof(bf16)));
         }
         for (int c = 0; c < C; ++c) {
           std::vector<void *> targets{d[c].out, out_pf[c]};
@@ -2129,14 +2168,19 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
     return std::string(erp ? " PEER_TIMEOUT" : "") + (erh ? " HOST_TIMEOUT" : "");
   };
 
-  // 1. Decode moe_decode (TP2 pair / TP4 quad): graphs OFF and ON
+  // 1. Decode moe_decode (TP2 pair / TP4 quad, fp32 and bf16): graphs OFF and ON
   int par = 0;
+  for (const bool b16 : {false, true})
   for (const bool graph : {false, true})
     for (const int rows : {1, 4, 8, 16}) {
       const int p0 = par;
       par ^= 1;
       auto step = [&](Env &e) {
-        for (int c = 0; c < C; ++c) k::moe_decode(e.f.compute(c), e.s[c], rows, e.x_dec[c], e.d[c].w, e.d[c].sc, &e.d[c].wire, p0, e.d[c].out);
+        for (int c = 0; c < C; ++c) {
+          k::MoeWire w = e.d[c].wire;
+          w.bf16 = b16;
+          k::moe_decode(e.f.compute(c), e.s[c], rows, e.x_dec[c], e.d[c].w, e.d[c].sc, &w, p0, e.d[c].out);
+        }
       };
       if (graph) {
         run_graph(ep, 2, step);
@@ -2150,21 +2194,25 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
       bool same = true;
       for (int c = 0; c < C; ++c) same &= read16(ep.f.compute(c), ep.d[c].out, static_cast<size_t>(rows) * H) == read16(eh.f.compute(c), eh.d[c].out, static_cast<size_t>(rows) * H);
       const uint32_t erp = ep.take_err(), erh = eh.take_err(), er = erp | erh;
-      expect(same && er == 0, std::string(tag) + " peer-vs-host TP" + std::to_string(C) + " moe_decode rows=" + std::to_string(rows) +
-                                  " graph=" + (graph ? "on" : "off") + ": bit-identical" + err_tag(erp, erh));
+      expect(same && er == 0, std::string(tag) + " peer-vs-host TP" + std::to_string(C) + " moe_decode (" + (b16 ? "bf16" : "fp32") +
+                                  ") rows=" + std::to_string(rows) + " graph=" + (graph ? "on" : "off") + ": bit-identical" + err_tag(erp, erh));
     }
 
-  // 2. Decode TP4 moe_decode owner+copy (host mode lowers copy path to 4 rows): graphs OFF and ON, up to 128 rows
+  // 2. Decode TP4 moe_decode owner+copy (fp32 and bf16; host mode lowers copy path to 4 rows): graphs OFF and ON, up to 128 rows
   if (C == k::kWireCardsMax) {
+    for (const bool b16 : {false, true})
     for (const bool graph : {false, true})
       for (const int rows : {4, 12, 24, 32, 64, 96, 128}) {
+        if (b16 && (rows == 12 || rows == 96)) continue;
         auto step = [&](Env &e) {
           for (int p = 0; p < 2; ++p)
             for (int c = 0; c < C; ++c) {
               k::MoeWire w = e.d[c].wire;
+              w.bf16 = b16;
               w.owner = e.own_mail, w.owner.card = c;
               w.copy.flags = e.own_fl[c];
               for (int o = 0; o < C; ++o) w.copy.recv[static_cast<size_t>(o)] = e.own_recv[o];
+              if (!e.f.host_staged() && b16) w.copy.stage = e.own_stage[c];
               if (e.f.host_staged()) {
                 w.copy.min_rows = xenithium::util::owner_sum_copy_min_rows(true, e.f.host_tuning().small_mail);
                 w.copy.batch_copy = e.f.host_tuning().batch_copy;
@@ -2189,8 +2237,8 @@ void test_moe_peer_vs_host(const xenithium::l0::Loader &loader, const Model &m0,
           same &= gp == gh;
         }
         const uint32_t erp = ep.take_err(), erh = eh.take_err(), er = erp | erh;
-        expect(same && er == 0, std::string(tag) + " peer-vs-host TP4 moe_decode owner+copy rows=" + std::to_string(rows) +
-                                    " graph=" + (graph ? "on" : "off") + ": bit-identical" + err_tag(erp, erh));
+        expect(same && er == 0, std::string(tag) + " peer-vs-host TP4 moe_decode owner+copy (" + (b16 ? "bf16" : "fp32") +
+                                    ") rows=" + std::to_string(rows) + " graph=" + (graph ? "on" : "off") + ": bit-identical" + err_tag(erp, erh));
       }
   }
 

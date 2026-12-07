@@ -42,6 +42,9 @@ xenithium_test(pf-dfctx-host LIBS xenithium_util)  # q38-q4 (B3): XEN_PF_DFLASH_
 xenithium_test(transport-host LIBS xenithium_util)  # inter-card transport policy (XEN_P2P_MODE, XEN_SPIN_BACKOFF) and Linux sysfs PCIe switch/root-port topology detection (fake sysfs trees)
 xenithium_test(rows128-host LIBS xenithium_serve)  # qwen38 TP4 128-row decode steps: row/segment/wire bounds, 4-word MoE mask packing, exact per-card VRAM accounting, --step-rows / XEN_STEP_ROWS CLI+env parse, tiering
 target_sources(xenithium-test-rows128-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(q38-wins-host LIBS xenithium_serve xenithium_model)  # q38-wins: TP4 bf16 wire math, decode_tuning parsers/policies, DFlash2 int4 plan, CLI/env defaults unchanged, start-server.sh dry-run validation
+target_sources(xenithium-test-q38-wins-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+target_compile_definitions(xenithium-test-q38-wins-host PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(cards LIBS xenithium_util)  # B60 / B65 support: the card table, identification, XEN_EMU_CARD
 xenithium_test(image LIBS xenithium_util)  # data URLs, the PNG / JPEG decoders vs the reference's pixels

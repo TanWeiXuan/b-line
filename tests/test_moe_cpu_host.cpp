@@ -3,6 +3,7 @@
 // two cards): the three ISAs agree bit for bit (h and y, cards 0 / 1, 1 / 2 / 8 rows); the result is within 1e-4 (rel L2)
 // of a double reference with the same rounding points; the pool (mailbox request -> done) gives exactly the direct calls'
 // y for several experts and rows, run after run; the ISA detection names what the CPU has.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_wire_ref.hpp"  // TP2 & TP4 fp32/bf16 wire reference
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/kernels/rows.hpp"  // kStepRows32: the pool's rows per expert
 
@@ -195,6 +197,77 @@ int main() {
     CHECK(pool.served() == 50 && pool.experts() == 123, "pool counters: %llu requests, %llu experts", static_cast<unsigned long long>(pool.served()),
           static_cast<unsigned long long>(pool.experts()));
     std::free(mail);
+  }
+  // 4. the decode combine's two-card and four-card sums on both wires (moe_wire_ref.hpp; MoeWire::bf16).
+  {
+    const k::MoeCpuIsa isa = best;
+    std::vector<float> p[2];
+    std::uniform_real_distribution<float> wd(0.02f, 0.4f);
+    std::vector<float> wts(16 * NB);
+    for (auto &v : wts) v = wd(rng);
+    for (int card = 0; card < 2; ++card) {
+      const k::MoeCpuShape s = shape_for(card);
+      p[card].assign(16 * H, 0.f);
+      std::vector<uint16_t> hh(16 * Ic);
+      std::vector<float> yy(16 * H);
+      for (int e = 0; e < NB; ++e) {
+        k::moe_cpu_gate_up(isa, s, blobs[e], x.data(), H, 0xffffu, 0, Ic / 16, hh.data());
+        k::moe_cpu_down(isa, s, blobs[e], hh.data(), 0xffffu, 0, H / 16, yy.data(), H);
+        for (int r = 0; r < 16; ++r)
+          for (int c = 0; c < H; ++c) {
+            float &acc = p[card][static_cast<size_t>(r) * H + c];
+            acc = std::fma(yy[static_cast<size_t>(r) * H + c], wts[static_cast<size_t>(r) * NB + e], acc);
+          }
+      }
+    }
+    bool sym = true, f32_rule = true, b16_rule = true, bound = true;
+    double n32 = 0, n16 = 0, den = 0, worst = 0;
+    for (size_t i = 0; i < p[0].size(); ++i) {
+      const float a = p[0][i], b = p[1][i];
+      const uint16_t o32 = k::moe_pair_sum16(a, b, false), o16 = k::moe_pair_sum16(a, b, true);
+      sym &= o32 == k::moe_pair_sum16(b, a, false) && o16 == k::moe_pair_sum16(b, a, true);
+      f32_rule &= o32 == f2bf(a + b);
+      b16_rule &= o16 == f2bf(bf2f(f2bf(a)) + bf2f(f2bf(b)));
+      const double ex = static_cast<double>(a) + b, d32 = bf2f(o32) - ex, d16 = bf2f(o16) - ex;
+      const double lim = 1.02 * (std::ldexp(std::fabs(a) + std::fabs(b), -8) + std::ldexp(std::max(std::fabs(ex), std::fabs(static_cast<double>(bf2f(o16)))), -8)) + 1e-30;
+      bound &= std::fabs(d16) <= lim;
+      worst = std::max(worst, std::fabs(d16) / lim);
+      n32 += d32 * d32, n16 += d16 * d16, den += ex * ex;
+    }
+    const double e32 = std::sqrt(n32 / den), e16 = std::sqrt(n16 / den);
+    CHECK(sym, "combine sum (TP2): the same bits whichever card adds (fp32 and bf16 wires)");
+    CHECK(f32_rule, "combine sum (TP2): fp32 wire == bf16(p0 + p1)");
+    CHECK(b16_rule, "combine sum (TP2): bf16 wire == bf16(bf16(p0) + bf16(p1))");
+    CHECK(bound, "combine sum (TP2): bf16 wire within a bf16 rounding of each partial + output (worst %.2f of bound)", worst);
+    CHECK(e16 <= 3 * e32 && e16 < 1.0 / 128, "combine sum (TP2): rel L2 bf16 %.3e vs fp32 %.3e (x%.2f)", e16, e32, e16 / e32);
+    // TP4 quad sum over 4-way split partials
+    bool q_sym = true, q_rule = true, q_bound = true;
+    double q32 = 0, q16 = 0, qden = 0;
+    for (size_t i = 0; i < p[0].size(); ++i) {
+      const float a = p[0][i] * 0.55f, b = p[0][i] * 0.45f, c = p[1][i] * 0.52f, d = p[1][i] * 0.48f;
+      const uint16_t o32 = k::moe_quad_sum16(a, b, c, d, false), o16 = k::moe_quad_sum16(a, b, c, d, true);
+      q_sym &= o32 == k::moe_quad_sum16(b, a, d, c, false) && o32 == k::moe_quad_sum16(c, d, a, b, false);
+      q_sym &= o16 == k::moe_quad_sum16(b, a, d, c, true) && o16 == k::moe_quad_sum16(c, d, a, b, true);
+      volatile float lo16 = bf2f(f2bf(a)) + bf2f(f2bf(b)), hi16 = bf2f(f2bf(c)) + bf2f(f2bf(d)), s16 = lo16 + hi16;
+      q_rule &= o16 == f2bf(static_cast<float>(s16));
+      const double ex = static_cast<double>(a) + b + c + d, d32 = bf2f(o32) - ex, d16 = bf2f(o16) - ex;
+      const double lim = 1.02 * (std::ldexp(std::fabs(a) + std::fabs(b) + std::fabs(c) + std::fabs(d), -8) +
+                                 std::ldexp(std::max(std::fabs(ex), std::fabs(static_cast<double>(bf2f(o16)))), -8)) + 1e-30;
+      q_bound &= std::fabs(d16) <= lim;
+      q32 += d32 * d32, q16 += d16 * d16, qden += ex * ex;
+    }
+    const double qe32 = std::sqrt(q32 / qden), qe16 = std::sqrt(q16 / qden);
+    CHECK(q_sym && q_rule && q_bound && qe16 < 1.0 / 128,
+          "combine sum (TP4): quad_sum16 pair/cross-pair symmetry, exact bf16 rule, bound (rel L2 %.3e vs fp32 %.3e)", qe16, qe32);
+    bool words = k::moe_wire16_word(0xffffu, 0xffffu) == k::kMoeWire16NanWord && k::kMoeWire16NanWord != k::kMoeWire16Empty;
+    for (uint32_t lo = 0; lo < 0x10000u; ++lo)
+      for (const uint16_t hi : {uint16_t{0x0000}, uint16_t{0x3f80}, uint16_t{0xbf80}, uint16_t{0x7f7f}, uint16_t{0xff7f}, uint16_t{0x7f80}, uint16_t{0xffff}}) {
+        const uint32_t w = k::moe_wire16_word(static_cast<uint16_t>(lo), hi);
+        const bool finite_pair = (lo & 0x7f80u) != 0x7f80u && (hi & 0x7f80u) != 0x7f80u;
+        words &= w != k::kMoeWire16Empty;
+        if (finite_pair) words &= w == (lo | (static_cast<uint32_t>(hi) << 16));
+      }
+    CHECK(words, "bf16 wire mailbox words: never the empty pattern; finite pairs unchanged, 0xFFFF pairs -> quiet NaNs");
   }
   for (auto p : blobs) std::free(p);
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);

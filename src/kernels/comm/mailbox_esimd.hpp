@@ -140,6 +140,20 @@ inline esimd::simd<float, N> quad_sum(esimd::simd<float, N> v, QuadPeers p, size
   const esimd::simd<float, N> pair = quad_hop<N>(v, p.partner + at, h1_own + at, empty, wait_cycles, error, h1_backoff);
   return quad_hop2<N>(pair, p, at, hop_words, empty, wait_cycles, error, spin_backoff);
 }
+// The bf16-wire four-card sum of this card's values v: (bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3)).
+// Hop 1 exchanges packed bf16 partials (half the mailbox words, kNanPairWord); hop 2 exchanges the fp32 pair sum so the
+// bits match owner_sum<N, true>, owner_reduce_copy<..., true>, and prefill PairSplit bf16 identically.
+template <int N>
+inline esimd::simd<float, N> quad_sum_bf16(esimd::simd<float, N> v, QuadPeers p, size_t at, size_t hop_words, uint32_t empty, uint64_t wait_cycles,
+                                           uint32_t *error, uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
+  uint32_t *const h1_own = p.own_hop1 ? p.own_hop1 : p.own;
+  const uint32_t h1_backoff = p.own_hop1 ? 0u : spin_backoff;
+  const esimd::simd<sycl::ext::oneapi::bfloat16, N> mb = v;
+  mail_send_words<N / 2>(p.partner + at, pack_bf16<N>(mb), empty, kNanPairWord);
+  const esimd::simd<uint32_t, N / 2> got = mail_take_words<N / 2>(h1_own + at, empty, wait_cycles, error, kNanPairWord, h1_backoff);
+  const esimd::simd<float, N> pair = esimd::simd<float, N>(mb) + esimd::simd<float, N>(unpack_bf16<N>(got));
+  return quad_hop2<N>(pair, p, at, hop_words, empty, wait_cycles, error, spin_backoff);
+}
 
 // v unchanged, but opaque to the compiler's floating-point rewrites: an XOR of its bits with zero,
 // a runtime zero the caller passes in as a kernel argument. The build's fast floating point may reassociate a
@@ -191,32 +205,47 @@ inline size_t owner_sum_pair_at(int parity, int own_row, int n) SYCL_ESIMD_FUNCT
   return (static_cast<size_t>(parity) * kOwnerRowsMax + own_row) * static_cast<size_t>(n);
 }
 // One item of an owner sum: this card's fp32 partial `acc` of row r, columns [c0, c0 + N) of n. A card that does not
-// own the row sends it to the owner and returns false. The owner takes the three other cards' partials, leaves
-// (p0 + p1) + (p2 + p3) in acc - the four-card mailbox's order, operands by card index, each pair's sum opaque so the
-// build's fast floating point cannot reassociate the four - and returns true. zero: a runtime 0 (see opaque).
-template <int N>
+// own the row sends it to the owner and returns false. B16 = true sends packed bf16 words (half the link bytes, first
+// N / 2 words of the fp32 slot) and rounds the owner's own partial to bf16 before summing in fp32:
+// (bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3)), bit-exact with quad_sum_bf16 and PairSplit bf16.
+// The owner takes the three other cards' partials, leaves (p0 + p1) + (p2 + p3) in acc - operands by card index, each
+// pair's sum opaque so the build's fast floating point cannot reassociate the four - and returns true.
+template <int N, bool B16 = false>
 inline bool owner_sum(esimd::simd<float, N> &acc, const OwnerBoxes &b, int r, int rows, int n, int c0, int parity, uint32_t empty, uint64_t wait_cycles,
                       uint32_t *error, uint32_t zero, uint32_t spin_backoff = 0) SYCL_ESIMD_FUNCTION {
+  constexpr int W = B16 ? N / 2 : N;
+  const uint32_t nan_word = B16 ? kNanPairWord : kNanWord;
   const int owner = row_owner(r, rows), own_row = r - rows * owner / kWireCardsMax;
   const int rel = owner ^ b.card;
   if (rel != 0) {
     const bool to_pair = (rel == 1 && b.own_pair != nullptr);
     uint32_t *dst_base = (rel == 1) ? b.partner : ((rel == 2) ? b.cross0 : b.cross1);
     const size_t off = to_pair ? owner_sum_pair_at(parity, own_row, n) : owner_sum_at(parity, b.card, own_row, n);
-    mail_send_words<N>(dst_base + off + c0, acc.template bit_cast_view<uint32_t>().read(), empty, kNanWord);
+    if constexpr (B16) {
+      const esimd::simd<sycl::ext::oneapi::bfloat16, N> mb = acc;
+      mail_send_words<W>(dst_base + off + c0, pack_bf16<N>(mb), empty, nan_word);
+    } else {
+      mail_send_words<N>(dst_base + off + c0, acc.template bit_cast_view<uint32_t>().read(), empty, nan_word);
+    }
     return false;
   }
   esimd::simd<float, N> p[kWireCardsMax];
 #pragma unroll
   for (int s = 0; s < kWireCardsMax; ++s) {
     if (s == b.card) {
-      p[s] = acc;
+      if constexpr (B16) {
+        const esimd::simd<sycl::ext::oneapi::bfloat16, N> mb = acc;
+        p[s] = esimd::simd<float, N>(mb);
+      } else {
+        p[s] = acc;
+      }
     } else {
       const bool from_pair = ((s ^ b.card) == 1 && b.own_pair != nullptr);
       uint32_t *src = from_pair ? (b.own_pair + owner_sum_pair_at(parity, own_row, n) + c0)
                                 : (b.own + owner_sum_at(parity, s, own_row, n) + c0);
-      esimd::simd<uint32_t, N> got = mail_take_words<N>(src, empty, wait_cycles, error, kNanWord, from_pair ? 0u : spin_backoff);
-      p[s] = got.template bit_cast_view<float>().read();
+      esimd::simd<uint32_t, W> got = mail_take_words<W>(src, empty, wait_cycles, error, nan_word, from_pair ? 0u : spin_backoff);
+      if constexpr (B16) p[s] = esimd::simd<float, N>(unpack_bf16<N>(got));
+      else p[s] = got.template bit_cast_view<float>().read();
     }
   }
   acc = opaque<N>(p[0] + p[1], zero) + opaque<N>(p[2] + p[3], zero);

@@ -125,9 +125,10 @@ struct OwnerSumCopy {
   std::array<float *, kWireCardsMax> recv{};       // every card's receive buffer of this use: owner_sum_copy_elems(n_max) fp32
   OwnerFlags flags{};
   std::array<float *, kWireCardsMax> pair_recv{};  // optional hybrid intra-RC receive buffer: owner_sum_pair_copy_elems(n_max) fp32
+  sycl::ext::oneapi::bfloat16 *stage = nullptr;    // peer bf16 wire only: this card's [kPairRows][n_max] bf16 conversion stage
   int min_rows = 0;              // 0 = default (kOwnerMinRows when host_staged, kOwnerCopyMinRows otherwise); > 0 overrides host_staged threshold
   bool batch_copy = false;       // XEN_HOST_BATCH_COPY=1: coalesce small split D2H copies & stage MoE directly to host
-  bool staged_in_place = false;  // internal: caller (MoE CombineSum::fp32_host) already wrote non-own rows to recv/pair_recv
+  bool staged_in_place = false;  // internal: caller (MoE CombineSum::fp32_host / bf16_host) already wrote non-own rows to recv/pair_recv
   bool on() const { return flags.on(); }
   bool host_staged() const { return flags.on() && flags.host_staged; }
   bool pair_direct() const { return pair_recv[0] && pair_recv[1] && pair_recv[2] && pair_recv[3]; }
@@ -147,8 +148,9 @@ struct PairWire {
   // 32-column group): opt-in. Both cards must agree. Two cards only (refused with quad).
   bool i8 = false;
   WireQuad quad{};  // four cards (inbox / peer_inbox unused)
-  // On = the owner sum (above; it rules over quad): out gets this card's own rows only. fp32 partials
-  // (bf16 / i8 refused); rows >= 4, so every card owns one. Each inbox: owner_sum_words(n_max), owner_mail_init.
+  // On = the owner sum (above; it rules over quad): out gets this card's own rows only. fp32 or bf16 partials
+  // (bf16 sends half-size packed bf16 words and sums bf16((bf16 p0 + bf16 p1) + (bf16 p2 + bf16 p3)), bit-exact with
+  // WireQuad bf16 and PairSplit bf16; i8 refused); rows >= 4, so every card owns one. Each inbox: owner_sum_words(n_max), owner_mail_init.
   OwnerMail owner{};
   OwnerSumCopy copy{};  // on (with owner): sums of kOwnerCopyMinRows rows and more go by copies (from kOwnerMinRows when host-staged)
   uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles); 0 = exact prior zero-backoff spin

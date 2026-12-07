@@ -211,6 +211,11 @@ struct MoeWire {
   // On (with owner): the owner sum of steps of kOwnerCopyMinRows rows and more goes by copies (comm/wire.hpp): the
   // combine writes every row's fp32 sum to MoeScratch::acc and kernels::pair_reduce's copy path sums the owner's rows.
   OwnerSumCopy copy{};
+  // --decode-moe-wire bf16 / XEN_MOE_WIRE_BF16: each card sends bf16(own) packed two per mailbox word (half the words
+  // of the fp32 wire, the same slot layout: its first half used; TP4 copy path sends bf16 elements). TP2 writes
+  // bf16(bf16(own) + bf16(peer)) and TP4 writes bf16((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3))) with all adds in
+  // fp32: bit-identical across quad, owner mailbox, owner copy, and host-staged. A numerics change (KL-gated); false = fp32.
+  bool bf16 = false;
   uint32_t spin_backoff = 0;  // XEN_SPIN_BACKOFF (GT cycles)
 };
 size_t moe_wire_words(const MoeShape &s);
@@ -288,6 +293,7 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
 // named by the routing must be present in w.experts. force (optional): use these h vectors
 // instead of computing them (teacher forcing at the h rounding point: one bf16 flip of h moves
 // a whole output row by a fraction of an ulp, so the down half is checked from the device's h).
-void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force = nullptr);
+// wire_bf16: TP2 / TP4 sum as the bf16 combine wire (MoeWire::bf16) adds them (moe_wire_ref.hpp); ignored on TP1.
+void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force = nullptr, bool wire_bf16 = false);
 
 }  // namespace xenithium:kernels

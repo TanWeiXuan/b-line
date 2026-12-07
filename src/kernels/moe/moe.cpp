@@ -13,6 +13,7 @@
 
 #include "xenithium/kernels/comm/wire.hpp"
 #include "comm/mailbox_esimd.hpp"
+#include "xenithium/kernels/moe/moe_wire_ref.hpp"
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
@@ -49,11 +50,12 @@ template <int M, int KS, bool A8, int MC, bool OV>
 class MoeGateUpK;
 template <int M, int KS, bool A8, bool FH, int MC, int PK, int TW, bool OV>
 class MoeDownK;
-// How the combine's launch ends: the card's partial rounded (one card), the two-card exchange, the four-card two-hop
-// sum, or the four-card owner sum (comm/wire.hpp, rows by owner: the card's own rows only).
-enum class CombineSum { local, pair, quad, owner, fp32, fp32_host };  // fp32: sc.acc; fp32_host: own to sc.acc, non-own directly to host/pair stage
+// How the combine's launch ends: the card's partial rounded (one card), the two-card exchange (fp32 / bf16), the
+// four-card two-hop sum (fp32 / bf16), or the four-card owner sum (fp32 / bf16: comm/wire.hpp, rows by owner).
+enum class CombineSum { local, pair, pair16, quad, quad16, owner, owner16, fp32, fp32_host, bf16_host };
 template <int M, CombineSum SUM>
 class MoeCombineK;
+static_assert(kMoeMailEmpty == kMoeWire16Empty && mail::kNanPairWord == kMoeWire16NanWord, "moe_wire_ref matches device constants");
 
 // Order-preserving 16-bit image of bf16 bits: -0 -> +0, NaN -> lowest.
 inline uint32_t ordered16(uint32_t b) {  // Selects only (the early return cost the route ~0.9 us per launch)
@@ -1512,14 +1514,14 @@ sycl::event cpu_wait(sycl::queue &q, const MoeShape &s, const bf16 *x, const Moe
 // ---- launch 5: combine (+ all-reduce) -----------------------------------------------------------
 template <int kM, CombineSum SUM>
 sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, MoeWire wire, int parity, bf16 *out) {
-  constexpr int COLS = SUM == CombineSum::owner || SUM == CombineSum::fp32 ? kOwnerCombineCols : kCombineCols;  // the item's columns
+  constexpr int COLS = SUM == CombineSum::owner || SUM == CombineSum::owner16 || SUM == CombineSum::fp32 ? kOwnerCombineCols : kCombineCols;  // the item's columns
   static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
   const int H = s.hidden, slots = std::min(kM * s.topk, kMoeMaxSlots), topk = s.topk, chunks = H / COLS;
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
-  const mail::QuadPeers qp = SUM == CombineSum::quad ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
+  const mail::QuadPeers qp = (SUM == CombineSum::quad || SUM == CombineSum::quad16) ? mail::quad_peers(wire.quad) : mail::QuadPeers{};
   const size_t hop_words = 2ull * kMoeRows * static_cast<size_t>(H);  // (quad) hop 2's slot region after hop 1's
-  const mail::OwnerBoxes boxes = SUM == CombineSum::owner ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
+  const mail::OwnerBoxes boxes = (SUM == CombineSum::owner || SUM == CombineSum::owner16) ? mail::owner_boxes(wire.owner) : mail::OwnerBoxes{};
   // Extract only the scalar wire fields used on the device so the full 200-byte MoeWire struct is never captured into
   // the ESIMD kernel argument payload: with it, quad / owner reached 528 / 536 payload bytes (zeInfo) and the route
   // pointer came in wrong on TP4 (GPU page faults at row_n / shared_gate); every ESIMD kernel that runs stays <= 512
@@ -1572,11 +1574,25 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
           acc.copy_to(accbuf + static_cast<size_t>(r) * H + c0);
           return;
         }
-        if constexpr (SUM == CombineSum::owner) {  // The row's owner sums, the other cards send
-          if (!mail::owner_sum<COLS>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wait_cycles, wire_error, opaque0, spin_backoff)) return;
-        } else if constexpr (SUM == CombineSum::quad) {  // Four cards, ((p0 + p1) + (p2 + p3)) on every card
+        if constexpr (SUM == CombineSum::owner) {  // The row's owner sums, the other cards send (fp32)
+          if (!mail::owner_sum<COLS, false>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wait_cycles, wire_error, opaque0, spin_backoff)) return;
+        } else if constexpr (SUM == CombineSum::owner16) {  // The row's owner sums, the other cards send packed bf16 (half words)
+          if (!mail::owner_sum<COLS, true>(acc, boxes, r, rows, H, c0, parity, kMoeMailEmpty, wait_cycles, wire_error, opaque0, spin_backoff)) return;
+        } else if constexpr (SUM == CombineSum::quad) {  // Four cards, ((p0 + p1) + (p2 + p3)) on every card (fp32)
           const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
           acc = mail::quad_sum<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
+        } else if constexpr (SUM == CombineSum::quad16) {  // Four cards, ((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3)))
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          acc = mail::quad_sum_bf16<COLS>(acc, qp, at, hop_words, kMoeMailEmpty, wait_cycles, wire_error, spin_backoff);
+        } else if constexpr (SUM == CombineSum::pair16) {
+          // (MoeWire::bf16, TP2): bf16(own) packed two per word into the first COLS / 2 words of this chunk's fp32
+          // slot, then bf16(own) + bf16(peer) in fp32 on both cards (bit-exact with moe_pair_sum16).
+          const size_t at = (static_cast<size_t>(parity) * kMoeRows + r) * H + c0;
+          const esimd::simd<bf16, COLS> mb = acc;
+          mail::mail_send_words<COLS / 2>(wire_peer_inbox + at, mail::pack_bf16<COLS>(mb), kMoeMailEmpty, mail::kNanPairWord);
+          const esimd::simd<uint32_t, COLS / 2> got =
+              mail::mail_take_words<COLS / 2>(wire_inbox + at, kMoeMailEmpty, wait_cycles, wire_error, mail::kNanPairWord, spin_backoff);
+          acc = esimd::simd<float, COLS>(mb) + esimd::simd<float, COLS>(mail::unpack_bf16<COLS>(got));
         } else if constexpr (SUM == CombineSum::pair) {
           constexpr auto uc = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>,
                                                 esimd::cache_hint_L2<esimd::cache_hint::uncached>, esimd::alignment<256>};
@@ -1615,14 +1631,14 @@ sycl::event combine(sycl::queue &q, const MoeShape &s, int rows, const MoeScratc
 // Direct host-staged combine (XEN_HOST_BATCH_COPY=1): writes this card's own rows to local VRAM sc.acc (cached) and
 // writes non-own rows directly via uncached stores (mail::kUc) into host-pinned OwnerSumCopy::recv[card] (and into
 // intra-RC pair_recv[card ^ 1] when pair_direct() is set), eliminating the 48x VRAM sc.acc spill/reload and 1-2
-// serialized D2H q.memcpy launches per layer on the MoE copy path. Kept separate from combine<> so its ESIMD capture
-// payload stays minimal (well below the 512-byte limit).
-template <int kM>
+// serialized D2H q.memcpy launches per layer on the MoE copy path. B16 = true packs non-own rows to bf16 (half the PCIe
+// write bytes). Kept separate from combine<> so its ESIMD capture payload stays minimal (well below 512 B).
+template <int kM, bool B16 = false>
 sycl::event combine_fp32_host(sycl::queue &q, const MoeShape &s, int rows, const MoeScratch &sc, const MoeWire &wire, int parity) {
   if (!q.is_in_order()) throw std::invalid_argument("combine_fp32_host: direct host staging requires an in-order queue");
   constexpr int COLS = kOwnerCombineCols;
   static_assert(kGroup % COLS == 0, "the combine's item columns divide a 128-column group");
-  static_assert(COLS % 64 == 0, "direct host stores use 64-float uncached blocks");
+  static_assert(COLS % 64 == 0, "direct host stores use 64-element uncached blocks");
   static_assert(kMoeRows == kPairRows, "host-staged combine layout matches OwnerSumCopy");
   const int H = s.hidden, slots = std::min(kM * s.topk, kMoeMaxSlots), topk = s.topk, chunks = H / COLS;
   const int card = wire.owner.card, partner = card ^ 1;
@@ -1631,11 +1647,15 @@ sycl::event combine_fp32_host(sycl::queue &q, const MoeShape &s, int rows, const
   const MoeRoute *rt = sc.route;
   const float *part = sc.partial;
   float *accbuf = sc.acc;
-  float *host_stage = wire.copy.recv[static_cast<size_t>(card)] + static_cast<size_t>(parity) * kPairRows * static_cast<size_t>(H);
-  float *pair_dst = wire.copy.pair_direct()
-                        ? (wire.copy.pair_recv[static_cast<size_t>(partner)] + static_cast<size_t>(parity) * kOwnerRowsMax * static_cast<size_t>(H))
-                        : nullptr;
-  return q.parallel_for<MoeCombineK<kM, CombineSum::fp32_host>>(
+  float *host_stage = B16 ? reinterpret_cast<float *>(reinterpret_cast<bf16 *>(wire.copy.recv[static_cast<size_t>(card)]) +
+                                                      static_cast<size_t>(parity) * kPairRows * static_cast<size_t>(H))
+                          : (wire.copy.recv[static_cast<size_t>(card)] + static_cast<size_t>(parity) * kPairRows * static_cast<size_t>(H));
+  float *pair_dst = !wire.copy.pair_direct()
+                        ? nullptr
+                        : (B16 ? reinterpret_cast<float *>(reinterpret_cast<bf16 *>(wire.copy.pair_recv[static_cast<size_t>(partner)]) +
+                                                           static_cast<size_t>(parity) * kOwnerRowsMax * static_cast<size_t>(H))
+                               : (wire.copy.pair_recv[static_cast<size_t>(partner)] + static_cast<size_t>(parity) * kOwnerRowsMax * static_cast<size_t>(H)));
+  return q.parallel_for<MoeCombineK<kM, B16 ? CombineSum::bf16_host : CombineSum::fp32_host>>(
       sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(chunks)}, {1, static_cast<size_t>(chunks % 8 == 0 ? 8 : 1)}),
       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int r = static_cast<int>(it.get_global_id(0)), c0 = static_cast<int>(it.get_global_id(1)) * COLS;
@@ -1671,12 +1691,23 @@ sycl::event combine_fp32_host(sycl::queue &q, const MoeShape &s, int rows, const
           acc.copy_to(accbuf + static_cast<size_t>(r) * H + c0);
           return;
         }
-        float *dst = (pair_dst && r >= prows.lo && r < prows.hi)
-                         ? (pair_dst + static_cast<size_t>(r - prows.lo) * H + c0)
-                         : (host_stage + static_cast<size_t>(r) * H + c0);
+        if constexpr (B16) {
+          uint32_t *dst = (pair_dst && r >= prows.lo && r < prows.hi)
+                              ? (reinterpret_cast<uint32_t *>(pair_dst) + (static_cast<size_t>(r - prows.lo) * H + c0) / 2)
+                              : (reinterpret_cast<uint32_t *>(host_stage) + (static_cast<size_t>(r) * H + c0) / 2);
 #pragma unroll
-        for (int p = 0; p < COLS / 64; ++p)
-          esimd::block_store<float, 64>(dst + p * 64, esimd::simd<float, 64>(acc.template select<64, 1>(p * 64)), mail::kUc);
+          for (int p = 0; p < COLS / 64; ++p) {
+            const esimd::simd<bf16, 64> b = esimd::simd<float, 64>(acc.template select<64, 1>(p * 64));
+            esimd::block_store<uint32_t, 32>(dst + p * 32, mail::pack_bf16<64>(b), mail::kUc);
+          }
+        } else {
+          float *dst = (pair_dst && r >= prows.lo && r < prows.hi)
+                           ? (pair_dst + static_cast<size_t>(r - prows.lo) * H + c0)
+                           : (host_stage + static_cast<size_t>(r) * H + c0);
+#pragma unroll
+          for (int p = 0; p < COLS / 64; ++p)
+            esimd::block_store<float, 64>(dst + p * 64, esimd::simd<float, 64>(acc.template select<64, 1>(p * 64)), mail::kUc);
+        }
       });
 }
 
@@ -1918,19 +1949,25 @@ sycl::event combine_by_wire(sycl::queue &q, const MoeShape &s, int rows, const M
   const int copy_min = wire->copy.host_staged() ? std::max(kOwnerMinRows, wire->copy.min_rows) : kOwnerCopyMinRows;
   if (wire->owner.on() && wire->copy.on() && sc.acc && rows >= copy_min) {  // the owner sum by copies
     PairWire pw;
-    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.owner = wire->owner, pw.copy = wire->copy, pw.spin_backoff = wire->spin_backoff;
+    pw.error = wire->error, pw.wait_cycles = wire->wait_cycles, pw.bf16 = wire->bf16, pw.owner = wire->owner, pw.copy = wire->copy, pw.spin_backoff = wire->spin_backoff;
     const bool all_recv = wire->copy.recv[0] && wire->copy.recv[1] && wire->copy.recv[2] && wire->copy.recv[3];
     if (wire->copy.host_staged() && wire->copy.batch_copy && wire->owner.complete() && all_recv) {
-      combine_fp32_host<kM>(q, s, rows, sc, *wire, parity & 1);
+      if (wire->bf16) combine_fp32_host<kM, true>(q, s, rows, sc, *wire, parity & 1);
+      else combine_fp32_host<kM, false>(q, s, rows, sc, *wire, parity & 1);
       pw.copy.staged_in_place = true;
     } else {
       combine<kM, CombineSum::fp32>(q, s, rows, sc, MoeWire{}, 0, out);
     }
     return pair_reduce(q, rows, s.hidden, sc.acc, &pw, parity, out);
   }
-  if (wire->owner.on()) return combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
-  if (wire->quad.on()) return combine<kM, CombineSum::quad>(q, s, rows, sc, *wire, parity & 1, out);
-  return combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->owner.on())
+    return wire->bf16 ? combine<kM, CombineSum::owner16>(q, s, rows, sc, *wire, parity & 1, out)
+                      : combine<kM, CombineSum::owner>(q, s, rows, sc, *wire, parity & 1, out);
+  if (wire->quad.on())
+    return wire->bf16 ? combine<kM, CombineSum::quad16>(q, s, rows, sc, *wire, parity & 1, out)
+                      : combine<kM, CombineSum::quad>(q, s, rows, sc, *wire, parity & 1, out);
+  return wire->bf16 ? combine<kM, CombineSum::pair16>(q, s, rows, sc, *wire, parity & 1, out)
+                    : combine<kM, CombineSum::pair>(q, s, rows, sc, *wire, parity & 1, out);
 }
 
 template <int kM>
@@ -2131,10 +2168,11 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
   }
 }
 
-void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force) {
+void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w, MoeRefOut &o, const MoeRefH *force, bool wire_bf16) {
   moe_route_ref(s, rows, x, w, o);
   o.h.clear();
   const int H = s.hidden, I = s.inter, SI = s.shared_inter, K = s.topk, C = s.cards, per = s.experts / s.cards;
+  const bool wire16 = wire_bf16 && C > 1;
   o.out.assign(static_cast<size_t>(rows) * H, 0.f);
   auto silu = [](float g) { return g / (1.f + std::exp(-g)); };
   // block Hadamard (host), bf16-rounded like the device
@@ -2163,9 +2201,9 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
     double sgl = 0;
     for (int k = 0; k < H; ++k) sgl += static_cast<double>(xr[k]) * w.shared_gate[k];
     const float sgate = 1.f / (1.f + std::exp(-bf(static_cast<float>(sgl))));
-    std::vector<float> total(H, 0.f);
+    std::vector<std::vector<float>> card_p(static_cast<size_t>(C), std::vector<float>(H, 0.f));
     for (int c = 0; c < C; ++c) {
-      std::vector<float> p(H, 0.f);
+      std::vector<float> &p = card_p[static_cast<size_t>(c)];
       // Routed: the device's list order, ascending expert id among this card's experts.
       std::vector<int> order;
       for (int rr = 0; rr < rows; ++rr)
@@ -2221,9 +2259,18 @@ void moe_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeights &w
         for (int k = i0; k < i1; ++k) y += static_cast<double>(h[k]) * w.s_down[static_cast<size_t>(n) * SI + k];
         p[n] = std::fma(static_cast<float>(y), sgate, p[n]);
       }
-      for (int n = 0; n < H; ++n) total[n] += p[n];
     }
-    for (int n = 0; n < H; ++n) o.out[static_cast<size_t>(r) * H + n] = bf(total[n]);
+    for (int n = 0; n < H; ++n) {
+      if (C == 4) {
+        o.out[static_cast<size_t>(r) * H + n] = moe_wire_bf16_float(moe_quad_sum16(card_p[0][n], card_p[1][n], card_p[2][n], card_p[3][n], wire16));
+      } else if (C == 2) {
+        o.out[static_cast<size_t>(r) * H + n] = moe_wire_bf16_float(moe_pair_sum16(card_p[0][n], card_p[1][n], wire16));
+      } else {
+        float total = 0.f;
+        for (int c = 0; c < C; ++c) total += moe_wire_operand(card_p[static_cast<size_t>(c)][n], wire16);
+        o.out[static_cast<size_t>(r) * H + n] = bf(total);
+      }
+    }
   }
 }
 

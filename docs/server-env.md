@@ -1,5 +1,7 @@
 # server.env: the settings of scripts/start-server.sh
 
+<sub>Changed in 2026 by nxtlvltech for B-Line, an unofficial modified copy of Xenithium for Intel Arc Pro B70 cards (not upstream; see NOTICE, CHANGES.md).</sub>
+
 `scripts/start-server.sh` starts `build/xenithium-server`. It reads `server.env` in the repo root when the file exists
 (plain `KEY=value` lines, sourced by bash), and uses the defaults below for anything not set there. Arguments given to
 the script are appended to the server's command line, so a flag passed by hand wins over the file.
@@ -12,6 +14,15 @@ the script are appended to the server's command line, so a flag passed by hand w
   2 with the reason.
 - `SERVE_ENV=FILE` reads FILE instead of `server.env` (relative to the repo root; a missing FILE is an error), e.g. a
   profile under `profiles/`.
+- `XEN_OTHER_SERVER_OK=1` starts it although another `xenithium-server` runs (the script refuses that by default): for a
+  second model or second copy on other cards than the running one's, picked with `ZE_AFFINITY_MASK`. The port check still
+  applies.
+- Running docker / podman containers that can reach the cards (privileged, a `/dev/dri` device, a device cgroup rule
+  for the DRM major 226 or every major, an Intel CDI device, a bind mount of `/dev` or `/dev/dri`) also stop it;
+  containers that map no card do not, nor this project's own (label `org.xenithium`). `XEN_OTHER_CONTAINERS_OK=1`
+  skips that check (`scripts/container-check.sh`). The launcher's own check (`r`) still counts every running Docker
+  container except this project's; with other containers running, start with `scripts/start-server.sh` instead.
+- `XEN_UNCOMPRESSED` other than `peer`, `all`, `none` or empty is refused before launch.
 - `XEN_P2P_MODE` other than `peer`, `host`, `topo` or empty, `XEN_SPIN_BACKOFF` other than an integer `0..1000000` or empty, `XEN_PF_DFLASH_CTX` other than `0..3` or empty, `XEN_PF_LANES_MAX` other than `0..4` or empty, `XEN_PF_COALESCE_MS` other than an integer `0..2000` or empty, `XEN_PF_COALESCE_MIN` other than an integer `2..16` or empty, `XEN_PLE_RESIDENT` other than `0`, `off`, `1`, `on` or empty, and `XEN_P2P_TOPO_RC` / `XEN_HOST_SMALL_MAIL` / `XEN_HOST_PLE_OVERLAP` / `XEN_HOST_FLAG_WAIT` / `XEN_HOST_BATCH_COPY` / `XEN_VERIFY_FETCH` / `XEN_STEP_TIMERS` / `XEN_PLE_MLOCK` / `XEN_QWEN38_PF_FUSED_OWNER` other than `0`, `1` or empty, are refused before launch.
 - `MODELS_DIR=<folder>` is what `scripts/download-model.sh` downloads into: it wins over an exported
   `XEN_MODELS_DIR` and over the `~/models` default. The helper reads no settings file, so a folder set in
@@ -22,7 +33,7 @@ server ([launcher.md](launcher.md)). Its defaults come from the script and its f
 here and in the script shows up there (as text until the launcher's schema in `tools/launch/settings.cpp` types it).
 
 The script refuses to start when a xenithium-server is already running, when the port is in use, or (for the GPU
-engine) when any Docker container is running: the cards must be free.
+engine) when a container that can reach the cards is running: the cards must be free.
 
 In the tables below, a **Gives:** line names what a value improves and a **Takes:** line what it costs (speed, VRAM,
 the KV pool, host RAM, exactness of the output). Speeds depend on the machine and the traffic: measure yours with

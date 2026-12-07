@@ -80,7 +80,11 @@ if [[ -n "$model_env_file" ]]; then
   echo "start-server: per-model settings from $model_env_file" >&2
 fi
 XEN_MODEL=${XEN_MODEL:-$HOME/models/qwen38-w4a16}
-# XEN_P2P_MODE / XEN_SPIN_BACKOFF (docs/transport.md, docs/server-env.md): refuse bad values up front
+# XEN_P2P_MODE / XEN_SPIN_BACKOFF / XEN_UNCOMPRESSED (docs/transport.md, docs/server-env.md): refuse bad values up front
+case "${XEN_UNCOMPRESSED:-}" in
+  ""|peer|all|none) ;;
+  *) echo "start-server: XEN_UNCOMPRESSED=${XEN_UNCOMPRESSED}: use peer (the default, also when empty), all or none" >&2; exit 1 ;;
+esac
 case "${XEN_P2P_MODE:-}" in
   ""|peer|host|topo) ;;
   *) echo "start-server: XEN_P2P_MODE=${XEN_P2P_MODE}: use peer (the default, also when empty), host or topo" >&2; exit 1 ;;
@@ -326,7 +330,9 @@ fi
 # model load, so it runs beside a live server (the launcher's estimate)
 if [[ "${SERVE_PLAN:-0}" == 1 ]]; then exec "${cmd[@]}" --plan; fi
 # a running server holds both cards, unless both it and this one are TP1 on different cards (one model per card)
-while read -r pid args; do
+# XEN_OTHER_SERVER_OK=1 skips this check for a second server on other cards than the running one's (its own
+# ZE_AFFINITY_MASK, e.g. a second copy or another model on spare cards); the port check below still holds.
+while [[ "${XEN_OTHER_SERVER_OK:-0}" != 1 ]] && read -r pid args; do
   [[ -z "$pid" ]] && continue
   if [[ "$tp" == 1 && " $args " == *" --tp 1 "* && " $args " != *" --card $card "* ]]; then continue; fi
   echo "start-server: a xenithium-server is already running (pid $pid)$([[ "$tp" == 1 ]] && echo " on card $card or both cards")" >&2
@@ -336,11 +342,15 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$XEN_PORT") 2>/dev/null; then
   echo "start-server: port $XEN_PORT is in use" >&2
   exit 1
 fi
-# other containers hold the cards; this project's own (label org.xenithium, docker/Dockerfile) share the host's
-# process table, so a server in one was caught by the check above
-others=$(docker ps --format '{{.Label "org.xenithium"}}	{{.Names}}' 2>/dev/null | awk -F'\t' '$1 != "1" {print $2}' | tr '\n' ' ' || true)
+# other containers that can reach the cards (privileged, a /dev/dri device, a device rule for the cards, an Intel CDI
+# device, a bind mount of /dev or /dev/dri: scripts/container-check.sh) hold them; this project's own (label
+# org.xenithium=1) share the host's process table, so a server in one was caught by the check above.
+# XEN_OTHER_CONTAINERS_OK=1 skips this check.
+# shellcheck disable=SC1091
+source scripts/container-check.sh
+others=$(xen_gpu_containers || true)
 if [[ "$XEN_STUB" != 1 && -n "$others" ]]; then
-  echo "start-server: containers hold the cards ($others); stop them first" >&2
+  echo "start-server: containers that can reach the cards are running ($others); stop them first, or set XEN_OTHER_CONTAINERS_OK=1 if they do not use the cards" >&2
   exit 1
 fi
 exec "${cmd[@]}"

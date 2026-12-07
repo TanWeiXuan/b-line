@@ -64,8 +64,10 @@ extern bool g_pf_moe_a8;  // (user): W4A16 only by default
 extern bool g_pf_moe_fast;
 // --pf-dense-a8 0|1|2 (2 = per row): ModelOptions:prefill_dense_a8 (+ _row) for every model command.
 extern int g_pf_dense_a8;  // 0 W8A16, 1 W8A8 per group, 2 W8A8 per row with the HC on W8A16
-// --pf-wire fp32|bf16: qwen38 ModelOptions:prefill_wire_bf16 for every qwen38 model command.
+// --pf-wire / --dec-wire / --dec-moe-wire fp32|bf16: qwen38 ModelOptions wire switches for every qwen38 model command.
 extern bool g_q38_pf_wire_bf16;
+extern bool g_q38_dec_wire_bf16;
+extern bool g_q38_dec_moe_wire_bf16;
 extern int g_q38_moe_dn_ks;  // --moe-dn-ks N for every qwen38 model command
 // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
 // checkpoint's act_bits).

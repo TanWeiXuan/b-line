@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/decode_tuning.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -302,6 +303,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.pw.inbox);
     }
     K.pw.error = static_cast<uint32_t *>(dev(64));
+    K.pw.bf16 = opt.decode_wire_bf16 && nc_ > 1;  // --decode-wire bf16 (all cards alike)
     K.pw.spin_backoff = fab.spin_backoff();
     K.lp = static_cast<float *>(dev(static_cast<size_t>(k::kLpMaxRows) * k::kLpRec * 4));
     // MoE
@@ -327,6 +329,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       K.mem.push_back(K.mw.inbox);
     }
     K.mw.error = static_cast<uint32_t *>(dev(64));
+    K.mw.bf16 = nc_ > 1 && (opt.decode_moe_wire_bf16 || parse_dec_flag("XEN_MOE_WIRE_BF16", std::getenv("XEN_MOE_WIRE_BF16")));
     K.mw.spin_backoff = fab.spin_backoff();
     // GDN: per linear layer, one copy per slot (state, both windows, both pending logs)
     const auto gsh = gs_.shape_of(c);
@@ -610,6 +613,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     q.wait();
     cards_.push_back(std::move(card));
   }
+  if (nc_ > 1 && cards_[0]->pw.bf16)
+    std::fprintf(stderr, "qwen38: decode wire bf16 on (GDN / QSA %s sums send half-size bf16 partials)\n", nc_ == kMaxCards ? "TP4" : "TP2");
+  if (nc_ > 1 && cards_[0]->mw.bf16)
+    std::fprintf(stderr, "qwen38: decode MoE wire bf16 on (MoE combine %s sums send half-size bf16 partials)\n", nc_ == kMaxCards ? "TP4" : "TP2");
   for (int c = 0; c < nc_ && nc_ == 2; ++c) {  // the two-card wires (TP2)
     Card &K = *cards_[static_cast<size_t>(c)];
     K.pw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pw.inbox;
@@ -834,6 +841,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       tg.lm.push_back(lm);
     }
     dflash_ = std::make_unique<arch::DFlash>(fab, opt.dflash_dir, dir, tg, cap_, dop);
+    if (nc_ > 1) {
+      const bool df_b16 = resolve_dflash_wire_bf16(opt.decode_wire_bf16, std::getenv("XEN_DFLASH_WIRE_BF16"));
+      if (df_b16) {
+        dflash_->set_wire_bf16(true);
+        std::fprintf(stderr, "qwen38: DFlash decode wire bf16 on (half-size partials)\n");
+      }
+    }
     // a feature of target layer t is captured after the attention mixer of layer t + 1 - shift (the mixer combines the
     // pending MoE block of the layer before it into the multi-stream residual: the completed output of that layer)
     df_feat_at_.assign(static_cast<size_t>(L), -1);
@@ -2060,13 +2074,15 @@ void Model::dec_owner_init() {
   arm_share(&Card::Own::feat, H);
   if (staged) arm_share(&Card::Own::sel, 2 * k::kQsaTopBlocks);
   // The owner sums: every card's receive buffer of the use (host-pinned stage when host_staged, plus compact intra-RC
-  // pair_recv when pair_direct_peer); the MoE's also takes its rows' fp32 sums (MoeScratch::acc).
-  auto sum_copy = [&]() {
+  // pair_recv when pair_direct_peer); peer bf16 also allocates a 640 KiB local conversion stage (0 bytes when off).
+  // The MoE's also takes its rows' fp32 sums (MoeScratch::acc).
+  auto sum_copy = [&](bool need_bf16_stage) {
     std::array<k::OwnerSumCopy, k::kWireCardsMax> cp{};
     const auto fl = flags();
     std::array<float *, k::kWireCardsMax> recv{}, pair_recv{};
     const size_t recv_bytes = k::owner_sum_copy_elems(H) * sizeof(float);
     const size_t pr_bytes = k::owner_sum_pair_copy_elems(H) * sizeof(float);
+    const size_t st_bytes = static_cast<size_t>(k::kPairRows) * static_cast<size_t>(H) * sizeof(bf16);
     for (int c = 0; c < nc_; ++c) {
       const size_t sc = static_cast<size_t>(c);
       recv[sc] = static_cast<float *>(fab_.alloc_stage(sc, recv_bytes));
@@ -2077,6 +2093,7 @@ void Model::dec_owner_init() {
         cards_[sc]->mem.push_back(pair_recv[sc]);
         fab_.compute(c).memset(pair_recv[sc], 0, pr_bytes).wait();
       }
+      if (!staged && need_bf16_stage) cp[sc].stage = static_cast<bf16 *>(zeroed(c, st_bytes));
     }
     for (int c = 0; c < nc_; ++c) {
       const size_t sc = static_cast<size_t>(c);
@@ -2090,7 +2107,7 @@ void Model::dec_owner_init() {
     }
     return cp;
   };
-  const auto attn_copy = sum_copy(), moe_copy = sum_copy();
+  const auto attn_copy = sum_copy(cards_[0]->pw.bf16), moe_copy = sum_copy(cards_[0]->mw.bf16);
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
     K.own.pw.copy = attn_copy[static_cast<size_t>(c)];

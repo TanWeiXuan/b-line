@@ -279,6 +279,15 @@ struct ModelOptions {
   // and a row's bits must not depend on the call size). A numerics change (KL-gated); false = fp32 partials. Server
   // `--prefill-wire` (qwen38's auto = fp32).
   bool prefill_wire_bf16 = false;
+  // The decode step's attention-side sums (GDN / QSA output projections' pair_reduce, covering TP2, TP4 WireQuad, TP4
+  // owner mailbox, and TP4 owner copy / host-staged) and DFlash drafter sums on the bf16 wire (kernels::PairWire::bf16:
+  // half the wire bytes; TP2 bf16(bf16(p0) + bf16(p1)), TP4 bf16((bf16(p0) + bf16(p1)) + (bf16(p2) + bf16(p3)))).
+  // A numerics change (KL-gated); false = fp32 (default unchanged). Server `--decode-wire` / `XEN_DECODE_WIRE`.
+  bool decode_wire_bf16 = false;
+  // The decode MoE combine's sum on the bf16 wire (kernels::MoeWire::bf16: TP2 pair16, TP4 quad16, TP4 owner16, TP4
+  // copy / host-staged bf16_host; half the link bytes, bit-exact across quad and owner forms). A numerics change
+  // (KL-gated); false = fp32 (default unchanged). Server `--decode-moe-wire` / `XEN_DECODE_MOE_WIRE` / `XEN_MOE_WIRE_BF16=1`.
+  bool decode_moe_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget

@@ -37,6 +37,8 @@ struct Options {
   std::string wire = "bf16";
   std::string yarn_tiers = "on";  // qwen35 / qwen38 / llama: YaRN per request past the trained positions, or one factor
   std::string prefill_wire = "auto";  // the prefill two-card sums: bf16 partials or fp32; auto = qwen35 bf16, qwen38 fp32
+  std::string decode_wire = "auto";      // qwen38 decode GDN/QSA + DFlash sums: auto (= fp32) | bf16 | fp32 (XEN_DECODE_WIRE)
+  std::string decode_moe_wire = "auto";  // qwen38 decode MoE combine sums: auto (= fp32) | bf16 | fp32 (XEN_DECODE_MOE_WIRE / XEN_MOE_WIRE_BF16)
   int threads = 16;
   bool graphs = true;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)

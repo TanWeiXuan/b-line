@@ -121,6 +121,8 @@ int cmd_dflash38(const std::string &model, const std::string &dflash, const std:
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
+  mo.decode_moe_wire_bf16 = g_q38_dec_moe_wire_bf16;
   mo.moe_dn_ksplit = g_q38_moe_dn_ks;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;

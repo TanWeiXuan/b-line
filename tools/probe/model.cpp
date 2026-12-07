@@ -176,6 +176,8 @@ int cmd_model_run(const std::string &model, const std::string &ppl, const std::s
   mo.prefill_dense_a8 = g_pf_dense_a8 != 0;
   mo.prefill_dense_a8_row = g_pf_dense_a8 == 2;
   mo.prefill_wire_bf16 = g_q38_pf_wire_bf16;
+  mo.decode_wire_bf16 = g_q38_dec_wire_bf16;
+  mo.decode_moe_wire_bf16 = g_q38_dec_moe_wire_bf16;
   mo.decode_moe_a8 = g_dec_moe_a8;
   mo.kv_pool_tokens = g_kv_pool;
   mo.kv_lend = g_kv_lend, mo.kv_lend_keep = g_kv_lend_keep;

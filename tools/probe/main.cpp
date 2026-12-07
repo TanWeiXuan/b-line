@@ -1856,6 +1856,13 @@ int main(int argc, char **argv) {
     else if (a == "--pf-moe-fast") g_pf_moe_fast = v != 0;
     else if (a == "--pf-dense-a8") g_pf_dense_a8 = static_cast<int>(v);
     else if (a == "--pf-wire") g_q38_pf_wire_bf16 = std::string(val) == "bf16";
+    else if (a == "--dec-wire") {
+      if (std::string(val) != "bf16" && std::string(val) != "fp32") throw std::invalid_argument("--dec-wire fp32|bf16");
+      g_q38_dec_wire_bf16 = std::string(val) == "bf16";
+    } else if (a == "--dec-moe-wire") {
+      if (std::string(val) != "bf16" && std::string(val) != "fp32") throw std::invalid_argument("--dec-moe-wire fp32|bf16");
+      g_q38_dec_moe_wire_bf16 = std::string(val) == "bf16";
+    }
     else if (a == "--dec-moe-a8") g_dec_moe_a8 = v != 0 ? 1 : 0;
     else if (a == "--kv-lend") g_kv_lend = std::atoi(val) != 0;
     else if (a == "--kv-lend-keep") g_kv_lend_keep = std::atoll(val);

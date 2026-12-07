@@ -1245,7 +1245,25 @@ void DFlash::set_wire_bf16(bool on) {
   for (size_t c = 0; c < cards_.size(); ++c) fab_.compute(c).wait();  // no recorded pass in flight
   graphs_.clear();
   wire_bf16_ = on;
-  for (auto &cd : cards_) cd.wire.bf16 = on;
+  const size_t C = cards_.size();
+  const int H = cfg_.hidden;
+  const bool need_stage = on && C == k::kWireCardsMax && !fab_.host_staged();
+  for (size_t c = 0; c < C; ++c) {
+    Card &cd = cards_[c];
+    cd.wire.bf16 = on;
+    if (C == k::kWireCardsMax) {
+      cd.own_wire.bf16 = on;
+      if (need_stage && !cd.own_wire.copy.stage) {
+        const size_t bytes = static_cast<size_t>(k::kPairRows) * static_cast<size_t>(H) * sizeof(bf16);
+        auto *st = static_cast<bf16 *>(fab_.alloc(c, bytes));
+        cd.mem.push_back(st);
+        bytes_[c] += bytes;
+        fab_.compute(c).memset(st, 0, bytes).wait();
+        cd.own_wire.copy.stage = st;
+      }
+    }
+    if (cd.fl_wire.inbox) cd.fl_wire.bf16 = on;
+  }
 }
 
 uint32_t DFlash::wire_error() {

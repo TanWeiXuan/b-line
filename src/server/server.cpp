@@ -2238,20 +2238,29 @@ struct Server::Impl final : core::EventSink {
       else
         ch.text_chars += code_points(ch.echo_text);
     }
+    int n_emit = ev.n;
+    int n_text = ev.n - (ev.stop_token ? 1 : 0);
+    // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
+    // completes the pattern ends the choice at the triggering token (post-trigger tokens in a multi-token speculative
+    // event are dropped from text, usage, logprobs, and stop matching, and the engine request is cancelled).
+    bool repeated = false;
+    if (ch.rep.on() && !final_event) {
+      for (int i = 0; i < n_text; ++i)
+        if (ch.rep.feed(ev.tokens[i])) {
+          repeated = true;
+          n_emit = n_text = i + 1;
+          break;
+        }
+    }
     if (g.top_n >= 0)
-      for (int i = 0; i < ev.n && static_cast<size_t>(i) < ev.logprobs.size(); ++i) {
+      for (int i = 0; i < n_emit && static_cast<size_t>(i) < ev.logprobs.size(); ++i) {
         if (g.chat) add_chat_lp(ch, ev.tokens[i], ev.logprobs[static_cast<size_t>(i)]);
         else add_completion_lp(ch, ev.tokens[i], &ev.logprobs[static_cast<size_t>(i)]);
       }
 
-    ch.completion_tokens += ev.n;
-    // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
-    // completes the pattern ends the choice like a stop string (its tokens are kept, the engine request is cancelled)
-    bool repeated = false;
-    if (ch.rep.on() && !final_event)
-      for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0) && !repeated; ++i) repeated = ch.rep.feed(ev.tokens[i]);
+    ch.completion_tokens += n_emit;
     std::string piece;
-    for (int i = 0; i < ev.n - (ev.stop_token ? 1 : 0); ++i) ch.detok.push(ev.tokens[i]);
+    for (int i = 0; i < n_text; ++i) ch.detok.push(ev.tokens[i]);
     if (final_event || repeated) ch.detok.flush(piece);
     else ch.detok.take(piece);
 

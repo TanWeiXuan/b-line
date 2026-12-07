@@ -5803,6 +5803,69 @@ void test_prefill_fit() {
          "prefill fit: a call 20x over its prediction does not change the parts of the prompts after it (parts per ~100-row prompt: " + list + ")");
 }
 
+void test_repetition_multitoken(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const int32_t tok_a = tok.encode("a").at(0);
+  const int32_t tok_x = tok.encode("X").at(0);
+  const int32_t tok_y = tok.encode("Y").at(0);
+  // Multi-token speculative event: [a, a, X, Y] where repetition (max=1, min=1, count=2) hits at index 1.
+  // X and Y must NOT leak into content, completion_tokens, logprobs, or match stop=["X"].
+  struct MultiTokEngine final : core::Engine {
+    core::ModelInfo info;
+    std::vector<int32_t> batch;
+    core::EventSink *sink = nullptr;
+    std::atomic<int> cancels{0};
+    void start(core::EventSink *s) override { sink = s; }
+    void stop() override {}
+    void submit(uint64_t id, std::vector<int32_t>, const core::SamplingParams &p) override {
+      core::Event ev;
+      ev.id = id;
+      ev.n = static_cast<int>(batch.size());
+      for (int i = 0; i < ev.n; ++i) {
+        ev.tokens[i] = batch[static_cast<size_t>(i)];
+        if (p.logprobs >= 0) ev.logprobs.push_back({-0.1f * (i + 1), 0, {}});
+      }
+      ev.finish = core::Finish::none;
+      if (sink) sink->on_events(&ev, 1);
+    }
+    void cancel(uint64_t) override { ++cancels; }
+    core::Stats stats() const override { return {}; }
+    const core::ModelInfo &model() const override { return info; }
+  };
+  MultiTokEngine eng;
+  eng.info.name = "test-model";
+  eng.info.max_model_len = 8192;
+  eng.batch = {tok_a, tok_a, tok_x, tok_y};
+  Running r;
+  start_server(r, eng, tok, chat.get(), 0, {}, 0, nullptr, 0, nullptr, [&](xenithium::server::Config &cfg) {
+    std::string rerr;
+    xenithium::server::parse_repetition_spec("max=1,min=1,count=2", cfg.repetition, rerr);
+  });
+  int st = 0;
+  const auto v = post(
+      r.base + "/v1/chat/completions",
+      R"({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false},"stop":["X"],"logprobs":true,"max_tokens":16})",
+      &st);
+  const json::Value *ch0 = v.get_array("choices") && !v.get_array("choices")->arr.empty() ? &v.get_array("choices")->arr[0] : nullptr;
+  const std::string fin = ch0 && ch0->get_string("finish_reason") ? *ch0->get_string("finish_reason") : "";
+  const std::string content = ch0 && ch0->get_object("message") && ch0->get_object("message")->get_string("content")
+                                  ? *ch0->get_object("message")->get_string("content")
+                                  : "";
+  const int comp_toks = v.get_object("usage") && v.get_object("usage")->get("completion_tokens")
+                            ? static_cast<int>(v.get_object("usage")->get("completion_tokens")->num)
+                            : -1;
+  const size_t lp_n = ch0 && ch0->get_object("logprobs") && ch0->get_object("logprobs")->get_array("content")
+                          ? ch0->get_object("logprobs")->get_array("content")->arr.size()
+                          : 999;
+  expect(st == 200 && fin == "repetition" && content == "aa" && comp_toks == 2 && lp_n == 2 && eng.cancels.load() == 1,
+         "server: multi-token repetition stop truncates at trigger index without leaking tokens or stop-string hijack (st=" +
+             std::to_string(st) + " fin=" + fin + " content=" + content + " toks=" + std::to_string(comp_toks) +
+             " lps=" + std::to_string(lp_n) + ")");
+}
+
 int main() {
   const std::string dir = write_tokenizer_dir();
   test_env_flags();
@@ -5830,6 +5893,7 @@ int main() {
   test_prefix_mark(dir);
   test_context_error(dir);
   test_reasoning_wiring(dir);
+  test_repetition_multitoken(dir);
   test_images(dir);
   test_responses(dir);
   test_responses_tools(dir);

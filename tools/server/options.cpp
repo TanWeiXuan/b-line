@@ -357,6 +357,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--drafter-tree-wide", "N", i32(o.drafter_tree_wide)},
       {"--drafter-mtp-from", "N", i32(o.drafter_mtp_from)},
       {"--drafter-int4", "0|1", i32(o.drafter_int4)},
+      {"--q38-drafter-int4", "0|1", i32(o.q38_drafter_int4)},
       {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
       {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
@@ -443,6 +444,7 @@ int validate(const serve::Options &o) {
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
     return bad("--drafter-defer takes 0 or 8..512 rows, --drafter-cut a probability in [0, 1), --drafter-mtp-from 0..64 sequences, --drafter-tree 0..7 nodes, --drafter-tree-seqs 1..8 sequences, --drafter-wide 0..15 accepted drafts, --drafter-tree-wide 1..15 nodes");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
   if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
   if (o.w4_mse != 0 && o.w4_mse != 1) return bad("--w4-mse takes 0 or 1");
@@ -625,6 +627,8 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_DECODE_WIRE"); v && v[0] != '\0') o.decode_wire = v;
     if (!given("--decode-moe-wire"))
       if (const char *v = std::getenv("XEN_DECODE_MOE_WIRE"); v && v[0] != '\0') o.decode_moe_wire = v;
+    if (!given("--q38-drafter-int4"))
+      if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
     if (!given("--prefix-live"))
       if (const char *v = std::getenv("XEN_PREFIX_LIVE"); v && v[0] != '\0') o.prefix_live = bit(v);
     if (!given("--prefill-graphs"))

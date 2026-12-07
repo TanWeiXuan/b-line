@@ -143,6 +143,9 @@ struct Options {
   // The block drafter's q, o, gate | up and down matrices as int4 (round-to-nearest per 128-k group
   // at load) on the W4A16 decode GEMMs, 0 = int8 per row. Drafts only (the output is the same); arch flint keeps int8.
   int drafter_int4 = 1;
+  // qwen38 DFlash2 opt-in 4-bit drafter weights (0 = int8 default unchanged, 1 = int4 g128 RTN + fused w4a16 swiglu;
+  // --q38-drafter-int4 / XEN_Q38_DRAFTER_INT4). Separate from drafter_int4 (1) so qwen38's default stays unchanged.
+  int q38_drafter_int4 = 0;
   int adaptive_depth = 1;
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)

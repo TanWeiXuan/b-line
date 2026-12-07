@@ -126,6 +126,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
     mo.dflash_feat_shift = o.drafter_feat_shift;
     mo.dflash_feat_tap = o.drafter_feat_tap;
+    mo.dflash_dense_bytes = o.q38_drafter_int4 != 0 ? 4 : 1;  // opt-in int4 g128 RTN + fused w4a16 swiglu (default int8)
   }
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
@@ -160,7 +161,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
 // per card are fitted to loads.
 std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
   constexpr double G = 1073741824.0, kMtpGiB = 0.42;
-  constexpr double kDFlashGiB = 0.37;  // the DFlash drafter (no KV pages in the pool)
+  constexpr double kDFlashGiB = 0.37, kDFlashInt4GiB = 0.22;  // the DFlash drafter (no KV pages in the pool)
   const int chunk_rows = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   serve::Options oo = o;
   oo.hot_rank.clear();  // the ranking does not move the counts
@@ -216,7 +217,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   for (const auto &r : b.rows)
     if (r.name.rfind("KV cache", 0) != 0) m.weights_gib += r.resident_bytes / G;
   if (!mo.mtp_dir.empty()) m.weights_gib += kMtpGiB;
-  if (!mo.dflash_dir.empty()) m.weights_gib += kDFlashGiB;
+  if (!mo.dflash_dir.empty()) m.weights_gib += mo.dflash_dense_bytes == 4 ? kDFlashInt4GiB : kDFlashGiB;
   m.scratch_gib = kRuntimeGiB + o.reserve_gib + vision_plan(o, cfg).max_gib();
   if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     m.scratch_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
@@ -269,7 +270,8 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s; hot experts %lld of %lld (%s); graphs %s%s%s\n",
                  ls.total_s, m.cards() == 1 ? ("TP1 on card " + std::to_string(o_.card)).c_str() : m.cards() == 4 ? "TP4" : "TP2", m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), static_cast<long long>(ls.hot[0]),
                  static_cast<long long>(ls.hot[0] + ls.cold[0]), m.cards() == 1 ? "whole on the card" : m.cards() == 4 ? "each split over the four cards" : "each split over both cards", o_.graphs ? "on" : "off",
-                 m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) + ")" +
+                 m.has_dflash()  ? ("; DFlash 2 drafter " + o_.drafter_model + " (block " + std::to_string(model_->dflash()->config().block) +
+                                     (mo.dflash_dense_bytes == 4 ? ", int4 matrices" : "") + ")" +
                                      (m.dual_drafters() ? " + the MTP layer for steps of " + std::to_string(m.mtp_from()) + "+ sequences" : std::string())).c_str()
                  : m.has_drafter() ? ("; MTP drafter (depth " + std::to_string(o_.mtp_depth) + ")").c_str()
                                    : "",

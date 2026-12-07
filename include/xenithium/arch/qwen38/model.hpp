@@ -936,8 +936,8 @@ class Model {
   static constexpr bool seg_key_tree(int key) { return (key & 4) != 0; }
   static constexpr bool seg_key_replay(int key) { return (key & 8) != 0; }
   void submit_step(int rows, int seg_key, int bound);
-  // A decode step's rows by owner (model.cpp, "a decode step's rows by owner")
-  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= kDecOwnerMinRows; }
+  // A decode step's rows by owner (model.cpp, "a decode step's rows by owner"; XEN_DEC_OWNER_MIN_ROWS overrides kDecOwnerMinRows)
+  bool dec_by_owner(int rows) const { return nc_ == kMaxCards && rows >= dec_owner_min_rows_; }
   void dec_owner_init();  // the owner sums' and the shared buffers' mailboxes (four cards)
   struct DecMixer;        // one mixer of a step on one card: the block it combines, its weights, its output
   kernels::HcEvents dec_mixer(int c, int rows, const DecMixer &m);  // .up = the card's last launch of it
@@ -1299,6 +1299,8 @@ class Model {
   static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
   static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
   bool dsprof_ = false;
+  int dec_owner_min_rows_ = kDecOwnerMinRows;  // XEN_DEC_OWNER_MIN_ROWS (default 6 = kDecOwnerMinRows)
+  bool skip_final_res_share_ = false;          // XEN_DEC_SKIP_FINAL_RES_SHARE=1 (no MTP: skip unused 4-stream residual share at dec_final_mix)
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)

@@ -1147,6 +1147,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   setup_moe_cpu(opt);
   lend_setup(opt, so.rank);
   exchange_setup(opt, so.rank);
+  dec_owner_min_rows_ = parse_dec_owner_min_rows(std::getenv("XEN_DEC_OWNER_MIN_ROWS"));
+  if (dec_owner_min_rows_ != kDecOwnerMinRows) {
+    if (nc_ == kMaxCards)
+      std::fprintf(stderr, "qwen38: XEN_DEC_OWNER_MIN_ROWS=%d (TP4 rows-by-owner threshold; default %d)\n", dec_owner_min_rows_, kDecOwnerMinRows);
+    else
+      std::fprintf(stderr, "qwen38: XEN_DEC_OWNER_MIN_ROWS=%d set (TP4 only; ignored on TP%d)\n", dec_owner_min_rows_, nc_);
+  }
+  {
+    const bool want_skip = parse_dec_flag("XEN_DEC_SKIP_FINAL_RES_SHARE", std::getenv("XEN_DEC_SKIP_FINAL_RES_SHARE"));
+    skip_final_res_share_ = should_skip_final_res_share(want_skip, mtp_ != nullptr) && nc_ == kMaxCards;
+    if (want_skip) {
+      if (skip_final_res_share_)
+        std::fprintf(stderr, "qwen38: XEN_DEC_SKIP_FINAL_RES_SHARE=1 on (skipping unused 4-stream residual share at dec_final_mix)\n");
+      else
+        std::fprintf(stderr, "qwen38: XEN_DEC_SKIP_FINAL_RES_SHARE=1 ignored (%s)\n", mtp_ ? "MTP drafter reads final residual" : "TP4 only");
+    }
+  }
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
@@ -1955,6 +1972,7 @@ namespace {
 // The residual streams' mailbox carries two messages a step: before the PLE block and after the final mixer.
 constexpr int kDecResParityPle = 0, kDecResParityEnd = 1;
 static_assert(kDecOwnerMinRows >= k::kOwnerMinRows, "a step by owner needs a row for every card");
+static_assert(kDecOwnerMinRows == kDefaultDecOwnerMinRows, "decode_tuning.hpp default matches kDecOwnerMinRows");
 // `share` with its copy path's buffers named (card d's is buf_of(d)): a share by copies writes into every card's buffer.
 template <class BufOf>
 k::OwnerShare share_into(k::OwnerShare share, int cards, BufOf buf_of) {
@@ -2185,7 +2203,8 @@ void Model::dec_final_mix(int rows) {
     const Card &K = *cards_[static_cast<size_t>(c)];
     const int cur = head_->state(c).cur;  // every card's final mixer is submitted: the same residual buffer on all
     k::owner_share(q, rows, cfg_.hidden, head_->card(c).out, share_into(K.own.out, nc_, [&](int d) { return head_->card(d).out; }), 0);
-    k::owner_share(q, rows, hs_.shape.width(), head_->residual(c), share_into(K.own.res, nc_, [&](int d) { return head_->state(d).res[cur]; }), kDecResParityEnd);
+    if (!skip_final_res_share_)
+      k::owner_share(q, rows, hs_.shape.width(), head_->residual(c), share_into(K.own.res, nc_, [&](int d) { return head_->state(d).res[cur]; }), kDecResParityEnd);
   }
 }
 
@@ -2868,6 +2887,8 @@ void Model::logprob_stats(int rows, const int32_t *targets, int top, std::vector
 }
 
 void Model::multi_hidden(int rows, std::vector<uint16_t> &out) {
+  if (skip_final_res_share_ && dec_by_owner(rows))
+    throw std::logic_error("qwen38 model: multi_hidden unavailable with XEN_DEC_SKIP_FINAL_RES_SHARE=1 on owner-row steps");
   out.resize(static_cast<size_t>(rows) * hs_.shape.width());
   fab_.compute(0).memcpy(out.data(), head_->residual(0), out.size() * 2).wait();
 }
@@ -2876,13 +2897,15 @@ bool Model::cards_agree() {
   const size_t nr = static_cast<size_t>(head_->rows()) * hs_.shape.width(), no = static_cast<size_t>(head_->rows()) * cfg_.hidden;
   std::vector<uint16_t> r[kMaxCards], o[kMaxCards];
   for (int c = 0; c < nc_; ++c) {
-    r[c].resize(nr);
+    if (!skip_final_res_share_) {
+      r[c].resize(nr);
+      fab_.compute(c).memcpy(r[c].data(), head_->residual(c), nr * 2);
+    }
     o[c].resize(no);
-    fab_.compute(c).memcpy(r[c].data(), head_->residual(c), nr * 2);
     fab_.compute(c).memcpy(o[c].data(), head_->card(c).out, no * 2).wait();
   }
   bool same = true;  // TP1: one copy
-  for (int c = 1; c < nc_; ++c) same &= r[c] == r[0] && o[c] == o[0];
+  for (int c = 1; c < nc_; ++c) same &= (skip_final_res_share_ || r[c] == r[0]) && o[c] == o[0];
   return same;
 }
 

@@ -93,7 +93,7 @@ if [[ -n "${XEN_SPIN_BACKOFF:-}" ]]; then
   fi
   unset _sb
 fi
-for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY XEN_VERIFY_FETCH XEN_STEP_TIMERS XEN_PLE_MLOCK XEN_QWEN38_PF_FUSED_OWNER XEN_MOE_WIRE_BF16 XEN_DFLASH_WIRE_BF16; do
+for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY XEN_VERIFY_FETCH XEN_STEP_TIMERS XEN_PLE_MLOCK XEN_QWEN38_PF_FUSED_OWNER XEN_MOE_WIRE_BF16 XEN_DFLASH_WIRE_BF16 XEN_DEC_SKIP_FINAL_RES_SHARE; do
   case "${!_k:-}" in
     ""|0|1) ;;
     *) echo "start-server: ${_k}=${!_k}: use 0 (the default, also when empty) or 1" >&2; exit 1 ;;
@@ -135,6 +135,14 @@ for _k in XEN_DECODE_WIRE XEN_DECODE_MOE_WIRE; do
   esac
 done
 unset _k
+if [[ -n "${XEN_DEC_OWNER_MIN_ROWS:-}" ]]; then
+  _om="${XEN_DEC_OWNER_MIN_ROWS#"${XEN_DEC_OWNER_MIN_ROWS%%[!0]*}"}"
+  if ! [[ "${XEN_DEC_OWNER_MIN_ROWS}" =~ ^[0-9]+$ ]] || (( ${#_om} > 3 )) || (( ${_om:-0} < 4 )) || (( ${_om:-0} > 129 )); then
+    echo "start-server: XEN_DEC_OWNER_MIN_ROWS=${XEN_DEC_OWNER_MIN_ROWS}: integer rows in 4..129" >&2
+    exit 1
+  fi
+  unset _om
+fi
 # The launcher's models folder (the m list scans it); the server itself never reads it (empty = the project's models/).
 XEN_MODELS_DIR=${XEN_MODELS_DIR:-}
 XEN_HOST=${XEN_HOST:-0.0.0.0}

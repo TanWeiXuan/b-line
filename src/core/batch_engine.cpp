@@ -2791,18 +2791,6 @@ void BatchEngine::loop() {
               }
               const Req &q = *active_[k];
               const int nq = call_rows(q, false);
-              if (gcap) {
-                if (fused_pred) {
-                  sum_rows += nq;
-                  gms = gfit.first + fused_row_scale * gfit.second * static_cast<double>(sum_rows);
-                } else {
-                  gms += gfit.first + gfit.second * nq;
-                }
-                if (gms > cfg_.pf_group_ms) {
-                  hit_cap = true;
-                  break;
-                }
-              }
               const int at = (total + pad - 1) / pad * pad;
               if (at + nq > cap) {
                 hit_cap = true;
@@ -2811,6 +2799,17 @@ void BatchEngine::loop() {
               if (!whole(q, nq)) {
                 unmergeable_waiting = true;
                 continue;
+              }
+              if (gcap) {
+                const int64_t next_rows = sum_rows + nq;
+                const double next_gms = fused_pred ? (gfit.first + fused_row_scale * gfit.second * static_cast<double>(next_rows))
+                                                   : (gms + gfit.first + gfit.second * nq);
+                if (next_gms > cfg_.pf_group_ms) {
+                  hit_cap = true;
+                  break;
+                }
+                sum_rows = next_rows;
+                gms = next_gms;
               }
               grp.push_back({k, nq});
               total = at + nq;

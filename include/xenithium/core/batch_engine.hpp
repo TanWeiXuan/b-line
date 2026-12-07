@@ -657,12 +657,13 @@ class BatchEngine final : public Engine {
   Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false);
   // ---- the thinking budget (BatchConfig::thinking_budget) ----
   // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
-  // nothing to inject, so every request runs as if the budget were 0.
-  bool think_on() const { return cfg_.thinking_budget > 0 && (cfg_.thinking_end >= 0 || !cfg_.thinking_close.empty()); }
-  // The request's reasoning block is still the engine's to close (a thinking request, the feature on, no close armed,
-  // no constraint that would have to swallow the injected tokens).
+  // nothing to inject, so every request runs as if the budget were off.
+  bool think_on() const { return cfg_.thinking_end >= 0 || !cfg_.thinking_close.empty(); }
+  // The request's reasoning block is still the engine's to close (a thinking request, the feature on, no close armed;
+  // a structured-output constraint closes with bare thinking_end only, so it needs thinking_end >= 0).
   bool think_open(const Req &r) const {
-    return think_on() && r.params.reasoning_open && r.think_left >= 0 && r.think_force.empty() && !r.constraint;
+    return think_on() && r.params.reasoning_open && r.think_left >= 0 && r.think_force.empty() &&
+           (!r.constraint || cfg_.thinking_end >= 0);
   }
   // The close is armed: its tokens go out one per step in place of the model's picks.
   bool think_pending(const Req &r) const { return !r.think_force.empty(); }

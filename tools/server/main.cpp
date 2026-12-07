@@ -200,14 +200,11 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.verify_fetch = xenithium::util::env_flag("XEN_VERIFY_FETCH");  // env only, off by default
   bc.step_timers = xenithium::util::env_flag("XEN_STEP_TIMERS");
   core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
-  // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): the closing string is encoded once here, with the
-  // checkpoint's own tokenizer, so the engine injects tokens the model was trained on. Without either the closing
-  // string's tokens or the block's own end token there is nothing to inject, and the engine leaves every request alone.
+  // The thinking budget (--thinking-budget / XEN_THINKING_BUDGET): encode the closing tokens unconditionally at boot so
+  // per-request thinking_token_budget works even when the server-wide default budget is 0 (off).
   bc.thinking_budget = o.thinking_budget;
-  if (o.thinking_budget > 0) {
-    bc.thinking_close = tok.encode(o.thinking_end_str);
-    bc.thinking_end = tok.token_id("</think>");
-  }
+  bc.thinking_close = tok.encode(o.thinking_end_str);
+  bc.thinking_end = tok.token_id("</think>");
   return bc;
 }
 

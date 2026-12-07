@@ -62,8 +62,8 @@ struct SamplingParams {
   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
   int32_t prefix_mark = -1;
   // The generation prompt ends inside the model's reasoning block, so the request's first output token is a reasoning
-  // token (a chat whose template was rendered with thinking on; the server knows from its chat format). Only
-  // BatchConfig::thinking_budget > 0 acts on it: the engine then closes the block for the request (Stats::thinking_cuts).
+  // token (a chat whose template was rendered with thinking on; the server knows from its chat format). Acts when an
+  // effective thinking budget is set (BatchConfig::thinking_budget > 0 or per-request thinking_budget >= 0).
   bool reasoning_open = false;
   // c113x: this request's reasoning-token budget: -2 = the engine-wide BatchConfig::thinking_budget, -1 = no budget for it,
   // >= 0 = that many (the server sets it per request from the effort table / the request's own thinking_token_budget).

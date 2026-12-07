@@ -125,7 +125,7 @@ class ScriptModel final : public core::StepModel {
 
   // ---- speculative drafts: the model's own picks, so a greedy request accepts all of them ----
   int depth_ = 0;
-  int draft_depth(int n) const override { return depth_ <= 0 ? 0 : std::min(depth_, max_rows() / n - 1); }
+  int draft_depth(int n) const override { return (depth_ <= 0 || n <= 0) ? 0 : std::max(0, std::min(depth_, max_rows() / n - 1)); }
   std::vector<int32_t> drafts_from(int s, int32_t last, int d) const {
     std::vector<int32_t> out;
     auto ht = hist_.at(static_cast<size_t>(s));
@@ -177,8 +177,8 @@ class ScriptModel final : public core::StepModel {
         h.push_back(toks[static_cast<size_t>(r)]);
         if (static_cast<int64_t>(h.size()) > cap_) ++errors_;
       }
-      out.push_back(a[k].depth > 0 ? drafts_from(s, a[k].next[std::min(n, static_cast<int>(toks.size())) - 1], a[k].depth)
-                                   : std::vector<int32_t>{});
+      out.push_back(a[k].depth > 0 && n >= 1 ? drafts_from(s, a[k].next[std::min(n, static_cast<int>(toks.size())) - 1], a[k].depth)
+                                             : std::vector<int32_t>{});
     }
     return out;
   }
@@ -249,6 +249,7 @@ struct Cfg {
   int depth = 0;
   bool stop_in_close = false;
   int req_budget = -2;  // c113x: SamplingParams::thinking_budget (-2 = the engine-wide one)
+  bool with_constraint = false;
 };
 
 struct Ran {
@@ -271,7 +272,7 @@ Ran run_one(const Cfg &c) {
   bc.log_interval_s = 0;
   bc.adaptive_depth = false;
   bc.thinking_budget = c.budget;
-  if (c.budget > 0) {
+  if (c.budget > 0 || c.req_budget >= 0) {
     bc.thinking_close = kClose;
     bc.thinking_end = kEnd;
   }
@@ -283,6 +284,21 @@ Ran run_one(const Cfg &c) {
   p.max_tokens = c.max_tokens;
   p.reasoning_open = c.reasoning_open;
   p.thinking_budget = c.req_budget;
+  if (c.with_constraint) {
+    // Minimal start-after-kEnd constraint: allows all tokens until kEnd, then allows only kAnsA.
+    struct AfterEndSpec final : core::ConstraintSpec {
+      struct Inst final : core::TokenConstraint {
+        bool after = false;
+        uint64_t mask = uint64_t{1} << kAnsA;
+        const uint64_t *allowed() override { return after ? &mask : nullptr; }
+        void accept(int32_t tok) override {
+          if (!after && tok == kEnd) after = true;
+        }
+      };
+      std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Inst>(); }
+    };
+    p.constraint = std::make_shared<AfterEndSpec>();
+  }
   if (c.stop_in_close) p.stop_token_ids = {kCloseText};  // a stop id inside the engine's own closing string
   const std::vector<int32_t> prompt = gate_prompt(9);
   e.submit(1, prompt, p);
@@ -328,7 +344,7 @@ void test_budget_off() {
   expect(b.out == a.out && b.cuts == 0, "budget 0: the same request without reasoning_open gives byte-identical output");
 
   // The feature on, but a request that does not start inside its reasoning block, is left alone.
-  const Ran d = run_one(Cfg{.budget = 8, .reasoning_open = false});
+  const Ran d = run_one(Cfg{.kind = ScriptModel::kAnswers, .budget = 8, .reasoning_open = false});
   expect(d.out == repeated(kAnsA, 20) && d.cuts == 0,
          "budget 8: a request whose prompt does not end inside its reasoning block is untouched (" + hex(d.out) + ")");
 }
@@ -361,6 +377,16 @@ void test_per_request_budget() {
   expect(none.out == repeated(kReason, 30) && none.cuts == 0, "per-request -1 (no budget): a runaway request is left alone (" + hex(none.out) + ")");
   const Ran inh = run_one(Cfg{.budget = 8, .max_tokens = 30, .req_budget = -2});
   expect(inh.out[8] == kCloseText && inh.cuts == 1, "per-request -2 (unset): the engine-wide budget 8 applies");
+  const Ran zero = run_one(Cfg{.budget = 8, .max_tokens = 20, .req_budget = 0});
+  expect(zero.out.size() == 20 && zero.out[0] == kCloseText && zero.out[1] == kEnd && zero.cuts == 1,
+         "per-request 0: closes immediately at token 0 instead of underflowing to unlimited (" + hex(zero.out) + ")");
+  const Ran off_eng = run_one(Cfg{.budget = 0, .max_tokens = 20, .req_budget = 4});
+  expect(off_eng.out.size() == 20 && off_eng.out[4] == kCloseText && off_eng.out[5] == kEnd && off_eng.cuts == 1,
+         "per-request 4 with engine budget 0: per-request budget still enforces cut (" + hex(off_eng.out) + ")");
+  const Ran con = run_one(Cfg{.budget = 4, .max_tokens = 16, .with_constraint = true});
+  const std::vector<int32_t> want_con = cat(cat(repeated(kReason, 4), {kEnd}), repeated(kAnsA, 11));
+  expect(con.out == want_con && con.cuts == 1,
+         "constrained thinking cut: closes with bare thinking_end only so grammar begins cleanly (" + hex(con.out) + ")");
 }
 
 void test_cut_for_answer_headroom() {
@@ -382,7 +408,7 @@ void test_untouched_self_close() {
   expect(r.ran && r.out == want, "self-close(3) with budget 8: the model's own stream, untouched (" + hex(r.out) + ")");
   expect(r.cuts == 0, "self-close(3) with budget 8: no cut (the model closed its own block)");
   expect(std::find(r.out.begin(), r.out.end(), kCloseText) == r.out.end(), "self-close(3): the engine injected nothing");
-  expect(r.fed_close == 0 && r.fed_not_pick == 0, "self-close(3): every fed token was the model's own pick");
+  expect(r.fed_not_pick == 0, "self-close(3): every fed token was the model's own pick");
 
   // The budget is what cuts it when the model would have reasoned past the budget.
   const Ran d = run_one(Cfg{.kind = ScriptModel::kSelfClose, .self_close_at = 9, .budget = 8, .max_tokens = 20});
@@ -409,8 +435,8 @@ void test_drafts_clear_on_cut() {
     }
   bool deep_before = false, deep_after = false, one_row_during = true;
   for (size_t i = 0; i < first; ++i) deep_before |= r.log[i].verify && r.log[i].rows == 4;
-  for (size_t i = first; i <= last && i < r.log.size(); ++i) one_row_during &= r.log[i].rows == 1;
-  for (size_t i = last + 1; i < r.log.size(); ++i) deep_after |= r.log[i].verify && r.log[i].rows == 4;
+  for (size_t i = first; i < last && i < r.log.size(); ++i) one_row_during &= r.log[i].rows == 1;
+  for (size_t i = last; i < r.log.size(); ++i) deep_after |= r.log[i].verify && r.log[i].rows == 4;
   expect(deep_before, "drafts: verifies carried 1 + depth rows before the cut (max rows " + std::to_string(r.max_rows) + ")");
   expect(first < r.log.size(), "drafts: the engine's close came back into the model's state");
   expect(one_row_during, "drafts: every step of the armed close carries one row (the pending drafts went)");

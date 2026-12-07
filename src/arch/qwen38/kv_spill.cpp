@@ -302,14 +302,18 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
   r.mrope_d = mrope_unpack_d(m.aux[0]);
   r.gdn_par = static_cast<int>(m.aux[1]);
   if (in.read(&r.ple, sizeof r.ple) != sizeof r.ple) {
-    in.close();
+    (void)in.finish(&e);  // counts crc_failures and drops truncated snapshot record from catalog
     return false;
   }
   for (int c = 0; c < nc_; ++c) {
     const size_t n = snap_bytes(c);
     r.host[c] = try_alloc_host(fab_, std::max<size_t>(n, 4096));
-    if (!r.host[c] || in.read(r.host[c], n) != n) {
-      in.close();
+    if (!r.host[c]) {
+      in.close();  // host OOM: keep valid record on disk
+      return false;
+    }
+    if (in.read(r.host[c], n) != n) {
+      (void)in.finish(&e);  // counts crc_failures and drops truncated snapshot record from catalog
       return false;
     }
   }

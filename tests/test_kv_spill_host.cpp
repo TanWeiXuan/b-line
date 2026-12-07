@@ -450,10 +450,14 @@ void test_no_shared_memory(const std::string &dir) {
   const std::vector<uint8_t> b = make_payload(5, 4096);
   expect(s.save(meta_of(1, sp::KvSpill::kSnapshot, 0, 64), b.data(), b.size(), &err), "no /dev/shm: the store writes into the given directory");
   expect(regular(dir + "/1-1.bin"), "no /dev/shm: a record is a regular file in the given directory, not a mapping");
-  // Nested non-existent /dev/shm subdir is also refused (abspath walks ancestors).
-  expect(!shm.open(path + "/deep/nested", 1u << 30, &err), "no /dev/shm: nested non-existent path under /dev/shm is refused");
+  // Nested non-existent /dev/shm subdir is also refused for being under /dev/shm (abspath walks ancestors before mkdirs).
+  err.clear();
+  expect(!shm.open(path + "/deep/nested", 1u << 30, &err) && err.find("/dev/shm") != std::string::npos,
+         "no /dev/shm: nested non-existent path under /dev/shm is refused (" + err + ")");
   // Transient open failure (EACCES) must NOT erase or unlink a valid record.
-  if (::geteuid() != 0 && ::chmod((dir + "/1-1.bin").c_str(), 0000) == 0) {
+  if (::geteuid() == 0) {
+    std::printf("[SKIP] open EACCES test skipped when running as root\n");
+  } else if (::chmod((dir + "/1-1.bin").c_str(), 0000) == 0) {
     sp::KvSpill::In in;
     err.clear();
     const bool opened = in.open(s, 1, nullptr, &err);
@@ -477,6 +481,7 @@ void test_no_shared_memory(const std::string &dir) {
       }
       ::close(fd);
     }
+    s.close();
     sp::KvSpill s2;
     expect(s2.open(dir, 0, &err) && s2.has(1) && regular(dir + "/1-1.bin"),
            "sweep parse_name: stray 1-1.bin.bak does not alias or unlink 1-1.bin");

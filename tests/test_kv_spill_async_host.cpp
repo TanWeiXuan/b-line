@@ -1211,7 +1211,7 @@ void test_index_trim() {
   h.kv_key = 42;
   idx.set_max(8);
   idx.add(h);
-  expect(idx.holds(h.hist, 4, 0) && idx.holds(h.hist, 2, 0) && !idx.holds(h.hist, 5, 0) && !idx.holds(h.hist, 4, 1) && idx.holds(h.hist, 2),
+  expect(idx.holds(h.hist, 4, 0) && idx.holds(h.hist, 2, 0) && !idx.holds(h.hist, 5, 0) && !idx.holds(h.hist, 4, 1) && idx.holds(h.hist, 2, -1),
          "index: holds() covers pos <= e.pos in the same tier and separates distinct tiers");
 }
 

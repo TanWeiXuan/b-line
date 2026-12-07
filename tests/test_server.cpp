@@ -4407,10 +4407,12 @@ void test_reasoning_wiring(const std::string &tokdir) {
     int st2 = 0;
     const auto v = post(r2.base + "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":64}", &st2);
     const uint64_t cuts = be.stats().thinking_cuts;
-    const json::Value *msg = v.get_array("choices") && !v.get_array("choices")->arr.empty() ? v.get_array("choices")->arr[0].get_object("message") : nullptr;
+    const json::Value *choices = v.get_array("choices");
+    const json::Value *msg = choices && !choices->arr.empty() ? choices->arr[0].get_object("message") : nullptr;
     const std::string *content = msg ? msg->get_string("content") : nullptr;
-    expect(st2 == 200 && cuts == 1 && content && !content->empty(),
-           "server: the thinking budget cuts a chat request over HTTP and leaves non-empty content (cuts " + std::to_string(cuts) + ", status " + std::to_string(st2) + ")");
+    const std::string *reasoning = msg ? msg->get_string("reasoning") : nullptr;
+    expect(st2 == 200 && cuts == 1 && content && !content->empty() && reasoning && !reasoning->empty(),
+           "server: the thinking budget cuts a chat request over HTTP and leaves non-empty reasoning and content (cuts " + std::to_string(cuts) + ", status " + std::to_string(st2) + ")");
     r2.srv->stop();
     r2.th.join();
     be.stop();
@@ -5257,8 +5259,9 @@ void test_spill_engine() {
   expect(hot.st.prefix_hits > 0 && hot.st.spill_skipped_tokens == static_cast<uint64_t>(hot.cached2), "spill: prefix_hits and spill_skipped_tokens count the restored position");
   expect(hot.a2 == cold.a2 && hot.a1 == cold.a1 && hot.b == cold.b, "spill: every output == the engine without the tier");
   expect(hot.sp_drops >= 2, "spill: the consumed record's files were dropped (" + std::to_string(hot.sp_drops) + ")");
-  expect(hot.st.prefix_snapshots < 1000,
-         "spill: prefix_snapshots did not underflow after Tier-2 restore and eviction (" + std::to_string(hot.st.prefix_snapshots) + ")");
+  expect(hot.st.prefix_snapshots == cold.st.prefix_snapshots && hot.st.prefix_snapshots <= 8,
+         "spill: prefix_snapshots matches cold without underflow after Tier-2 restore and eviction (hot " +
+             std::to_string(hot.st.prefix_snapshots) + " vs cold " + std::to_string(cold.st.prefix_snapshots) + ")");
   expect(hot.errors == 0 && bad.errors == 0, "spill: no model misuse");
   // a KV image that did not commit: no index entry, no leaked snapshot record, a cold prefill
   expect(bad.sp_restores == 0 && bad.cached2 <= 0 && bad.a2 == cold.a2, "spill: a failed KV write resumes nothing and the output is the cold one");

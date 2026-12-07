@@ -326,6 +326,8 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
     close();
     return false;
   }
+  struct stat my_sb{};
+  const bool have_ino = ::fstat(fd_, &my_sb) == 0;
   if (::close(fd_) != 0) {
     fd_ = -1;
     if (err) *err = "close " + tmp_ + ": " + std::strerror(errno);
@@ -363,12 +365,16 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
     orphan = orphan || dropped;  // either way it does not enter the catalog, and the cap evicts nothing for it
     const auto prev = sp_->cat_.find(m_.key);
     if (orphan) {
-      // Only unlink final_ if no live catalog entry owns the same filename; never erase a newer commit of another kind.
-      if (prev == sp_->cat_.end() || prev->second.m.kind != m_.kind) {
-        gone.push_back(final_);
-      } else {
-        sp_->note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
-        sp_->cat_.erase(prev);
+      // Only erase/unlink final_ if final_ on disk is still the file this Out renamed into place (never clobber a
+      // newer commit of either another kind or the same kind that already replaced final_).
+      struct stat cur_sb{};
+      const bool mine_on_disk =
+          !have_ino || (::stat(final_.c_str(), &cur_sb) == 0 && cur_sb.st_dev == my_sb.st_dev && cur_sb.st_ino == my_sb.st_ino);
+      if (mine_on_disk) {
+        if (prev != sp_->cat_.end() && prev->second.m.kind == m_.kind) {
+          sp_->note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
+          sp_->cat_.erase(prev);
+        }
         gone.push_back(final_);
       }
     } else {
@@ -422,7 +428,7 @@ bool KvSpill::In::open(class KvSpill &s, uint64_t key, Meta *m, std::string *err
     const int en = errno;
     s.count(&Stats::misses);
     if (err) *err = "open " + path + ": " + std::strerror(en);
-    if (en == ENOENT) s.forget(key, nullptr);  // already gone; never unlink valid files on transient EMFILE/EACCES/EIO
+    if (en == ENOENT || en == ENOTDIR) s.forget(key, nullptr);  // already gone; never unlink valid files on transient EMFILE/EACCES/EIO
     return false;
   }
   unsigned char head[KvSpill::kHeaderBytes];

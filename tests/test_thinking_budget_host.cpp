@@ -504,6 +504,12 @@ void test_options() {
   xenithium::serve::Options win;
   expect(parse_line({"xenithium-server", "--model", "/tmp", "--thinking-budget", "12"}, win) == -1, "options: flag over env validates");
   expect(win.thinking_budget == 12, "options: --thinking-budget wins over XEN_THINKING_BUDGET");
+  xenithium::serve::Options win0;
+  expect(parse_line({"xenithium-server", "--model", "/tmp", "--thinking-budget", "0"}, win0) == -1 && win0.thinking_budget == 0,
+         "options: explicit --thinking-budget 0 wins over XEN_THINKING_BUDGET");
+  ::setenv("XEN_THINKING_BUDGET", "notanumber", 1);
+  xenithium::serve::Options bad_env;
+  expect(parse_line({"xenithium-server", "--model", "/tmp"}, bad_env) == 2, "options: invalid XEN_THINKING_BUDGET exits 2");
   ::unsetenv("XEN_THINKING_BUDGET");
 }
 

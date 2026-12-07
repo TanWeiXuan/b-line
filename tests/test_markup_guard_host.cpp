@@ -263,6 +263,14 @@ void options_checks() {
     xenithium::serve::Options o;
     expect(parse_line({"xenithium-server", "--model", "/tmp", "--markup-guard", "2"}, o) == 2, "options: --markup-guard 2 exits 2");
   }
+  {
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--markup-guard", "foo"}, o) == 2, "options: --markup-guard foo exits 2 (does not disable guard)");
+  }
+  {
+    xenithium::serve::Options o;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--markup-guard", "-1"}, o) == 2, "options: --markup-guard -1 exits 2");
+  }
 }
 
 }  // namespace

@@ -345,7 +345,11 @@ int server_main(int argc, char **argv) {
   if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
     std::ifstream kf(o.api_key_file);
     std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
-    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ' || key.back() == '\t')) key.pop_back();
+    auto is_ws = [](char ch) { return ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t'; };
+    size_t lead = 0;
+    while (lead < key.size() && is_ws(key[lead])) ++lead;
+    key.erase(0, lead);
+    while (!key.empty() && is_ws(key.back())) key.pop_back();
     if (key.empty()) {
       std::fprintf(stderr, "server: --api-key-file %s is missing or empty; refusing to start without the key\n", o.api_key_file.c_str());
       return 2;
@@ -361,12 +365,18 @@ int server_main(int argc, char **argv) {
   }
   if (!o.thinking_budget_table.empty()) {  // c113x: per-effort budgets (validated at option parsing)
     std::string terr;
-    xenithium::server::parse_thinking_table(o.thinking_budget_table, scfg.thinking, terr);
+    if (!xenithium::server::parse_thinking_table(o.thinking_budget_table, scfg.thinking, terr)) {
+      std::fprintf(stderr, "server: --thinking-budget-table: %s\n", terr.c_str());
+      return 2;
+    }
     std::fprintf(stderr, "server: thinking budget table on (%zu efforts, default %d)\n", scfg.thinking.by_effort.size(), scfg.thinking.def);
   }
   if (!o.repetition_detection.empty()) {  // c171: the default repetition stop of chat requests (validated at option parsing)
     std::string rerr;
-    xenithium::server::parse_repetition_spec(o.repetition_detection, scfg.repetition, rerr);
+    if (!xenithium::server::parse_repetition_spec(o.repetition_detection, scfg.repetition, rerr)) {
+      std::fprintf(stderr, "server: --repetition-detection: %s\n", rerr.c_str());
+      return 2;
+    }
     if (scfg.repetition.on)
       std::fprintf(stderr, "server: repetition stop on for chat requests without their own (pattern %d..%d tokens x %d)\n",
                    scfg.repetition.min_pattern, scfg.repetition.max_pattern, scfg.repetition.min_count);

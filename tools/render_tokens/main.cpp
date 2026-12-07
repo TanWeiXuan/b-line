@@ -68,7 +68,9 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "render-tokens: markup guard %s\n", flat ? "off (--flat)" : "on");
     std::string src;
     json::Value in;
-    if (!read_file(cases, src) || !json::parse(src, in, &err) || !in.is_array()) return std::fprintf(stderr, "cases: %s\n", err.c_str()), 2;
+    if (!read_file(cases, src)) return std::fprintf(stderr, "cases: cannot read %s\n", cases.c_str()), 2;
+    if (!json::parse(src, in, &err)) return std::fprintf(stderr, "cases: %s\n", err.c_str()), 2;
+    if (!in.is_array()) return std::fprintf(stderr, "cases: root JSON value must be an array\n"), 2;
     json::Value res = json::Value::array();
     for (const auto &c : in.arr) {
       json::Value o = json::Value::object();
@@ -117,6 +119,7 @@ int main(int argc, char **argv) {
     json::write(res, s);
     std::ofstream f(out, std::ios::binary);
     f << s << "\n";
+    if (!f || !f.flush()) return std::fprintf(stderr, "render-tokens: write %s failed\n", out.c_str()), 2;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "render-tokens: %s\n", e.what());
     return 2;

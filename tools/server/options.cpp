@@ -400,7 +400,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool) {
       {"--presence-penalty", "X", str(o.presence_penalty)},
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
       {"--repetition-detection", "SPEC", str(o.repetition_detection)},
-      {"--markup-guard", "0|1", i32(o.markup_guard)},
+      {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
       {"--warmup", "0|1", on(o.warmup)},
       {"--sample-threads", "N", i32(o.sample_threads)},
@@ -564,27 +564,41 @@ int parse(int argc, char **argv, serve::Options &o) {
       return 2;
     }
   }
+  const auto given = [&](std::string_view name) { return seen.count(name) != 0; };
+  const auto parse_env_int = [](const char *v) -> int {
+    char *end = nullptr;
+    errno = 0;
+    const long long x = std::strtoll(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || x < 0 || x > std::numeric_limits<int>::max()) return -1;
+    return static_cast<int>(x);
+  };
+  const auto parse_env_double = [](const char *v) -> double {
+    char *end = nullptr;
+    errno = 0;
+    const double x = std::strtod(v, &end);
+    if (errno != 0 || end == v || *end != '\0' || !std::isfinite(x) || x < 0.0) return -1.0;
+    return x;
+  };
   // The environment names the Tier-2 spill settings when the flags were not given (a unit file or container env that
   // carries the directory for every launch); --kv-spill-dir / --kv-spill-gib on the command line win over it.
-  if (o.kv_spill_dir.empty())
+  if (!given("--kv-spill-dir") && o.kv_spill_dir.empty())
     if (const char *v = util::env_value("XEN_KV_SPILL_DIR")) o.kv_spill_dir = v;
-  if (o.kv_spill_gib == 0)
-    if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = std::atof(v);
+  if (!given("--kv-spill-gib") && o.kv_spill_gib == 0)
+    if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = parse_env_double(v);
   // Burst admission (XEN_PREFILL_BURST_MIN) the same way; --prefill-burst-min wins.
-  if (o.pf_burst_min == 0)
-    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = std::atoi(v);
+  if (!given("--prefill-burst-min") && o.pf_burst_min == 0)
+    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = parse_env_int(v);
   // The same for the thinking budget (a launcher that sets it for every model on the host); --thinking-budget wins.
-  if (o.thinking_budget == 0)
-    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = std::atoi(v);
-  if (o.thinking_budget_table.empty())
+  if (!given("--thinking-budget") && o.thinking_budget == 0)
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = parse_env_int(v);
+  if (!given("--thinking-budget-table") && o.thinking_budget_table.empty())
     if (const char *v = util::env_value("XEN_THINKING_BUDGET_TABLE")) o.thinking_budget_table = v;
   // c171: the repetition stop the same way; --repetition-detection wins (also an explicit "off")
-  if (o.repetition_detection.empty())
+  if (!given("--repetition-detection") && o.repetition_detection.empty())
     if (const char *v = util::env_value("XEN_REPETITION_DETECTION")) o.repetition_detection = v;
   // q38-tap: the DFlash feature tap / shift the same way, so a staged build's knobs.env (XEN_* only) can carry them;
   // --drafter-feat-tap / --drafter-feat-shift on the command line win (also an explicit 0). Anything but 0 / 1 is refused.
   {
-    const auto given = [&](std::string_view name) { return seen.count(name) != 0; };
     const auto bit = [](const char *v) { return std::string_view(v) == "1" ? 1 : std::string_view(v) == "0" ? 0 : -1; };
     if (!given("--drafter-feat-tap"))
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
@@ -601,7 +615,7 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
     // q38-sec: the markup guard the same way (on unless --markup-guard 0 or XEN_MARKUP_GUARD=0; unset or empty = on).
     // Raw getenv: env_value() reads "0" as unset, and "0" is this switch's off.
-    if (o.markup_guard < 0) {
+    if (!given("--markup-guard")) {
       const char *v = std::getenv("XEN_MARKUP_GUARD");
       o.markup_guard = v == nullptr || v[0] == '\0' ? 1 : bit(v);
     }
@@ -644,7 +658,7 @@ int parse(int argc, char **argv, serve::Options &o) {
   if (!o.thinking_budget_table.empty()) {  // c113x: the table switches the feature on at its own default
     xenithium::server::ThinkingTable tt;
     std::string terr;
-    if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && o.thinking_budget == 0)
+    if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && !given("--thinking-budget") && o.thinking_budget == 0)
       o.thinking_budget = xenithium::server::thinking_table_engine_default(tt);
   }
   return validate(o);

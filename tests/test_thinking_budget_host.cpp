@@ -177,8 +177,9 @@ class ScriptModel final : public core::StepModel {
         h.push_back(toks[static_cast<size_t>(r)]);
         if (static_cast<int64_t>(h.size()) > cap_) ++errors_;
       }
-      out.push_back(a[k].depth > 0 && n >= 1 ? drafts_from(s, a[k].next[std::min(n, static_cast<int>(toks.size())) - 1], a[k].depth)
-                                             : std::vector<int32_t>{});
+      out.push_back(a[k].depth > 0 && n >= 1 && !toks.empty()
+                        ? drafts_from(s, a[k].next[std::min(n, static_cast<int>(toks.size())) - 1], a[k].depth)
+                        : std::vector<int32_t>{});
     }
     return out;
   }
@@ -288,6 +289,7 @@ Ran run_one(const Cfg &c) {
     // Minimal start-after-kEnd constraint: allows all tokens until kEnd, then allows only kAnsA.
     struct AfterEndSpec final : core::ConstraintSpec {
       struct Inst final : core::TokenConstraint {
+        static_assert(kAnsA < 64, "bitmask covers kAnsA");
         bool after = false;
         uint64_t mask = uint64_t{1} << kAnsA;
         const uint64_t *allowed() override { return after ? &mask : nullptr; }
@@ -378,10 +380,12 @@ void test_per_request_budget() {
   const Ran inh = run_one(Cfg{.budget = 8, .max_tokens = 30, .req_budget = -2});
   expect(inh.out[8] == kCloseText && inh.cuts == 1, "per-request -2 (unset): the engine-wide budget 8 applies");
   const Ran zero = run_one(Cfg{.budget = 8, .max_tokens = 20, .req_budget = 0});
-  expect(zero.out.size() == 20 && zero.out[0] == kCloseText && zero.out[1] == kEnd && zero.cuts == 1,
+  const std::vector<int32_t> want_zero = cat({kCloseText, kEnd}, repeated(kReason, 18));
+  expect(zero.out == want_zero && zero.cuts == 1,
          "per-request 0: closes immediately at token 0 instead of underflowing to unlimited (" + hex(zero.out) + ")");
   const Ran off_eng = run_one(Cfg{.budget = 0, .max_tokens = 20, .req_budget = 4});
-  expect(off_eng.out.size() == 20 && off_eng.out[4] == kCloseText && off_eng.out[5] == kEnd && off_eng.cuts == 1,
+  const std::vector<int32_t> want_off_eng = cat(cat(repeated(kReason, 4), {kCloseText, kEnd}), repeated(kReason, 14));
+  expect(off_eng.out == want_off_eng && off_eng.cuts == 1,
          "per-request 4 with engine budget 0: per-request budget still enforces cut (" + hex(off_eng.out) + ")");
   const Ran con = run_one(Cfg{.budget = 4, .max_tokens = 16, .with_constraint = true});
   const std::vector<int32_t> want_con = cat(cat(repeated(kReason, 4), {kEnd}), repeated(kAnsA, 11));
@@ -439,6 +443,7 @@ void test_drafts_clear_on_cut() {
   for (size_t i = last; i < r.log.size(); ++i) deep_after |= r.log[i].verify && r.log[i].rows == 4;
   expect(deep_before, "drafts: verifies carried 1 + depth rows before the cut (max rows " + std::to_string(r.max_rows) + ")");
   expect(first < r.log.size(), "drafts: the engine's close came back into the model's state");
+  expect(first < last, "drafts: the armed close spanned at least one step before drafts resumed");
   expect(one_row_during, "drafts: every step of the armed close carries one row (the pending drafts went)");
   expect(deep_after, "drafts: the drafts resume at full depth once the close is out");
 }
@@ -504,6 +509,7 @@ void test_options() {
   xenithium::serve::Options win;
   expect(parse_line({"xenithium-server", "--model", "/tmp", "--thinking-budget", "12"}, win) == -1, "options: flag over env validates");
   expect(win.thinking_budget == 12, "options: --thinking-budget wins over XEN_THINKING_BUDGET");
+  ::setenv("XEN_THINKING_BUDGET", "96", 1);
   xenithium::serve::Options win0;
   expect(parse_line({"xenithium-server", "--model", "/tmp", "--thinking-budget", "0"}, win0) == -1 && win0.thinking_budget == 0,
          "options: explicit --thinking-budget 0 wins over XEN_THINKING_BUDGET");

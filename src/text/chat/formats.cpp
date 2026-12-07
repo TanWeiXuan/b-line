@@ -60,6 +60,11 @@ class Marker {
         i += 2;
         continue;
       }
+      if (i + 1 == s.size() && ch == 0xEF) {
+        o += kRepl;  // trailing lone 0xEF lead byte cannot combine with following bytes
+        ++i;
+        continue;
+      }
       if (first_[ch]) {
         const std::string *hit = nullptr;
         for (const auto &t : *g_)

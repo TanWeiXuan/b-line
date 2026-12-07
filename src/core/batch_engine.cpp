@@ -364,6 +364,7 @@ bool BatchEngine::think_due(const Req &r) const {
 }
 
 void BatchEngine::think_cut(Req &r) {
+  if (r.constraint && cfg_.thinking_end < 0) return;  // defensive: constrained cut requires a valid thinking_end id
   r.think_left = -1;
   if (r.constraint) {
     // Structured-output constraint starts right after thinking_end (no prose / trailing whitespace injected into grammar).

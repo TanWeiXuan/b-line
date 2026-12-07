@@ -53,6 +53,23 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
 // ksplit: work-items per stream sharing the k calls (1, 2 or 4; 0 = the default).
 sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const hc_bf16 *xn,
                       hc_bf16 *out, int ksplit = 0);
+// hc_combine_norm_fast with a pending two-card or four-card decode mailbox sum (comm/wire.hpp PairWire, non-owner,
+// non-i8): one launch exchanges the cards' partials over the pair or quad wire (pair_reduce's exact fp32 or bf16 bits,
+// respecting spin_backoff and hybrid intra-RC hop1_inbox), writes them to `out`, and combines + norms the streams from
+// SLM. Saves the separate pair_reduce launch and the global VRAM round-trip of `out`.
+// TP2: hidden 2048 or 2560, rows 1..kPairNormMaxRowsTp2 (32). TP4: hidden 2560, rows 1..kPairNormMaxRowsTp4 (16).
+inline constexpr int kPairNormMaxRowsTp4 = 16;
+inline constexpr int kPairNormMaxRowsTp2 = 32;
+inline constexpr int hc_pair_norm_max_rows(int cards) { return cards == kWireCardsMax ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2; }
+struct HcPairSum {
+  const float *part = nullptr;     // [rows][hidden] this card's fp32 partial
+  const PairWire *wire = nullptr;  // plain two-card or four-card quad wire (fp32 or bf16, !i8, !owner.on())
+  int parity = 0;                  // wire parity (0 or 1)
+  hc_bf16 *out = nullptr;          // [rows][hidden] destination of the summed bf16 rows
+};
+bool hc_pair_norm_supported(const HcShape &s, const PairWire *wire);
+sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, hc_bf16 *res, const float *inj, int inj_ld,
+                                 int inj_col, const hc_bf16 *norm_w, hc_bf16 *xn);
 // hc_combine_norm_fast with a pending block whose rows are still a four-card owner sum (comm/wire.hpp QuadOwnerSum):
 // one launch waits for the other cards' partials, writes the sum's own rows (pair_split_finish's bits; its other readers
 // find them as before) and combines + norms those rows, the same bits as pair_split_finish + hc_combine_norm_fast on
@@ -96,13 +113,13 @@ struct HcEvents {
 // +] norm -> down(|inject) -> silu -> up -> gate mix -> out. Falls back to the unfused path
 // when the shape does not support the fast one.
 HcEvents hc_mixer(sycl::queue &q, const HcShape &s, int rows, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &scratch,
-                  hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0);
+                  hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0, const HcPairSum *pair = nullptr);
 // The same mixer on rows `own` of the state (res, the injection logits, the down output), of block and of out; the
 // scratch from its start. For a card that runs only the rows of a step it owns (comm/wire.hpp, rows by owner): each row
 // gets hc_mixer's bits. The down GEMM writes its whole row shape, so the state's buffers must hold
 // own.lo + row_shape(own.rows) rows, and the rows past own.hi it overwrites must be this card's to lose.
 HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &scratch,
-                     hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0);
+                     hc_bf16 *out, HcPath path = HcPath::three, int down_ksplit = 0, int up_ksplit = 0, const HcPairSum *pair = nullptr);
 // Standalone combine (no norm): a block that adds to the multi-stream state itself (PLE)
 // needs the pending combine materialised first. Writes res[cur ^ 1] and flips. Any row count
 // (decode: rows past `rows` up to 4 are carried over; prefill: exactly `rows`).

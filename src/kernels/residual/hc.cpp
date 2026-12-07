@@ -108,16 +108,18 @@ sycl::event hc_combine_at(sycl::queue &q, const HcShape &s, RowRange own, HcStat
 }
 
 HcEvents hc_mixer(sycl::queue &q, const HcShape &s, int rows, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &sc,
-                  hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit) {
-  return hc_mixer_at(q, s, RowRange{0, rows}, st, block, w, sc, out, path, down_ksplit, up_ksplit);
+                  hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit, const HcPairSum *pair) {
+  return hc_mixer_at(q, s, RowRange{0, rows}, st, block, w, sc, out, path, down_ksplit, up_ksplit, pair);
 }
 
 HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st, const hc_bf16 *block, const HcWeights &w, const HcScratch &sc,
-                     hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit) {
+                     hc_bf16 *out, HcPath path, int down_ksplit, int up_ksplit, const HcPairSum *pair) {
   if (w.down.k != s.width() || w.down.n < s.lowrank || w.up.n != s.width() || w.up.k != s.lowrank)
     throw std::invalid_argument("hc_mixer: weight shapes do not match the mixer");
   if (block && st.lora_ld < s.lowrank + s.streams) throw std::invalid_argument("hc_mixer: no injection logits pending for the combine");
   if (own.lo < 0 || own.rows() < 1) throw std::invalid_argument("hc_mixer: row range");
+  if (pair && (!block || block != pair->out || own.lo != 0 || path != HcPath::three || !hc_pair_norm_supported(s, pair->wire)))
+    throw std::invalid_argument("hc_mixer: a pending pair sum is the block of a whole-step fast mixer on the plain pair or quad wire");
   if (path != HcPath::unfused && !hc_fast_supported(s)) path = HcPath::unfused;
   HcEvents e;
   // The range's rows of the state, the block and out; the scratch from its start.
@@ -128,8 +130,9 @@ HcEvents hc_mixer_at(sycl::queue &q, const HcShape &s, RowRange own, HcState &st
   const float *inj = block ? st.lora[st.lcur] + r0 * st.lora_ld : nullptr;
   float *lora = st.lora[st.lcur ^ 1] + r0 * w.down.n;
   hc_bf16 *o = out + r0 * s.hidden;
-  e.norm = path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
-                                 : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
+  e.norm = pair ? hc_pair_combine_norm(q, s, rows, *pair, res, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
+                : path == HcPath::three ? hc_combine_norm_fast(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn)
+                                        : hc_combine_norm(q, s, rows, res, blk, inj, st.lora_ld, s.lowrank, w.norm, sc.xn);
   e.down = dense_gemm(q, rows, sc.xn, w.down, lora, down_ksplit);
   st.lcur ^= 1;
   st.lora_ld = w.down.n;

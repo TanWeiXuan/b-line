@@ -50,4 +50,10 @@ inline bool dec_by_owner_for(int cards, int rows, int min_rows) { return cards =
 // XEN_DEC_SKIP_FINAL_RES_SHARE: safe to skip final 4-stream residual owner_share only when MTP drafter is absent.
 inline bool should_skip_final_res_share(bool requested, bool has_mtp) { return requested && !has_mtp; }
 
+// XEN_HC_PAIR_NORM: max decode rows where fused pair/quad all-reduce + HC combine+norm runs (32 items/WG:
+// TP4 <= 16 rows = <= 512 HW threads keeps full co-residency with zero deadlock risk; TP2 <= 32 rows).
+inline constexpr int kPairNormMaxRowsTp4 = 16;
+inline constexpr int kPairNormMaxRowsTp2 = 32;
+inline constexpr int hc_pair_norm_max_rows(int cards) { return cards == 4 ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2; }
+
 }  // namespace xenithium::arch::qwen38

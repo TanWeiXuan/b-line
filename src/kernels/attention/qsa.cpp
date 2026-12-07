@@ -1383,6 +1383,7 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
   if (step.tree) decode_middle<true>(q, s, rows, w, c, rope, sw, sc, blk_bound, stride, step.every, e);
   else decode_middle<false>(q, s, rows, w, c, rope, sw, sc, blk_bound, stride, step.every, e);
   e.o = dense_gemm(q, rows, sc.attn, w.o, sc.partial, o_ks);
+  if (!out) { e.reduce = e.o; return e; }  // caller fuses the reduce (XEN_HC_PAIR_NORM)
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }

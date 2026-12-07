@@ -3,6 +3,7 @@
 // the transcendental functions are the hardware ones (exp, sqrt), so the results stay within
 // the mixer bound of the host reference rather than bit-equal to the SYCL path.
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
@@ -228,6 +229,125 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
         };
         norm_part<true, kSumNormPer>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H,
                                      kSumNormBlockBytes + static_cast<uint32_t>(st * kNormParts * sizeof(float)), p, H, eps, xn);
+      });
+}
+
+// ---- the combine + norm whose block is a pending two-card or four-card decode mailbox sum (hc_pair_combine_norm) ----
+// One work-group per row: kPairNormItems = kStreams x kNormParts (32) items. Each item exchanges its 64-column chunks of
+// the row (TP2: pair_exchange; TP4: mail::quad_sum / mail::quad_sum_bf16, matching pair_reduce bit-for-bit, respecting
+// spin_backoff and hybrid intra-RC hop1_inbox), writes them to `out` and to SLM, then after a barrier each (stream, part)
+// item runs norm_part<true, H / 8> reading the block straight from SLM (saves the separate pair_reduce launch and the
+// global VRAM round-trip of `out`).
+constexpr int kPairNormItems = kStreams * kNormParts;  // 32 items/WG
+constexpr int kPairCols = 64;
+
+template <bool B16>
+inline esimd::simd<float, kPairCols> pair_exchange(esimd::simd<float, kPairCols> acc, uint32_t *peer_slot, uint32_t *slot, uint64_t wait_cycles,
+                                                   uint32_t *error, uint32_t spin_backoff) SYCL_ESIMD_FUNCTION {
+  constexpr int W = B16 ? kPairCols / 2 : kPairCols;
+  const uint32_t nan_word = B16 ? mail::kNanPairWord : mail::kNanWord;
+  esimd::simd<float, kPairCols> mine_f = acc;
+  esimd::simd<uint32_t, W> mine;
+  if constexpr (B16) {
+    const esimd::simd<bf16, kPairCols> mb = acc;
+    mine_f = mb;
+    mine = mail::pack_bf16<kPairCols>(mb);
+  } else {
+    mine = acc.template bit_cast_view<uint32_t>();
+  }
+  mail::mail_send<W>(peer_slot, mine, kPairMailEmpty, nan_word);
+  esimd::simd<uint32_t, W> got = mail::mail_take<W>(slot, kPairMailEmpty, wait_cycles, error, nan_word, spin_backoff);
+  if constexpr (B16) return mine_f + esimd::simd<float, kPairCols>(mail::unpack_bf16<kPairCols>(got));
+  else return acc + got.template bit_cast_view<float>();
+}
+
+template <bool B16, int H>
+class HcPairNorm;
+template <bool B16, int H>
+class HcQuadNorm;
+
+// Explicit captures: 11 x 8 B + 4 x 4 B = 104 B (total zeInfo payload << 512 B).
+template <bool B16, int H>
+sycl::event pair_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, bf16 *res, const float *inj, int inj_ld, int inj_col,
+                      const bf16 *w, bf16 *xn) {
+  constexpr int S = kStreams, PER = H / kNormParts, kChunks = H / kPairCols;
+  constexpr uint32_t kBlockBytes = static_cast<uint32_t>(H * sizeof(bf16));
+  static_assert(H % kPairCols == 0 && PER % kNormChunk == 0, "whole chunks");
+  const float eps = s.eps;
+  const float *part = sum.part;
+  uint32_t *inbox = sum.wire->inbox, *peer = sum.wire->peer_inbox, *error = sum.wire->error;
+  const uint64_t wait_cycles = sum.wire->wait_cycles;
+  const uint32_t spin_backoff = sum.wire->spin_backoff;
+  const size_t at0 = static_cast<size_t>(sum.parity & 1) * kPairRows;
+  bf16 *out = sum.out;
+  return q.parallel_for<HcPairNorm<B16, H>>(
+      sycl::nd_range<1>(static_cast<size_t>(rows) * kPairNormItems, kPairNormItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kBlockBytes + kPairNormItems * sizeof(float)>();
+        const int row = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+        for (int j = lid; j < kChunks; j += kPairNormItems) {
+          const int c0 = j * kPairCols;
+          const size_t off = static_cast<size_t>(row) * H + static_cast<size_t>(c0);
+          esimd::simd<float, kPairCols> acc = esimd::block_load<float, kPairCols>(part + off);
+          const size_t at = (at0 + static_cast<size_t>(row)) * H + static_cast<size_t>(c0);
+          acc = pair_exchange<B16>(acc, peer + at, inbox + at, wait_cycles, error, spin_backoff);
+          const esimd::simd<bf16, kPairCols> o = acc;
+          o.copy_to(out + off);
+          esimd::slm_block_store<bf16, kPairCols>(static_cast<uint32_t>(c0 * sizeof(bf16)), o);
+        }
+        esimd::barrier();
+        const int st = lid / kNormParts, p = lid % kNormParts;
+        const size_t base = (static_cast<size_t>(row) * S + st) * H + static_cast<size_t>(p) * PER;
+        const float m = combine_scale(inj + static_cast<size_t>(row) * inj_ld, inj_col, st, S);
+        auto block_chunk = [&](int j) SYCL_ESIMD_FUNCTION {
+          const uint32_t a = static_cast<uint32_t>((p * PER + j * kNormChunk) * sizeof(bf16));
+          return esimd::simd<float, kNormChunk>(esimd::slm_block_load<bf16, kNormChunk>(a));
+        };
+        norm_part<true, PER>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H,
+                             kBlockBytes + static_cast<uint32_t>(st * kNormParts * sizeof(float)), p, H, eps, xn);
+      });
+}
+
+// Explicit captures: 9 x 8 B + QuadPeers (32 B) + 4 x 4 B = 120 B (smaller than HcSumNorm; total zeInfo payload << 512 B).
+template <bool B16, int H>
+sycl::event quad_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, bf16 *res, const float *inj, int inj_ld, int inj_col,
+                      const bf16 *w, bf16 *xn) {
+  constexpr int S = kStreams, PER = H / kNormParts, kChunks = H / kPairCols;
+  constexpr uint32_t kBlockBytes = static_cast<uint32_t>(H * sizeof(bf16));
+  constexpr size_t kHopWords = 2ull * kPairRows * static_cast<size_t>(H);
+  static_assert(H % kPairCols == 0 && PER % kNormChunk == 0, "whole chunks");
+  const float eps = s.eps;
+  const float *part = sum.part;
+  const mail::QuadPeers qp = mail::quad_peers(sum.wire->quad);
+  uint32_t *error = sum.wire->error;
+  const uint64_t wait_cycles = sum.wire->wait_cycles;
+  const uint32_t spin_backoff = sum.wire->spin_backoff;
+  const size_t at0 = static_cast<size_t>(sum.parity & 1) * kPairRows;
+  bf16 *out = sum.out;
+  return q.parallel_for<HcQuadNorm<B16, H>>(
+      sycl::nd_range<1>(static_cast<size_t>(rows) * kPairNormItems, kPairNormItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kBlockBytes + kPairNormItems * sizeof(float)>();
+        const int row = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+        for (int j = lid; j < kChunks; j += kPairNormItems) {
+          const int c0 = j * kPairCols;
+          const size_t off = static_cast<size_t>(row) * H + static_cast<size_t>(c0);
+          esimd::simd<float, kPairCols> acc = esimd::block_load<float, kPairCols>(part + off);
+          const size_t at = (at0 + static_cast<size_t>(row)) * H + static_cast<size_t>(c0);
+          if constexpr (B16) acc = mail::quad_sum_bf16<kPairCols>(acc, qp, at, kHopWords, kPairMailEmpty, wait_cycles, error, spin_backoff);
+          else acc = mail::quad_sum<kPairCols>(acc, qp, at, kHopWords, kPairMailEmpty, wait_cycles, error, spin_backoff);
+          const esimd::simd<bf16, kPairCols> o = acc;
+          o.copy_to(out + off);
+          esimd::slm_block_store<bf16, kPairCols>(static_cast<uint32_t>(c0 * sizeof(bf16)), o);
+        }
+        esimd::barrier();
+        const int st = lid / kNormParts, p = lid % kNormParts;
+        const size_t base = (static_cast<size_t>(row) * S + st) * H + static_cast<size_t>(p) * PER;
+        const float m = combine_scale(inj + static_cast<size_t>(row) * inj_ld, inj_col, st, S);
+        auto block_chunk = [&](int j) SYCL_ESIMD_FUNCTION {
+          const uint32_t a = static_cast<uint32_t>((p * PER + j * kNormChunk) * sizeof(bf16));
+          return esimd::simd<float, kNormChunk>(esimd::slm_block_load<bf16, kNormChunk>(a));
+        };
+        norm_part<true, PER>(res, base, block_chunk, m, w + static_cast<size_t>(st) * H,
+                             kBlockBytes + static_cast<uint32_t>(st * kNormParts * sizeof(float)), p, H, eps, xn);
       });
 }
 
@@ -534,8 +654,35 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
   if (s.hidden == 2560)  // 320 values per item in registers
     return block ? norm_reg<true, 320>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                  : norm_reg<false, 320>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
+  if (s.hidden == 2048)  // 256 values per item in registers (same arithmetic as norm_fast, bit-identical)
+    return block ? norm_reg<true, 256>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
+                 : norm_reg<false, 256>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
   return block ? norm_fast<true>(q, s, rows, res, block, inj, inj_ld, inj_col, norm_w, xn)
                : norm_fast<false>(q, s, rows, res, nullptr, nullptr, 0, 0, norm_w, xn);
+}
+
+bool hc_pair_norm_supported(const HcShape &s, const PairWire *wire) {
+  if (!hc_fast_supported(s) || s.streams != kStreams || !wire || !wire->error || wire->i8 || wire->owner.on()) return false;
+  if (wire->quad.on()) return wire->quad.complete() && s.hidden == 2560;
+  return wire->inbox != nullptr && wire->peer_inbox != nullptr && (s.hidden == 2048 || s.hidden == 2560);
+}
+
+sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, hc_bf16 *res, const float *inj, int inj_ld,
+                                 int inj_col, const hc_bf16 *norm_w, hc_bf16 *xn) {
+  if (!hc_pair_norm_supported(s, sum.wire))
+    throw std::invalid_argument("hc_pair_combine_norm: 4 streams of 2560 (TP2/TP4) or 2048 (TP2) on a plain pair or quad wire");
+  const int max_rows = sum.wire->quad.on() ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2;
+  if (rows < 1 || rows > max_rows || !sum.part || !sum.out || !inj || !res || !norm_w || !xn)
+    throw std::invalid_argument("hc_pair_combine_norm: rows 1.." + std::to_string(max_rows) +
+                                ", the sum's partial and rows, the injection logits, res, the norm weights and xn");
+  if (sum.wire->quad.on())
+    return sum.wire->bf16 ? quad_norm<true, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
+                          : quad_norm<false, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  if (s.hidden == 2560)
+    return sum.wire->bf16 ? pair_norm<true, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
+                          : pair_norm<false, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  return sum.wire->bf16 ? pair_norm<true, 2048>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
+                        : pair_norm<false, 2048>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
 }
 
 bool hc_sum_norm_supported(const HcShape &s) { return s.streams == kStreams && s.hidden == kSumNormHidden; }

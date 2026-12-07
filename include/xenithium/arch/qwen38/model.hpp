@@ -1301,6 +1301,7 @@ class Model {
   bool dsprof_ = false;
   int dec_owner_min_rows_ = kDecOwnerMinRows;  // XEN_DEC_OWNER_MIN_ROWS (default 6 = kDecOwnerMinRows)
   bool skip_final_res_share_ = false;          // XEN_DEC_SKIP_FINAL_RES_SHARE=1 (no MTP: skip unused 4-stream residual share at dec_final_mix)
+  bool pair_norm_ = false;                     // XEN_HC_PAIR_NORM=1: fuse GDN/QSA all-reduce into MLP HC combine+norm (TP2/TP4 non-owner steps)
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)

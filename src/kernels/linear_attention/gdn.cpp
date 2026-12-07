@@ -72,6 +72,7 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   e.core = s.swish ? core_launch<true>(q, s, rows, x, w, st, parity, sc.y, sc.core) : core_launch<false>(q, s, rows, x, w, st, parity, sc.y, sc.core);
   e.out = w.out4.w ? w4a16_gemm_rows(q, rows, sc.core, w.out4.w, w.out4.scales, sc.partial, w.out4.n, w.out4.k, out_ks)
                    : dense_gemm(q, rows, sc.core, w.out, sc.partial, out_ks > 0 ? out_ks : kOutKSplit);
+  if (!out) { e.reduce = e.out; return e; }  // caller fuses the reduce (XEN_HC_PAIR_NORM)
   e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }

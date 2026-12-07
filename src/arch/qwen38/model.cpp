@@ -1164,6 +1164,17 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         std::fprintf(stderr, "qwen38: XEN_DEC_SKIP_FINAL_RES_SHARE=1 ignored (%s)\n", mtp_ ? "MTP drafter reads final residual" : "TP4 only");
     }
   }
+  {
+    const bool want_pn = parse_dec_flag("XEN_HC_PAIR_NORM", std::getenv("XEN_HC_PAIR_NORM"));
+    if (want_pn) {
+      pair_norm_ = (nc_ == 2 || nc_ == kMaxCards);
+      for (int c = 0; c < nc_ && pair_norm_; ++c) pair_norm_ = k::hc_pair_norm_supported(hs_.shape, &cards_[static_cast<size_t>(c)]->pw);
+      std::fprintf(stderr, "qwen38: XEN_HC_PAIR_NORM=1 %s\n",
+                   pair_norm_ ? (nc_ == kMaxCards ? "on (TP4 GDN/QSA sums fused into MLP HC combine+norm up to 16 non-owner rows)"
+                                                  : "on (TP2 GDN/QSA sums fused into MLP HC combine+norm up to 32 rows)")
+                              : "set but not applicable (needs TP2 or TP4, 4 streams, hidden 2560/2048, non-i8 wire): off");
+    }
+  }
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
@@ -1973,6 +1984,8 @@ namespace {
 constexpr int kDecResParityPle = 0, kDecResParityEnd = 1;
 static_assert(kDecOwnerMinRows >= k::kOwnerMinRows, "a step by owner needs a row for every card");
 static_assert(kDecOwnerMinRows == kDefaultDecOwnerMinRows, "decode_tuning.hpp default matches kDecOwnerMinRows");
+static_assert(kPairNormMaxRowsTp4 == k::kPairNormMaxRowsTp4 && kPairNormMaxRowsTp2 == k::kPairNormMaxRowsTp2,
+              "decode_tuning.hpp pair-norm row limits match hc.hpp");
 // `share` with its copy path's buffers named (card d's is buf_of(d)): a share by copies writes into every card's buffer.
 template <class BufOf>
 k::OwnerShare share_into(k::OwnerShare share, int cards, BufOf buf_of) {
@@ -1987,6 +2000,7 @@ struct Model::DecMixer {
   bf16 *out = nullptr;                      // [Head::kRows][hidden]: the next module's input
   const k::OwnerShare *share = nullptr;     // by owner: the mailbox `out` is shared through
   int parity = 0;                           // and its parity (the layer's wire parity)
+  const k::HcPairSum *pair = nullptr;       // pending pair/quad sum fused into combine+norm (XEN_HC_PAIR_NORM)
 };
 
 void Model::dec_owner_init() {
@@ -2153,7 +2167,8 @@ void Model::dec_owner_init() {
 
 k::HcEvents Model::dec_mixer(int c, int rows, const DecMixer &m) {
   auto &q = fab_.compute(c);
-  if (!dec_by_owner(rows)) return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
+  if (!dec_by_owner(rows))
+    return k::hc_mixer(q, hs_.shape, rows, head_->state(c), m.block, *m.weights, head_->scratch(c), m.out, k::HcPath::three, 0, 0, m.pair);
   k::HcEvents e = k::hc_mixer_at(q, hs_.shape, k::owner_rows(c, rows), head_->state(c), m.block, *m.weights, head_->scratch(c), m.out);
   // the copy path's buffers: every card's xa, or every card's xm
   const bool xa = m.out == cards_[static_cast<size_t>(c)]->xa;
@@ -2232,6 +2247,9 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   mark(0, StepProfile::embed, head_->events(0).embed, head_->events(0).embed);
   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::embed);
   for (int l = 0; l < L; ++l) {
+    const float *att_part[kMaxCards] = {};  // XEN_HC_PAIR_NORM: each card's GDN/QSA fp32 partial of this layer
+    const int att_parity = pair_parity_;    // its wire parity
+    const bool pn = pair_norm_ && !by_owner && rows <= k::hc_pair_norm_max_rows(nc_);
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
       auto &st = head_->state(c);
@@ -2264,6 +2282,7 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           dec_feature(c, rows, df_feat_at_[static_cast<size_t>(l)]);
       }
       const k::PairWire *pair_wire = by_owner ? &K.own.pw : wire_of(K.pw);
+      bf16 *const att_out = pn ? nullptr : K.ya;
       if (cfg_.full_attention[l]) {
         k::QsaStep qst{K.seg, bound, k::kSegRec, seg_rows};
         qst.tree = tree;
@@ -2278,7 +2297,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
           qsc.sel_share = &K.own.sel;
           qsc.sel_parity = pair_parity_;
         }
-        const auto e = k::qsa_decode(q, qs_.shape_of(c), rows, K.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, qst, qsc, pair_wire, pair_parity_, K.ya);
+        const auto e = k::qsa_decode(q, qs_.shape_of(c), rows, K.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, qst, qsc, pair_wire, pair_parity_, att_out);
+        att_part[c] = qsc.partial;
         mark(c, StepProfile::qsa, e.qkv, e.reduce);
         dec_stamp(c, StepProfile::qsa);
       } else {
@@ -2287,7 +2307,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         g.accept_max = accept_max;
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
-        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, K.ya);
+        const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, att_out);
+        att_part[c] = K.gsc.partial;
         mark(c, StepProfile::gdn, e.qkvz, e.reduce);
         dec_stamp(c, StepProfile::gdn);
       }
@@ -2306,7 +2327,8 @@ void Model::submit_step(int rows, int seg_key, int bound) {
     for (int c = 0; c < nc_; ++c) {
       auto &q = fab_.compute(c);
       Card &K = *cards_[static_cast<size_t>(c)];
-      const auto he = dec_mixer(c, rows, {K.ya, &hs_.mlp[c][l], K.xm, &K.own.xm, moe_parity_});
+      const k::HcPairSum psum{att_part[c], &K.pw, att_parity, K.ya};
+      const auto he = dec_mixer(c, rows, {K.ya, &hs_.mlp[c][l], K.xm, &K.own.xm, moe_parity_, pn ? &psum : nullptr});
       mark(c, StepProfile::hc, he.norm, he.up);
       dec_stamp(c, StepProfile::hc);
       k::MoeWeights w = ms_.w[c][l];

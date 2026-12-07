@@ -655,7 +655,7 @@ int parse(int argc, char **argv, serve::Options &o) {
         o.prefill_graphs = b != 0;
       }
   }
-  if (!o.thinking_budget_table.empty()) {  // c113x: the table switches the feature on at its own default
+  if (!o.thinking_budget_table.empty()) {  // c113x: the table switches the feature on at its own default when --thinking-budget was not given
     xenithium::server::ThinkingTable tt;
     std::string terr;
     if (xenithium::server::parse_thinking_table(o.thinking_budget_table, tt, terr) && tt.on && !given("--thinking-budget") && o.thinking_budget == 0)

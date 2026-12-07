@@ -56,9 +56,10 @@ int main() {
   expect(!sv::parse_repetition_spec("max=0", s, err), "max 0 is refused");
   expect(!sv::parse_repetition_spec("min=3,max=2", s, err), "min > max is refused");
   expect(!sv::parse_repetition_spec("max=65", s, err), "max past 64 is refused");
-  expect(!sv::parse_repetition_spec("max=4294967297", s, err), "max 64-bit wrap to 1 is refused");
-  expect(!sv::parse_repetition_spec("min=4294967297", s, err), "min 64-bit wrap to 1 is refused");
-  expect(!sv::parse_repetition_spec("count=-4294967168", s, err), "negative count 64-bit wrap to 128 is refused");
+  expect(!sv::parse_repetition_spec("max=4294967297", s, err), "max 32-bit wrap to 1 is refused");
+  expect(!sv::parse_repetition_spec("max=18446744073709551617", s, err), "max 64-bit overflow (2^64+1) is refused");
+  expect(!sv::parse_repetition_spec("min=4294967297", s, err), "min 32-bit wrap to 1 is refused");
+  expect(!sv::parse_repetition_spec("count=-4294967168", s, err), "negative count 32-bit wrap to 128 is refused");
   expect(!sv::parse_repetition_spec("count=1", s, err), "count 1 is refused");
   expect(!sv::parse_repetition_spec("count=x", s, err), "a non-integer is refused");
   expect(!sv::parse_repetition_spec("width=3", s, err), "an unknown key is refused");

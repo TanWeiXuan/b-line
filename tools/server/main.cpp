@@ -345,6 +345,9 @@ int server_main(int argc, char **argv) {
   if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
     std::ifstream kf(o.api_key_file);
     std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
+    if (key.size() >= 3 && static_cast<unsigned char>(key[0]) == 0xEF && static_cast<unsigned char>(key[1]) == 0xBB &&
+        static_cast<unsigned char>(key[2]) == 0xBF)
+      key.erase(0, 3);  // strip optional UTF-8 BOM
     auto is_ws = [](char ch) { return ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t'; };
     size_t lead = 0;
     while (lead < key.size() && is_ws(key[lead])) ++lead;

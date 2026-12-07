@@ -61,7 +61,14 @@ def main(argv):
             if val is None:
                 print("--limit requires an integer argument", file=sys.stderr)
                 return 2
-            limit = int(val)
+            try:
+                limit = int(val)
+            except ValueError:
+                print(f"--limit requires a positive integer argument, got {val!r}", file=sys.stderr)
+                return 2
+            if limit <= 0:
+                print(f"--limit requires a positive integer argument, got {val!r}", file=sys.stderr)
+                return 2
         else:
             paths.append(a)
     if not paths:

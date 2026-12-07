@@ -52,6 +52,7 @@
 
 #include "probe.hpp"  // the run-wide flags
 namespace q38 = xenithium::arch::qwen38;
+namespace k = xenithium::kernels;  // k::kMaxSegs / kGdnMaxRows / kMaxRows (the 128-row commits used k:: here without the alias)
 
 namespace {
 

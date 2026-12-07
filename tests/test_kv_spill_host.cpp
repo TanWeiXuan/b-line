@@ -450,6 +450,37 @@ void test_no_shared_memory(const std::string &dir) {
   const std::vector<uint8_t> b = make_payload(5, 4096);
   expect(s.save(meta_of(1, sp::KvSpill::kSnapshot, 0, 64), b.data(), b.size(), &err), "no /dev/shm: the store writes into the given directory");
   expect(regular(dir + "/1-1.bin"), "no /dev/shm: a record is a regular file in the given directory, not a mapping");
+  // Nested non-existent /dev/shm subdir is also refused (abspath walks ancestors).
+  expect(!shm.open(path + "/deep/nested", 1u << 30, &err), "no /dev/shm: nested non-existent path under /dev/shm is refused");
+  // Transient open failure (EACCES) must NOT erase or unlink a valid record.
+  if (::geteuid() != 0 && ::chmod((dir + "/1-1.bin").c_str(), 0000) == 0) {
+    sp::KvSpill::In in;
+    err.clear();
+    const bool opened = in.open(s, 1, nullptr, &err);
+    expect(!opened, "open EACCES: open fails cleanly (" + err + ")");
+    expect(s.has(1) && regular(dir + "/1-1.bin"), "open EACCES: record stays in catalog and on disk");
+    ::chmod((dir + "/1-1.bin").c_str(), 0600);
+    expect(in.open(s, 1, nullptr, &err), "open EACCES: record still opens once permissions recover");
+    in.close();
+  }
+  // Stray backup file with trailing suffix (1-1.bin.bak) must NOT be parsed as record 1 or unlink 1-1.bin on sweep().
+  {
+    const std::string bak = dir + "/1-1.bin.bak";
+    const int fd = ::open(bak.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+      std::vector<uint8_t> src(4096 + sp::KvSpill::kHeaderBytes);
+      const int rfd = ::open((dir + "/1-1.bin").c_str(), O_RDONLY);
+      if (rfd >= 0) {
+        const ssize_t n = ::read(rfd, src.data(), src.size());
+        if (n > 0) (void)::write(fd, src.data(), static_cast<size_t>(n));
+        ::close(rfd);
+      }
+      ::close(fd);
+    }
+    sp::KvSpill s2;
+    expect(s2.open(dir, 0, &err) && s2.has(1) && regular(dir + "/1-1.bin"),
+           "sweep parse_name: stray 1-1.bin.bak does not alias or unlink 1-1.bin");
+  }
 }
 
 void remove_tree(const std::string &d) {

@@ -100,7 +100,12 @@ void *try_alloc_host(Fabric &fab, size_t bytes) {
 template <class F>
 struct ScopeExit {
   F f;
-  ~ScopeExit() { f(); }
+  ~ScopeExit() noexcept {
+    try {
+      f();
+    } catch (...) {
+    }
+  }
 };
 template <class F>
 ScopeExit(F) -> ScopeExit<F>;
@@ -288,6 +293,10 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     return false;
   }
   SnapRec r;  // a record of its own: the live snapshot ids are the prefix cache's, and this state comes from disk
+  ScopeExit free_host{[&] {
+    for (int i = 0; i < nc_; ++i)
+      if (r.host[i]) fab_.release(r.host[i]);
+  }};
   r.pos = m.pos;
   r.rope_delta = mrope_unpack_tier(m.aux[0]);
   r.mrope_d = mrope_unpack_d(m.aux[0]);
@@ -301,25 +310,13 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
     r.host[c] = try_alloc_host(fab_, std::max<size_t>(n, 4096));
     if (!r.host[c] || in.read(r.host[c], n) != n) {
       in.close();
-      for (int i = 0; i < nc_; ++i)
-        if (r.host[i]) fab_.release(r.host[i]);
       return false;
     }
   }
-  if (!in.finish(&e)) {  // a torn or rotted record: dropped, and the sequence prefills cold
-    for (int i = 0; i < nc_; ++i)
-      if (r.host[i]) fab_.release(r.host[i]);
-    return false;
-  }
-  if (kv_held_tokens(slot) < r.pos) {  // the caller's reservation does not cover the record's positions: a miss, not a throw
-    for (int i = 0; i < nc_; ++i)
-      if (r.host[i]) fab_.release(r.host[i]);
-    return false;
-  }
+  if (!in.finish(&e)) return false;  // a torn or rotted record: dropped, and the sequence prefills cold
+  if (kv_held_tokens(slot) < r.pos) return false;  // the caller's reservation does not cover the record's positions: a miss, not a throw
   snap_apply(slot, r);  // the same application snap_restore does, from this record's buffers
   snap_sync();         // the copies out of the record's buffers are done before they are freed
-  for (int i = 0; i < nc_; ++i)
-    if (r.host[i]) fab_.release(r.host[i]);
   return true;
 }
 
@@ -327,10 +324,11 @@ bool Model::spill_load_snapshot(uint64_t key, int slot) {
 
 uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
   if (!spill_.is_open() || slot < 0 || slot >= slots() || tokens <= 0) return 0;
-  const int n = std::min(model::KvPages::pages_for(tokens), kvp_.held_pages(slot));
-  if (n <= 0) return 0;
+  const int n = model::KvPages::pages_for(tokens);
+  if (n <= 0 || kvp_.held_pages(slot) < n) return 0;  // never write a truncated image tagged with m.pos = tokens
   const bool async = spill_writer_.running();
-  if (!spill_bounce_ && !(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) return 0;
+  const size_t bounce = spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce;
+  if (!async && !spill_bounce_ && !(spill_bounce_ = try_alloc_host(fab_, bounce))) return 0;
   sp::Meta m;
   m.key = spill_.next_key();  // c138x: the store's (above every key on disk)
   m.kind = sp::kSlotKv;
@@ -357,7 +355,10 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
         if (!base || per == 0) continue;
         unsigned char *buf = static_cast<unsigned char *>(spill_bounce_);
         void *big = nullptr;
-        if (per > kSpillBounce) {  // a shape larger than the bounce (none of this arch's are): an exact allocation
+        ScopeExit free_big{[&] {
+          if (big) fab_.release(big);
+        }};
+        if (per > bounce) {  // a shape larger than the bounce (none of this arch's are): an exact allocation
           big = try_alloc_host(fab_, per);
           if (!big) {
             out.close();
@@ -370,13 +371,11 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
           q.memcpy(buf, static_cast<unsigned char *>(base) + static_cast<size_t>(phys) * per, per);
           q.wait();
           if (!out.write(buf, per)) {
-            if (big) fab_.release(big);
             out.close();
             return 0;
           }
           bytes += per;
         }
-        if (big) fab_.release(big);
       }
     }
     nruns = static_cast<size_t>(n);
@@ -385,7 +384,7 @@ uint64_t Model::spill_kv(int slot, int64_t tokens, uint64_t snap_key) {
     // queue wait per bounce. The walk's order is the page-by-page order above, so the record's bytes are the same.
     const auto runs = model::kv_spill_runs(n, [&](int i) { return kvp_.page(slot, i); });
     nruns = runs.size();
-    const size_t cap = async ? spill_writer_.chunk_bytes() : spill_bounce_bytes_;
+    const size_t cap = async ? spill_writer_.chunk_bytes() : bounce;
     bool ok = true;
     // c138x: the save stops at the next chunk once it can no longer commit: the writer failed on it (a full disk, an
     // I/O error) or its snapshot record is gone (failed, or the cap took it). c137x copied the rest of a 5.8 GB image off
@@ -487,7 +486,8 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
     in.close();
     return false;
   }
-  if (!spill_bounce_ && !(spill_bounce_ = try_alloc_host(fab_, spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce))) return false;
+  const size_t bounce = spill_bounce_bytes_ ? spill_bounce_bytes_ : kSpillBounce;
+  if (!spill_bounce_ && !(spill_bounce_ = try_alloc_host(fab_, bounce))) return false;
   const auto t0 = clk::now();
   if (!spill_batch_) {  // c135x: one page at a time (XEN_SPILL_BATCH=0)
     for (int c = 0; c < nc_; ++c) {
@@ -496,7 +496,10 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
         if (!base || per == 0) continue;
         unsigned char *buf = static_cast<unsigned char *>(spill_bounce_);
         void *big = nullptr;
-        if (per > kSpillBounce) {
+        ScopeExit free_big{[&] {
+          if (big) fab_.release(big);
+        }};
+        if (per > bounce) {
           big = try_alloc_host(fab_, per);
           if (!big) {
             in.close();
@@ -506,15 +509,13 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
         }
         for (int i = 0; i < n; ++i) {
           if (in.read(buf, per) != per) {
-            if (big) fab_.release(big);
-            in.close();
+            (void)in.finish(&e);
             return false;
           }
           const int phys = kvp_.page(slot, i);
           q.memcpy(static_cast<unsigned char *>(base) + static_cast<size_t>(phys) * per, buf, per);
           q.wait();
         }
-        if (big) fab_.release(big);
       }
     }
   } else {
@@ -540,7 +541,7 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
       std::vector<size_t> per(bufs.size());
       for (size_t b = 0; b < bufs.size(); ++b) per[b] = bufs[b].first ? bufs[b].second : 0;
       model::kv_spill_walk(
-          per, runs, spill_bounce_bytes_, [&](size_t b, size_t src, size_t dst, size_t len) { pend.push_back({b, src, dst, len}); },
+          per, runs, bounce, [&](size_t b, size_t src, size_t dst, size_t len) { pend.push_back({b, src, dst, len}); },
           [&](size_t fill) {
             if (ok && in.read(buf, fill) != fill) ok = false;
             if (ok) {
@@ -551,7 +552,7 @@ bool Model::spill_load_kv(uint64_t key, int slot, int64_t tokens) {
           });
     }
     if (!ok) {
-      in.close();
+      (void)in.finish(&e);  // counts crc_failures and drops truncated record from catalog
       return false;
     }
   }

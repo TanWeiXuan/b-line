@@ -44,7 +44,15 @@ T get(const unsigned char *p, size_t off) {
 
 // "<kind>-<key>.bin" from the two parts of a file name; false when the name is not a record's.
 bool parse_name(const std::string &name, unsigned short &kind, unsigned long long &key) {
-  return std::sscanf(name.c_str(), "%hu-%llu.bin", &kind, &key) == 2;
+  if (name.empty() || name[0] < '0' || name[0] > '9') return false;
+  const size_t dash = name.find('-');
+  if (dash == std::string::npos || dash + 1 >= name.size() || name[dash + 1] < '0' || name[dash + 1] > '9') return false;
+  unsigned long k = 0;
+  int n = 0;
+  if (std::sscanf(name.c_str(), "%lu-%llu.bin%n", &k, &key, &n) != 2) return false;
+  if (static_cast<size_t>(n) != name.size() || k > 65535ul) return false;
+  kind = static_cast<unsigned short>(k);
+  return true;
 }
 
 bool is_under(const std::string &path, const std::string &root) {
@@ -52,15 +60,35 @@ bool is_under(const std::string &path, const std::string &root) {
          (path.size() == root.size() || path[root.size()] == '/');
 }
 
-// The absolute path of `p` with no trailing slash. realpath needs the path to exist, so when it does not the parent is
-// resolved and the last element appended (the /dev/shm guard must work for a directory about to be created).
+// The absolute path of `p` with no trailing slash. realpath needs the path to exist, so walk up ancestors (falling
+// back to "." for relative paths) until an existing directory resolves, then re-append the non-existent tail.
 std::string abspath(const std::string &p) {
   char buf[4096];
   if (::realpath(p.c_str(), buf)) return std::string(buf);
-  const size_t slash = p.find_last_of('/');
-  if (slash == std::string::npos) return p;
-  const std::string head = p.substr(0, slash), tail = p.substr(slash + 1);
-  if (::realpath(head.c_str(), buf)) return tail.empty() ? std::string(buf) : std::string(buf) + "/" + tail;
+  std::string cur = p;
+  std::vector<std::string> tail;
+  while (!cur.empty()) {
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    if (::realpath(cur.c_str(), buf)) {
+      std::string res(buf);
+      for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+        if (res.empty() || res.back() != '/') res += '/';
+        res += *it;
+      }
+      return res;
+    }
+    const size_t slash = cur.find_last_of('/');
+    if (slash == std::string::npos) {
+      tail.push_back(cur);
+      cur = ".";
+    } else if (slash == 0) {
+      tail.push_back(cur.substr(1));
+      cur = "/";
+    } else {
+      tail.push_back(cur.substr(slash + 1));
+      cur = cur.substr(0, slash);
+    }
+  }
   return p;
 }
 
@@ -107,6 +135,7 @@ bool write_all(int fd, const unsigned char *p, size_t n) {
   size_t done = 0;
   while (done < n) {
     const ssize_t w = ::write(fd, p + done, n - done);
+    if (w == 0) return false;
     if (w < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -241,7 +270,7 @@ bool KvSpill::Out::open(class KvSpill &s, const Meta &m, std::string *err) {
   // first by the second's open. sweep() removes any name with ".tmp." in it, so old and new names are swept alike.
   static std::atomic<uint64_t> tmp_seq{0};
   tmp_ = final_ + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(tmp_seq.fetch_add(1) + 1);
-  fd_ = ::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  fd_ = ::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd_ < 0) {
     if (err) *err = "open " + tmp_ + ": " + std::strerror(errno);
     sp_ = nullptr;
@@ -304,6 +333,12 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
     return false;
   }
   fd_ = -1;
+  if (abandon && abandon->load(std::memory_order_acquire)) {  // dropped while flushing: unlink .tmp without touching final_
+    ::unlink(tmp_.c_str());
+    if (err) *err = "record " + std::to_string(m_.key) + " was dropped";
+    sp_ = nullptr;
+    return false;
+  }
   if (::rename(tmp_.c_str(), final_.c_str()) != 0) {
     if (err) *err = "rename " + tmp_ + " -> " + final_ + ": " + std::strerror(errno);
     ::unlink(tmp_.c_str());
@@ -313,7 +348,7 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
   // filesystem may come back with the bytes and no name (or the old .tmp name), which reads as a miss forever. Opened
   // here instead of held open for the store's life: one open per record is nothing beside the GiB-scale write it
   // follows, and a cached fd would need a destructor to close it (KvSpill has none, and open() is its only setup).
-  const int dfd = ::open(sp_->dir().c_str(), O_RDONLY | O_DIRECTORY);
+  const int dfd = ::open(sp_->dir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   const bool synced = dfd >= 0 && ::fsync(dfd) == 0;
   if (dfd >= 0) ::close(dfd);
   m_.bytes = off_;
@@ -326,18 +361,25 @@ bool KvSpill::Out::finish(std::string *err, const std::atomic<bool> *abandon) {
     orphan = m_.companion != 0 && sp_->cat_.count(m_.companion) == 0;  // its partner left while it was synced
     dropped = abandon && abandon->load(std::memory_order_acquire);    // the engine dropped it while it was synced
     orphan = orphan || dropped;  // either way it does not enter the catalog, and the cap evicts nothing for it
-    const auto prev = sp_->cat_.find(m_.key);  // the same key rewritten: its bytes leave the total
-    if (prev != sp_->cat_.end()) {
-      sp_->note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
-      // c138x: the rename replaced the old file only when it had the same name; one of another kind (`1-K.bin` under
-      // `2-K.bin`) would stay on disk outside the catalog and come back as phantom bytes at the next sweep.
-      if (prev->second.m.kind != m_.kind) gone.push_back(sp_->path_of(prev->second.m));
-      sp_->cat_.erase(prev);
-    }
-    sp_->max_key_ = std::max(sp_->max_key_, m_.key);
+    const auto prev = sp_->cat_.find(m_.key);
     if (orphan) {
-      gone.push_back(final_);
+      // Only unlink final_ if no live catalog entry owns the same filename; never erase a newer commit of another kind.
+      if (prev == sp_->cat_.end() || prev->second.m.kind != m_.kind) {
+        gone.push_back(final_);
+      } else {
+        sp_->note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
+        sp_->cat_.erase(prev);
+        gone.push_back(final_);
+      }
     } else {
+      if (prev != sp_->cat_.end()) {
+        sp_->note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
+        // c138x: the rename replaced the old file only when it had the same name; one of another kind (`1-K.bin` under
+        // `2-K.bin`) would stay on disk outside the catalog and come back as phantom bytes at the next sweep.
+        if (prev->second.m.kind != m_.kind) gone.push_back(sp_->path_of(prev->second.m));
+        sp_->cat_.erase(prev);
+      }
+      sp_->max_key_ = std::max(sp_->max_key_, m_.key);
       sp_->note_bytes(static_cast<int64_t>(off_));
       sp_->st_.saves++;
       sp_->cat_[m_.key] = Entry{m_, ++sp_->seq_};
@@ -375,11 +417,12 @@ bool KvSpill::In::open(class KvSpill &s, uint64_t key, Meta *m, std::string *err
     return false;
   }
   const std::string path = s.path_of(known);
-  fd_ = ::open(path.c_str(), O_RDONLY);
+  fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd_ < 0) {
+    const int en = errno;
     s.count(&Stats::misses);
-    if (err) *err = "open " + path + ": " + std::strerror(errno);
-    s.erase(key);
+    if (err) *err = "open " + path + ": " + std::strerror(en);
+    if (en == ENOENT) s.forget(key, nullptr);  // already gone; never unlink valid files on transient EMFILE/EACCES/EIO
     return false;
   }
   unsigned char head[KvSpill::kHeaderBytes];
@@ -573,11 +616,12 @@ void KvSpill::sweep(std::string *err) {
     unsigned short kind = 0;
     unsigned long long key = 0;
     if (!parse_name(name, kind, key)) continue;  // not a record's file name
-    int fd = ::open(path.c_str(), O_RDONLY);
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) continue;
     unsigned char head[KvSpill::kHeaderBytes];
     const bool ok = read_all(fd, head, sizeof head) && get<uint32_t>(head, kOffMagic) == kMagic &&
                     get<uint16_t>(head, kOffVersion) == kVersion &&
+                    get<uint16_t>(head, kOffKind) == kind &&
                     get<uint32_t>(head, kOffHdrCrc) == crc32(0, head, kOffHdrCrc) &&
                     get<uint64_t>(head, kOffBytes) + kHeaderBytes <= static_cast<uint64_t>(sb.st_size);
     ::close(fd);
@@ -597,15 +641,19 @@ void KvSpill::sweep(std::string *err) {
     found.emplace_back(static_cast<int64_t>(sb.st_mtim.tv_sec) * 1000000000 + static_cast<int64_t>(sb.st_mtim.tv_nsec), m);
   }
   ::closedir(d);
-  std::sort(found.begin(), found.end(),
-            [](const auto &a, const auto &b) { return a.first != b.first ? a.first < b.first : a.second.key < b.second.key; });
+  std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) {
+    if (a.first != b.first) return a.first < b.first;
+    if (a.second.key != b.second.key) return a.second.key < b.second.key;
+    return a.second.kind < b.second.kind;
+  });
   std::vector<std::string> dup;  // c138x: an older file of a key a newer file also has (another kind): it goes
   {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto &f : found) {
       max_key_ = std::max(max_key_, f.second.key);  // next_key() starts above every key on disk
       if (const auto prev = cat_.find(f.second.key); prev != cat_.end()) {
-        dup.push_back(path_of(prev->second.m));
+        const std::string pp = path_of(prev->second.m);
+        if (pp != path_of(f.second)) dup.push_back(pp);
         note_bytes(-static_cast<int64_t>(prev->second.m.bytes));
         cat_.erase(prev);
       }

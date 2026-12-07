@@ -1714,8 +1714,8 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist) {
   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
   const int64_t pos = c.snaps.back().pos;
   if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
-  if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
-  if (spill_idx_.holds(hist, pos)) return;  // the same state is already on disk
+  if (pos > static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
+  if (spill_idx_.holds(hist, pos, c.tier)) return;  // the same or longer state in this tier is already on disk
   // c137x: what this costs the scheduler (every running request waits for it: the c135 UF soak's 30-35 s pauses were
   // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
   const auto t_spill = clock::now();
@@ -1756,35 +1756,45 @@ bool BatchEngine::pc_tier2_in(int entry, int dst, int64_t &start) {
   const uint64_t kv_key = e->kv_key, snap_key = e->snap_key;
   const int64_t kv_tokens = e->kv_tokens;
   const auto t_in = clock::now();  // c137x: the scheduler's time in the reload (a line over 1 s, as for a save)
+  auto refresh_stats = [&] {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.spill_bytes = m_.spill_disk_bytes();
+    stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+  };
   // c138x: the snapshot first. Without it the KV image resumes nothing, and c137x read the whole image (GiBs from NVMe,
   // a CRC, four cards' copies, all on the scheduler) before it found the snapshot record gone.
   if (kv_key != 0 && snap_key != 0 && !m_.spill_has(snap_key)) {
     spill_idx_.erase(entry);
     m_.spill_drop(kv_key, snap_key);
+    refresh_stats();
     return false;
   }
   if (kv_key != 0 && !m_.kv_restore(dst, kv_key, kv_tokens)) {
     spill_idx_.erase(entry);  // the bytes are gone (the cap took the record): cold prefill
     m_.spill_drop(kv_key, snap_key);  // c108x: the dead record's files no longer leak against the cap
+    refresh_stats();
     return false;
   }
   if (!m_.snap_restore_disk(dst, snap_key)) {
     spill_idx_.erase(entry);
     m_.spill_drop(kv_key, snap_key);
+    refresh_stats();
     return false;
   }
+  // Erase the index entry BEFORE pc_snapshot (which may invoke pc_free_one -> pc_tier2_write and mutate spill_idx_).
+  spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
   m_.spill_drop(kv_key, snap_key);  // the bytes live on the slot now: the room they took comes back to the cap
   start = r;  // c108x: the restored state stands at position r, the prompt continues from there (was left at 0: a cold prefill over restored state)
-  // The RAM tier keeps its own resume point: the state that stands on the slot is snapshotted, so a second eviction of
-  // this sequence spills again instead of finding nothing to write.
-  const int nid = m_.snap_save(dst);
-  if (nid >= 0) pc_[static_cast<size_t>(dst)].snaps.push_back({r, nid, true});
-  spill_idx_.erase(entry);  // its bytes live on the slot now; a later eviction writes it again if it is worth it
-  std::lock_guard<std::mutex> lk(stats_mu_);
-  stats_.spill_restores++;
-  stats_.spill_skipped_tokens += static_cast<uint64_t>(r);
-  stats_.spill_bytes = m_.spill_disk_bytes();
-  stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+  // The RAM tier keeps its own resume point: pc_snapshot frees a victim if the RAM store is full and tracks pc_count_.
+  pc_snapshot(dst, r, true, false);
+  pc_stats();
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    stats_.spill_restores++;
+    stats_.spill_skipped_tokens += static_cast<uint64_t>(r);
+    stats_.spill_bytes = m_.spill_disk_bytes();
+    stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+  }
   static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
   const double ms = dsec(clock::now() - t_in).count() * 1e3;
   if (sp_log || ms > 1000.0)

@@ -5211,6 +5211,9 @@ SpillRun spill_run(bool spill, bool kv_fail) {
     const auto it = c.cached.find(3);
     if (it != c.cached.end() && it->second.size() == 1) res.cached2 = it->second[0];
   }
+  // Turn 4 (unrelated prompt C) evicts the restored A2 slot: verifies pc_count_ did not underflow on Tier-2 restore.
+  const auto C = prompt_of(8, 90);
+  (void)go(4, C, 4);
   e.stop();
   res.st = e.stats();
   res.sp_snap_writes = fm.sp_snap_writes, res.sp_kv_writes = fm.sp_kv_writes, res.sp_restores = fm.sp_restores, res.sp_drops = fm.sp_drops;
@@ -5229,6 +5232,8 @@ void test_spill_engine() {
   expect(hot.st.prefix_hits > 0 && hot.st.spill_skipped_tokens == static_cast<uint64_t>(hot.cached2), "spill: prefix_hits and spill_skipped_tokens count the restored position");
   expect(hot.a2 == cold.a2 && hot.a1 == cold.a1 && hot.b == cold.b, "spill: every output == the engine without the tier");
   expect(hot.sp_drops >= 2, "spill: the consumed record's files were dropped (" + std::to_string(hot.sp_drops) + ")");
+  expect(hot.st.prefix_snapshots < 1000,
+         "spill: prefix_snapshots did not underflow after Tier-2 restore and eviction (" + std::to_string(hot.st.prefix_snapshots) + ")");
   expect(hot.errors == 0 && bad.errors == 0, "spill: no model misuse");
   // a KV image that did not commit: no index entry, no leaked snapshot record, a cold prefill
   expect(bad.sp_restores == 0 && bad.cached2 <= 0 && bad.a2 == cold.a2, "spill: a failed KV write resumes nothing and the output is the cold one");

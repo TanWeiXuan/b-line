@@ -1197,6 +1197,18 @@ void test_index_trim() {
   idx.clear();            // ... which a reset forgets
   expect(t2.size() == 1 && t2[0] == std::make_pair<uint64_t, uint64_t>(0, 7) && t3.size() == 1 && idx.take_trimmed().empty(),
          "index: a replaced entry hands back its old snapshot key, a smaller bound trims at once, clear() hands back nothing stale");
+  // holds(): shorter prefix of an already-spilled sequence in the same tier is held (no duplicate shorter spill),
+  // while a longer prefix or a different YaRN tier is not held.
+  sp::KvSpillIndex::Entry h;
+  h.hist = {1, 2, 3, 4, 5, 6};
+  h.pos = 4;
+  h.tier = 0;
+  h.snap_key = 41;
+  h.kv_key = 42;
+  idx.set_max(8);
+  idx.add(h);
+  expect(idx.holds(h.hist, 4, 0) && idx.holds(h.hist, 2, 0) && !idx.holds(h.hist, 5, 0) && !idx.holds(h.hist, 4, 1) && idx.holds(h.hist, 2),
+         "index: holds() covers pos <= e.pos in the same tier and separates distinct tiers");
 }
 
 // 9. Reopening (Model::spill_init twice, finding 2): a store reopened on another directory, a writer started twice.

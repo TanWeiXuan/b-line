@@ -531,10 +531,11 @@ class KvSpillIndex {
     return best;
   }
 
-  // Already on disk: the same tokens behind the same position (an eviction of a slot whose record was written earlier).
-  bool holds(const std::vector<int32_t> &hist, int64_t pos) const {
+  // Already on disk: the same sequence at or past `pos` in the same YaRN tier (prevents pc_free_one from re-spilling
+  // shorter prefixes of an already-spilled sequence while allowing distinct tiers to hold their own records).
+  bool holds(const std::vector<int32_t> &hist, int64_t pos, int tier = -1) const {
     for (const Entry &e : ent_)
-      if (e.pos == pos && e.hist == hist) return true;
+      if (e.pos >= pos && (tier < 0 || e.tier == tier) && e.hist == hist) return true;
     return false;
   }
 

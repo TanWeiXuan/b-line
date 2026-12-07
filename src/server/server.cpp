@@ -1514,7 +1514,7 @@ struct Server::Impl final : core::EventSink {
           return n;
         };
         auto [found, vfound] = count_placeholders();
-        if (found > imgs.size() || vfound > vids.size()) {  // the text quotes a placeholder: read those as text
+        if ((!cfg.markup_guard || spans.empty()) && (found > imgs.size() || vfound > vids.size())) {  // the text quotes a placeholder: read those as text
           const int32_t placeholder_ids[] = {pad, vpad};
           text::ChatOptions opt_plain = opt;  // re-render without markup-guard spans/markers
           opt_plain.spans = nullptr;

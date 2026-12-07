@@ -19,9 +19,10 @@ inline const json::Value *chat_reasoning_options(const json::Value &r, const jso
   using json::Value;
   static const Value kTrue = Value::boolean(true), kFalse = Value::boolean(false);
   const Value *et = kw ? kw->get("enable_thinking") : nullptr;
+  if (et && et->is_null()) et = nullptr;  // JSON null = unset (must not keep et non-null and desync thinking() vs flag_of())
   opt.reasoning_effort = kw ? kw->get("reasoning_effort") : nullptr;
   const Value *top = r.get("reasoning_effort");
-  if (!top || top->is_null() || (top->is_string() && top->str == "auto")) {
+  if (!top || top->is_null() || (top->is_string() && thinking_lower_trim(top->str) == "auto")) {
     top = nullptr;
     bool aliased = false;
     const std::string ae = request_effort(r, &aliased);
@@ -32,7 +33,7 @@ inline const json::Value *chat_reasoning_options(const json::Value &r, const jso
   }
   if (top) {
     opt.reasoning_effort = top;
-    if (!et) et = (top->is_string() && top->str == "none") ? &kFalse : &kTrue;
+    if (!et) et = &kTrue;
   }
   if (opt.reasoning_effort && !opt.reasoning_effort->is_null()) {
     const Value *ev = opt.reasoning_effort;

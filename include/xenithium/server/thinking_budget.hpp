@@ -10,6 +10,7 @@
 #pragma once
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -87,7 +88,7 @@ inline int thinking_table_engine_default(const ThinkingTable &t) {
 // The request's effective effort, lower-cased ("" = none sent). alias_used (optional) tells whether reasoning.effort supplied it.
 inline std::string request_effort(const json::Value &r, bool *alias_used = nullptr) {
   if (alias_used) *alias_used = false;
-  if (const json::Value *top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && top->str == "auto")) {
+  if (const json::Value *top = r.get("reasoning_effort"); top && !top->is_null() && !(top->is_string() && thinking_lower_trim(top->str) == "auto")) {
     if (top->is_string()) return thinking_lower_trim(top->str);
     if (top->is_number() && top->num == 0) return "0";
     if (top->is_bool() && !top->b) return "false";  // JSON false is off (chat_reasoning_options agrees)
@@ -110,7 +111,10 @@ inline std::string request_effort(const json::Value &r, bool *alias_used = nullp
 
 // The reasoning-token budget of one request: >= 0 = that many, -1 = none. `thinking_off` = the request's enable_thinking is false.
 inline int thinking_budget_for(const ThinkingTable &t, const json::Value &r, bool thinking_off) {
-  if (const json::Value *b = r.get("thinking_token_budget"); b && b->is_number()) return b->num < 0 ? -1 : static_cast<int>(b->num);
+  if (const json::Value *b = r.get("thinking_token_budget"); b && b->is_number()) {
+    if (!std::isfinite(b->num) || b->num < 0) return -1;
+    return static_cast<int>(std::min<double>(b->num, 1000000.0));
+  }
   if (!t.on || thinking_off) return -1;
   const std::string e = request_effort(r);
   if (thinking_effort_off(e)) return -1;

@@ -78,6 +78,9 @@ int main() {
       {R"({"reasoning_effort":"high","chat_template_kwargs":{"reasoning_effort":"low"}})", 4096, "top level beats kwargs"},
       {R"({"reasoning_effort":"high","thinking_token_budget":300})", 300, "the request's own thinking_token_budget wins"},
       {R"({"thinking_token_budget":-1})", -1, "a negative own budget = none"},
+      {R"({"thinking_token_budget":1e18})", 1000000, "huge thinking_token_budget clamps instead of UB wrapping to negative"},
+      {R"({"reasoning_effort":" AUTO "})", 8192, "case-insensitive trimmed AUTO = unset -> default"},
+      {R"({"reasoning_effort":"Auto","reasoning":{"effort":"low"}})", 512, "case-insensitive Auto falls through to reasoning.effort alias"},
   };
   for (const C &c : cases) expect(budget(t, c.body) == c.want, std::string(c.what) + " (" + c.body + ")");
   expect(budget(t, R"({"reasoning_effort":"high"})", true) == -1, "enable_thinking=false -> no budget");
@@ -98,6 +101,24 @@ int main() {
   check_off(R"({"reasoning_effort":false})", "reasoning_effort=false");
   check_off(R"({"reasoning_effort":false,"chat_template_kwargs":{"enable_thinking":true}})", "reasoning_effort=false overrides enable_thinking=true");
   check_off(R"({"chat_template_kwargs":{"reasoning_effort":false,"enable_thinking":true}})", "kwargs reasoning_effort=false overrides enable_thinking=true");
+  {
+    json::Value v;
+    std::string e;
+    expect(json::parse(R"({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":null}})", v, &e), "parse null enable_thinking");
+    xenithium::text::ChatOptions opt;
+    json::Value alias;
+    const json::Value *et = sv::chat_reasoning_options(v, v.get_object("chat_template_kwargs"), opt, alias);
+    expect(et && et->is_bool() && et->b, "chat_reasoning_options: JSON null enable_thinking treated as unset -> true with effort=high");
+  }
+  {
+    json::Value v;
+    std::string e;
+    expect(json::parse(R"({"reasoning_effort":"AUTO","reasoning":{"effort":"off"}})", v, &e), "parse AUTO + alias off");
+    xenithium::text::ChatOptions opt;
+    json::Value alias;
+    const json::Value *et = sv::chat_reasoning_options(v, v.get_object("chat_template_kwargs"), opt, alias);
+    expect(et && et->is_bool() && !et->b, "chat_reasoning_options: AUTO falls through to reasoning.effort=off");
+  }
 
   sv::ThinkingTable nodef;
   expect(sv::parse_thinking_table("low=100,high=900", nodef, err) && nodef.def == -1 && sv::thinking_table_engine_default(nodef) == 900, "no default entry: engine default = the largest entry");

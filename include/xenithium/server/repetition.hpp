@@ -69,9 +69,9 @@ inline bool parse_repetition_spec(const std::string &spec, RepetitionSpec &s, st
     char *end = nullptr;
     const long x = std::strtol(v.c_str(), &end, 10);
     if (v.empty() || *end != '\0') { err = "repetition detection: '" + kv + "' needs an integer"; return false; }
-    if (k == "max" || k == "max_pattern_size") s.max_pattern = static_cast<int>(x);
-    else if (k == "min" || k == "min_pattern_size") s.min_pattern = static_cast<int>(x);
-    else if (k == "count" || k == "min_count") s.min_count = static_cast<int>(std::min<long>(x, kRepetitionMaxCount + 1L));
+    if (k == "max" || k == "max_pattern_size") s.max_pattern = static_cast<int>(std::clamp<long>(x, -1L, kRepetitionMaxPattern + 1L));
+    else if (k == "min" || k == "min_pattern_size") s.min_pattern = static_cast<int>(std::clamp<long>(x, -1L, kRepetitionMaxPattern + 1L));
+    else if (k == "count" || k == "min_count") s.min_count = static_cast<int>(std::clamp<long>(x, -1L, kRepetitionMaxCount + 1L));
     else { err = "repetition detection: unknown key '" + k + "' (max, min, count)"; return false; }
   }
   if (!repetition_valid(s, err)) return false;

@@ -55,6 +55,11 @@ class Marker {
         i += 3;
         continue;
       }
+      if (i + 2 == s.size() && ch == 0xEF && static_cast<uint8_t>(s[i + 1]) == 0xB7) {
+        o += kRepl;  // trailing 2-byte prefix of U+FDD0/U+FDD1 cannot combine with template bytes
+        i += 2;
+        continue;
+      }
       if (first_[ch]) {
         const std::string *hit = nullptr;
         for (const auto &t : *g_)
@@ -121,12 +126,15 @@ class Marker {
     std::string o;
     o.reserve(t.size());
     int depth = 0;
+    bool orphan_close = false;
     for (size_t i = 0; i < t.size();) {
       if (is_marker(t, i)) {
         if (static_cast<uint8_t>(t[i + 2]) == 0x90) {
           if (depth++ == 0) raw.push_back({o.size(), false});
-        } else if (depth > 0 && --depth == 0) {
-          raw.push_back({o.size(), true});
+        } else if (depth > 0) {
+          if (--depth == 0) raw.push_back({o.size(), true});
+        } else {
+          orphan_close = true;
         }
         i += 3;
         continue;
@@ -134,6 +142,10 @@ class Marker {
       o += t[i++];
     }
     t.swap(o);
+    if (orphan_close) {  // a template sliced off an opening marker: fail closed (all data)
+      spans.assign(1, {0, false});
+      return;
+    }
     spans.clear();
     for (size_t k = 0; k < raw.size(); ++k) {
       if (k + 1 < raw.size() && raw[k + 1].begin == raw[k].begin) continue;  // empty: the next one starts here too

@@ -24,7 +24,7 @@ Full hardware, PCIe topology, expected speeds, settings, and model-download plan
 
 - **Default layout:** 4 cards per copy (`--copies-of 4`, `XEN_SLOTS=64`, all 58.03 GiB of experts in VRAM) whenever 4 or more 32 GB cards are selected; automatically chooses 2-card (`--copies-of 2`, 16 slots, cold experts in RAM) on 2–3 cards or 1-card (`--copies-of 1`, 4 slots, cold experts in RAM) on 1 card. On 5–7 cards with `--copies-of 4`, leftover cards stay unused rather than mixing a full-VRAM 4-card copy with slower RAM-expert copies behind one router.
 - **PCIe root-complex safety check:** Before installing or serving any multi-card Qwen3.8 copy, the installer runs `scripts/b70/check-pcie-topo.py` (Linux sysfs `pciDDDD:BB` matching `src/util/transport.cpp`, with `lspci -Dtv` fallback):
-  - **All cards in one root complex:** selects direct P2P (`XEN_P2P_MODE=peer`) for full ~300 (quiet box) / 746 / 935 tok/s speed.
+  - **All cards in one root complex:** selects direct P2P (`XEN_P2P_MODE=peer`) for full ~250 (1 user, busy box) / 746 / 935 tok/s speed.
   - **Cards split across multiple root complexes (or unknown topology):** with default `--p2p auto`, prints a clear warning and **automatically switches to host-staged mode (`XEN_P2P_MODE=host`)** so cards never issue cross-RC peer BAR writes that can trigger AMD EPYC Data Fabric sync floods / hard resets. If 4 cards on a larger machine share one root complex, it prints the exact `--pci ...` command to select them.
   - **Explicit `--p2p peer` across root complexes:** refused (STOP) unless you also pass `--unsafe-cross-rc`.
   - **Resident PLE in host-staged mode:** when `XEN_P2P_MODE != peer` and at least 96 GiB free RAM per copy is available, the installer automatically enables `XEN_PLE_RESIDENT=1` (as recommended by [docs/transport.md](transport.md)).
@@ -82,9 +82,9 @@ Environment variables: `BLINE_HOME` (state, key, logs, spill; default `~/.local/
 |---:|---|---:|---:|---:|---|
 | 1 | 1 x TP1 (4 slots) | ~88.4 *(community ref)* | — | — | ~40 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 64 GiB RAM |
 | 2 | 1 x TP2 (16 slots) | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — | ~15–16 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 48 GiB RAM |
-| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~300** *(quiet box, hard bench)* | **746** *(hard bench)* | **935** *(hard bench)* | All 58 GiB experts in VRAM; no router |
+| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~250** *(1 user, normal answers, busy box, 8 Dec; 288 quiet, 7 Dec)* | **746** *(16 users, 8 Dec)* | **935** *(64 users, 8 Dec)* | All 58 GiB experts in VRAM; no router |
 | 4 (cross RC) | 1 x TP4 (64 slots, `host`) | *pending card run* | *pending card run* | *pending card run* | Auto-selected by PCIe check; zero peer BAR writes; `XEN_PLE_RESIDENT=1` if >= 96 GiB RAM |
-| 8 (two RCs, 4 per RC) | 2 x TP4 behind router (`--max-inflight 64`) | ~300/copy (quiet box) | ~1,492 *(ESTIMATE ONLY)* | ~1,870 *(ESTIMATE ONLY)* | Multi-copy throughput is **ESTIMATE ONLY, not measured** |
+| 8 (two RCs, 4 per RC) | 2 x TP4 behind router (`--max-inflight 64`) | ~250/copy (1 user, busy box) | ~1,492 *(ESTIMATE ONLY)* | ~1,870 *(ESTIMATE ONLY)* | Multi-copy throughput is **ESTIMATE ONLY, not measured** |
 
 ## Beside other servers (`--pci`, `--share-host`, `--no-serve`)
 

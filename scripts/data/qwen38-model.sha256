@@ -3,7 +3,7 @@
 # revision: 4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897
 # total size: 181.2 GB (181240433939 bytes, sum of .siblings[].size) across 29 files
 # 19 LFS files (siblings carrying .lfs.sha256) are checksummed below; the 10 small non-LFS files carry no lfs.sha256, so no sha256 is invented for them - they are listed at the bottom as '# blob <git-blob-oid> <filename>' comment lines and are verified by fetching with --revision 4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897 instead.
-# source (read-only): /home/nxtlvl/claude-jobs/c288-bline-q38-release/hf/Intel_Qwen3.8-Flash-Next-W4A16-AutoRound.json
+# source (read-only): internal job c288 (not published)
 70734bddc4db7476d4ba03a86f808290e88488d39bf513c639ad3957768692de  model-00001-of-00017.safetensors
 0ecb3e52cad98e4c3c042432f3db2f12ca6c41ea6844a964f29e66f673fb5be5  model-00003-of-00017.safetensors
 2865e0756b9a3cc0e045eeec349d3e495d1630476cc5355ea0da6a272092d9b0  model-00004-of-00017.safetensors

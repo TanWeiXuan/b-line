@@ -20,8 +20,8 @@ mean thinking off), and bug fixes in the server, batch engine, and Tier-2 KV spi
 - **Documentation:**
   - `README.md`: added B-Line header, Apache-2.0 §4(b) unofficial-copy notice, and Qwen3.8-Flash-Next section
     (crediting Niluthon's Xenithium, Qwen, Intel AutoRound, and Inco AI's DFlash 2 drafter (Apache-2.0) without
-    re-hosting, Qwen community licence for the Intel checkpoint; community ~85 / <150 tok/s context vs B-Line ~300
-    (quiet box) / 746 / 935 tok/s on 4x B70 in one PCIe root complex; 4/2/1-card and host-staged summary; quick start).
+    re-hosting, Qwen community licence for the Intel checkpoint; community ~85 / <150 tok/s context vs B-Line ~250
+    (1 user) / 746 / 935 tok/s on 4x B70 in one PCIe root complex; 4/2/1-card and host-staged summary; quick start).
   - `docs/qwen38.md`: complete Qwen3.8-Flash-Next guide covering 4-card VRAM math (all 58.03 GiB experts in VRAM),
     2-card and 1-card modes with cold experts in host RAM, why one PCIe root complex matters vs host-staged mode across
     root complexes, expected speeds, core and opt-in settings, manual setup, card clocks, and two-phase model-download

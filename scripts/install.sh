@@ -223,6 +223,11 @@ die()  { printf '  %sSTOP%s  %s\n' "$R" "$Z" "$*" >&2; exit 1; }
 trap 'rc=$?; if [ $rc -ne 0 ] && [ -n "$STEP" ] && [ $DRY = 0 ] && [ $UNINSTALL = 0 ]; then
   printf "\ninstall.sh stopped in step \"%s\". Fix the line marked STOP, then run the same command again: finished steps are skipped and it resumes here.\n" "$STEP" >&2; fi' EXIT
 
+q38_dl_fail_msg() {  # text for a failed Qwen3.8 download
+  local m="the download of $Q38_REPO from Hugging Face failed (network, disk space, or the repository is not there)."
+  case $Q38_REPO in nxtlvltech/*) m="$m B-Line's own int4 checkpoint (nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4) is still being uploaded and may not be on Hugging Face yet. Unset BLINE_Q38_REPO to use Intel's public checkpoint, or try again later." ;; esac
+  echo "$m Run the installer again to resume."
+}
 act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
   local what=$1; shift
   if [ $DRY = 1 ]; then plan "$what"; info "$*"; return 0; fi
@@ -491,15 +496,15 @@ layout_summary() {
     if [ $t4 -gt 0 ]; then
       if [ "$P2P_EFF" = peer ]; then
         if [ -z "$ROUTER_PORT" ]; then
-          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~300 tok/s on a quiet box; 16 users together 746 tok/s; 64 users together 935 tok/s"
+          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 288 on a quiet box, 7 Dec); 16 users together 746 tok/s; 64 users together 935 tok/s"
           info "(community reports ~85 tok/s on 1x B70 and under 150 on 4 cards with other engines; 1-user speed drops when other programs keep the box busy)"
         else
-          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~300 tok/s on a quiet box; 16 users 746 tok/s; 64 users 935 tok/s."
+          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 288 on a quiet box, 7 Dec); 16 users 746 tok/s; 64 users 935 tok/s."
           info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t4*746)) tok/s at 16 users/copy, about $((t4*935)) tok/s at 64 users/copy"
           info "(multi-copy router and host contention are not measured on this layout)"
         fi
       else
-        info "speed (host-staged / topology transport, XEN_P2P_MODE=$P2P_EFF): safe across PCIe root complexes; slower than direct-P2P same-RC (~300 quiet box / 746 / 935 tok/s); exact host-staged hard-bench numbers pending verification on this build"
+        info "speed (host-staged / topology transport, XEN_P2P_MODE=$P2P_EFF): safe across PCIe root complexes; slower than direct-P2P same-RC (~250 / 746 / 935 tok/s); exact host-staged hard-bench numbers pending verification on this build"
       fi
     elif [ $t2 -gt 0 ]; then
       info "speed (2 cards, cold experts in host RAM): upstream standard-bench reference ~145 tok/s (1 user) / ~214 tok/s (16 users); hard-bench on this build not measured (4 cards keep all 58 GiB of experts in VRAM)"
@@ -947,7 +952,7 @@ check_q38_pcie_topology() {
     auto)
       if [ $any_cross = 1 ]; then
         P2P_EFF=host
-        warn "PCIe topology: auto-selecting host-staged transport (XEN_P2P_MODE=host) so cards never issue cross-root-complex peer BAR writes. Move all 4 cards onto one root complex (or pass --pci) for full ~300/~760/~940 tok/s speed."
+        warn "PCIe topology: auto-selecting host-staged transport (XEN_P2P_MODE=host) so cards never issue cross-root-complex peer BAR writes. Move all 4 cards onto one root complex (or pass --pci) for full ~250 (1 user) / 746 (16 users) / 935 (64 users) tok/s speed."
       elif [ $any_unknown = 1 ]; then
         P2P_EFF=host
         warn "PCIe topology: defaulting safely to host-staged transport (XEN_P2P_MODE=host) because root-complex layout could not be verified. Run 'lspci -Dtv' and pass --p2p peer if all cards share one root complex."
@@ -1203,9 +1208,9 @@ if [ "$MODEL_KIND" = qwen38 ]; then
     confirm "Download $Q38_REPO (about $Q38_DL_GIB GB)?" || die "download not confirmed."
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
     if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
-      act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --revision "$Q38_REV" --local-dir "$MODEL_OUT.part"
+      act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --revision "$Q38_REV" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
     else
-      act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --local-dir "$MODEL_OUT.part"
+      act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
     fi
     if [ $DRY = 1 ]; then
       plan "validate Qwen3.8-Flash-Next checkpoint${Q38_SUMS:+ + sha256 against $(basename "$Q38_SUMS")}, then rename $MODEL_OUT.part to $MODEL_OUT"

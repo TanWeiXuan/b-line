@@ -1,18 +1,23 @@
 # RELEASE-CHECK: every number in README / docs, with its source
 
+Parity (PASSED 8 Dec 2026): `internal job c324 (not published)`, run 20261208T231755Z (called PARITY).
+Model upload: B-Line's own checkpoint nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4 is still uploading; the installer default is Intel's pinned checkpoint, which every speed here was measured with.
+
 Measured by us (card gate run 20261208T193623Z, 4x B70, one root complex, branch q38-release at 6fa70e0):
-source `/home/nxtlvl/claude-jobs/c288-bline-q38-release/gate/RESULT.md` (called GATE below).
+source `internal job c288 (not published)` (called GATE below).
 Production build, quiet vs busy: c281 `RESULTS.tsv` rows `final2_exact_quiet` / `final2_exact_r2` (called C281).
 HF data: `hf/Intel_Qwen3.8-Flash-Next-W4A16-AutoRound.json`, `hf/incoai_Qwen3.8-Flash-Next-DFlash2.json` (called HF-INTEL, HF-INCO), taken at the pinned revisions.
 
 | Number / claim | Where used | Source | Status |
 |---|---|---|---|
-| ~300 tok/s, 1 user, quiet box, production build | README, docs/qwen38.md, docs/install.md, install.sh banner, CHANGES | C281 `final2_exact_quiet` = 298.32 | measured (production build, not the release build) |
-| 242 tok/s, 1 user, release build, busy box | README, docs/qwen38.md | GATE item 3 | measured (busy box) |
-| 234.87 busy vs 298.32 quiet | docs/qwen38.md | C281 `final2_exact_r2` vs `final2_exact_quiet` | measured |
+| parity: greedy 8/8 identical to production; speed within 0.5% | README, docs/qwen38.md | PARITY `internal job c324 (not published)`, run 20261208T231755Z (release sha 801e85c1b5a6 vs production q38final2 c1830b6a, ABBA, same cards) | PASSED (8 Dec 2026) |
+| ~250 tok/s, 1 user, normal answers (median 250.8; production 249.7) | README, docs/qwen38.md, docs/install.md, install.sh banner, CHANGES | PARITY, 3 repeats x 12 requests, release build, 2 runs pooled; box busy (load 5-23) | measured |
+| 311 tok/s, 1 user, pure writing (median 311.3; production 309.6) | README, docs/qwen38.md | PARITY, same runs | measured (box busy) |
+| 288.55 tok/s default / 304.5 with bf16 wires, 1 user, quiet box, 7 Dec | README, docs/qwen38.md | C281 `RESULTS.tsv` (see also c310 HF README) | measured (production build, quiet box, earlier day) |
+| 242 tok/s, 1 user, release gate (busy box) | docs/qwen38.md | GATE item 3 | measured; superseded by the parity run |
 | 746 tok/s, 16 users | README, docs/qwen38.md, docs/install.md, install.sh, CHANGES | GATE item 3 | measured |
 | 935 tok/s, 64 users | same | GATE item 3 | measured |
-| 306 tok/s, pure writing, 1 user | docs/qwen38.md | GATE item 3 | measured |
+| 306 tok/s, pure writing, 1 user, release gate | docs/qwen38.md | GATE item 3 | measured; superseded by the parity run (311.3) |
 | greedy output identical, 8/8 one at a time, 8/8 at once | docs/qwen38.md | GATE item 4 | measured |
 | load 70 s | docs/qwen38.md | GATE items 2 and 5 | measured |
 | KV pool 1,259,968 tokens at 64 slots, context 262,144 | docs/qwen38.md | GATE bench header | measured |
@@ -31,7 +36,7 @@ HF data: `hf/Intel_Qwen3.8-Flash-Next-W4A16-AutoRound.json`, `hf/incoai_Qwen3.8-
 | ~6.75-9.27 GiB/card left, ~7.5-10 GiB dense+runtime | docs/qwen38.md | upstream docs | not re-measured (KV pool above is measured) |
 | 2-card / 1-card VRAM, RAM, slot figures (29.02 GiB, ~73%, ~31%, 524K, 16/4 slots, 48/64 GiB) | docs/qwen38.md | `scripts/b70/serve-qwen38.sh`, upstream docs | settings = script; sizes not measured here |
 | table of defaults (slots 64/16/4, context 262144, prefix cache 24/8/8, reserve 1.6/0.25, kv int8-v4 heads, vision 1/0) | docs/qwen38.md | `scripts/b70/serve-qwen38.sh` lines 84-130 | checked against the script |
-| 4-card production 298 / 760 / 936 | scripts/b70/serve-qwen38.sh comment | build q38final2 earlier run | historic production figures, comment only |
+| 4-card production 298 / 760 / 936 | scripts/b70/serve-qwen38.sh comment | build q38final2, 7 Dec quiet-box run | historic production figures, comment only |
 | 306 installer checks, 36 router checks | docs/install.md, CHANGES.md | `tests/install/test-install.sh` (run 8 Dec 2026; timing checks flake under load, 2-5 per run on a host at load 10, a different set each time, also on HEAD) | measured |
 | ESTIMATE / "not yet measured": host-staged and 2-/1-card hard bench, gate-rows128, gate-q38-wins | docs/qwen38.md, README | no measurement exists | stated as pending |
 | kernel 7.0+, 26.44.40734.8, loader 1.34.0, oneAPI 2026.2, oneDNN 3.13 | docs/qwen38.md | scripts/b70/get-neo-26.44.sh, build scripts | not re-checked here |

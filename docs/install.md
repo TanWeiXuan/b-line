@@ -4,10 +4,10 @@
 
 `scripts/install.sh` takes an Ubuntu 26.04 machine with 1 or more Intel Arc Pro B70 / B65 cards (32 GB) to a served **Qwen3.8-Flash-Next** (`--model qwen38`, 4-card preset with PCIe root-complex safety checks) or **Qwen4-35B-A3B** (`--model qwen4`, on B-Line branches that include `qwen4_moe`) behind an OpenAI API, in one command. It calls the scripts in `scripts/b70/` and adds nothing of its own to the engine.
 
-**Credit:** B-Line is an unofficial modified copy of Niluthon's Xenithium (Apache-2.0). Qwen3.8-Flash-Next and Qwen4-35B-A3B are Qwen's. Intel's W4A16 checkpoint is [Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound). Speculative decoding uses third-party DFlash 2 drafters (credit RadixArk / upstream author; never re-hosted by B-Line — the installer downloads directly from Hugging Face to your disk).
+**Credit:** B-Line is an unofficial modified copy of Niluthon's Xenithium (Apache-2.0). Qwen3.8-Flash-Next and Qwen4-35B-A3B are Qwen's. Intel's W4A16 checkpoint is [Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) (181.2 GB, Qwen community licence `qwen-community-1.0`). Speculative decoding uses third-party DFlash 2 drafters (Qwen3.8: by Inco AI, Apache-2.0; never re-hosted by B-Line — the installer downloads directly from Hugging Face to your disk).
 
 **Status:**
-- **`--model qwen38`:** Verified on host with 302 fake-machine installer tests (`tests/install/test-install.sh`, including 4-card same-RC, cross-RC `host`/`topo`/`peer` refusal, `lspci -Dtv` fallback, unknown topology, 8-card 2x4 & interleaved `--pci` tips, 2-card/1-card RAM modes, and end-to-end download/serve/uninstall flows) plus 36 router tests (`tests/install/test-router.py`). Real-card end-to-end verification and exact checkpoint/drafter commit pinning are on the pre-publish checklist before public release.
+- **`--model qwen38`:** Verified on host with 306 fake-machine installer tests (`tests/install/test-install.sh`, including 4-card same-RC, cross-RC `host`/`topo`/`peer` refusal, `lspci -Dtv` fallback, unknown topology, 8-card 2x4 & interleaved `--pci` tips, 2-card/1-card RAM modes, and end-to-end download/serve/uninstall flows) plus 36 router tests (`tests/install/test-router.py`). Checkpoint and drafter are pinned to 40-hex commits with sha256 lists; the real-card release gate (8 Dec 2026, 4 cards, one root complex) passed output-exactness, 16 and 64 users, and the install check (see docs/qwen38.md).
 - **`--model qwen4`:** Run end-to-end on two Arc Pro B70 cards (5 Dec 2026) on the Qwen4 branch; note that the `q38-release` branch serves Qwen3.8-Flash-Next (`qwen4_exp`) only and reminds you to pass `--model qwen38` if `--model` is omitted.
 
 ```bash
@@ -24,14 +24,14 @@ Full hardware, PCIe topology, expected speeds, settings, and model-download plan
 
 - **Default layout:** 4 cards per copy (`--copies-of 4`, `XEN_SLOTS=64`, all 58.03 GiB of experts in VRAM) whenever 4 or more 32 GB cards are selected; automatically chooses 2-card (`--copies-of 2`, 16 slots, cold experts in RAM) on 2–3 cards or 1-card (`--copies-of 1`, 4 slots, cold experts in RAM) on 1 card. On 5–7 cards with `--copies-of 4`, leftover cards stay unused rather than mixing a full-VRAM 4-card copy with slower RAM-expert copies behind one router.
 - **PCIe root-complex safety check:** Before installing or serving any multi-card Qwen3.8 copy, the installer runs `scripts/b70/check-pcie-topo.py` (Linux sysfs `pciDDDD:BB` matching `src/util/transport.cpp`, with `lspci -Dtv` fallback):
-  - **All cards in one root complex:** selects direct P2P (`XEN_P2P_MODE=peer`) for full ~300 / ~760 / ~940 tok/s speed.
+  - **All cards in one root complex:** selects direct P2P (`XEN_P2P_MODE=peer`) for full ~300 (quiet box) / 746 / 935 tok/s speed.
   - **Cards split across multiple root complexes (or unknown topology):** with default `--p2p auto`, prints a clear warning and **automatically switches to host-staged mode (`XEN_P2P_MODE=host`)** so cards never issue cross-RC peer BAR writes that can trigger AMD EPYC Data Fabric sync floods / hard resets. If 4 cards on a larger machine share one root complex, it prints the exact `--pci ...` command to select them.
   - **Explicit `--p2p peer` across root complexes:** refused (STOP) unless you also pass `--unsafe-cross-rc`.
   - **Resident PLE in host-staged mode:** when `XEN_P2P_MODE != peer` and at least 96 GiB free RAM per copy is available, the installer automatically enables `XEN_PLE_RESIDENT=1` (as recommended by [docs/transport.md](transport.md)).
 - **Model-download plan:**
-  - **Phase 1 (now):** Downloads `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (~116 GB) into `<target>.part`, validates its structure and sha256 (when pinned manifest is present), and renames atomically into place. No local bake needed (step 5 skips straight to optional card clocks). Downloads the third-party DFlash 2 drafter directly from Hugging Face (never re-hosted; `--no-drafter` skips it).
+  - **Phase 1 (now):** Downloads `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (181.2 GB) into `<target>.part`, validates its structure and checks every large file against the pinned sha256 list `scripts/data/qwen38-model.sha256`, and renames atomically into place. No local bake needed (step 5 skips straight to optional card clocks). Downloads the third-party DFlash 2 drafter directly from Hugging Face (never re-hosted; `--no-drafter` skips it).
   - **Phase 2 (later):** B-Line's own symmetric int4 checkpoint (generic calibration data only) after quality checks pass.
-- **RAM and disk:** Minimum free host RAM per copy: **32 GiB** (TP4, or >= 96 GiB for `XEN_PLE_RESIDENT=1` in host-staged mode), **48 GiB** (TP2), **64 GiB** (TP1). Disk: ~122 GiB for the Intel AutoRound checkpoint + ~1 GiB for the drafter + 5 GiB margin.
+- **RAM and disk:** Minimum free host RAM per copy: **32 GiB** (TP4, or >= 96 GiB for `XEN_PLE_RESIDENT=1` in host-staged mode), **48 GiB** (TP2), **64 GiB** (TP1). Disk: ~169 GiB (181.2 GB) for the Intel AutoRound checkpoint + ~1 GiB for the drafter + 5 GiB margin.
 
 ## The steps
 
@@ -42,7 +42,7 @@ Each step prints one status line, is safe to run again, and is remembered in `~/
 | 1 | checks | OS, kernel (7.0 or newer, `xe` driver), cards (by PCI id: B70 `e223`, B65 `e222`; a 24 GB B60 is named and not used; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*`, RAM, disk, Docker/host check, free cards (render-node holder check), other GPU programs (`--share-host`), free ports, and (for `--model qwen38`) **PCIe root-complex topology** via `check-pcie-topo.py`. | nothing changed |
 | 2 | runtime | Intel compute-runtime `26.44.40734.8` + IGC `2.43.9` + gmmlib `22.10.2` unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (`git`, `cmake`, `ninja`, `g++`). Level Zero loader: system `libze1` + `libze-dev`, else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). Intel oneAPI 2026.2 + oneDNN 3.13 (found automatically, via `XEN_ONEAPI` / `ONEAPI_ROOT`, or `XEN_DNNL_ROOT`; if missing, explains Intel's official apt route and offers `scripts/install-deps.sh`). | downloads (asked); sudo only for oneAPI or build tools (asked) |
 | 3 | build | `scripts/b70/build.sh --test`: compiles with oneAPI 2026.2 and runs CPU host tests (`ctest -L host`). Log in `~/.local/share/bline/logs/build.log`. | 10–20 minutes |
-| 4 | model | Finds model and drafter files by content (`--model-dir`), else downloads via `hf` (resumable, sha256 verified when manifest is present, atomic `.part` rename). For `--model qwen38`: `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (~116 GB) + third-party DFlash 2 drafter (~1 GB, skipped with `--no-drafter`). | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
+| 4 | model | Finds model and drafter files by content (`--model-dir`), else downloads via `hf` (resumable, sha256 verified against the pinned list in `scripts/data/`, atomic `.part` rename). For `--model qwen38`: `Intel/Qwen3.8-Flash-Next-W4A16-AutoRound` (181.2 GB) + third-party DFlash 2 drafter (~1 GB, skipped with `--no-drafter`). | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
 | 5 | bake / clocks | Skipped for `--model qwen38` (Intel AutoRound int4 runs directly without local baking). Offers to apply the optional card clock (`min_freq = rp0_freq`) and PCIe ASPM `performance` settings only to the cards in use (root, non-permanent; old values saved once for `--uninstall`). | sudo only for clocks (asked) |
 | 6 | serve | Creates API key file (`~/.local/share/bline/api-key`, mode 600, never printed), matches PCI cards to Level Zero indices via `xenithium-probe devices` (checking direct peer access when `XEN_P2P_MODE != host`), writes `$BLINE_HOME/layout`, starts copies via `scripts/bline-ctl.sh`, and waits for `/health`. Idempotent if already serving the same healthy layout. | |
 | 7 | router + smoke test | With more than one copy, starts `scripts/bline-router.py` (with `--max-inflight $SLOTS`). Sends one test completion using the key file, verifies a keyless `/v1/models` call gets `401`, and prints URL, key path, and `bline-ctl.sh` commands. | |
@@ -82,9 +82,9 @@ Environment variables: `BLINE_HOME` (state, key, logs, spill; default `~/.local/
 |---:|---|---:|---:|---:|---|
 | 1 | 1 x TP1 (4 slots) | ~88.4 *(community ref)* | — | — | ~40 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 64 GiB RAM |
 | 2 | 1 x TP2 (16 slots) | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — | ~15–16 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 48 GiB RAM |
-| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~300** *(hard bench)* | **~760** *(hard bench)* | **~940** *(hard bench)* | All 58 GiB experts in VRAM; no router |
+| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~300** *(quiet box, hard bench)* | **746** *(hard bench)* | **935** *(hard bench)* | All 58 GiB experts in VRAM; no router |
 | 4 (cross RC) | 1 x TP4 (64 slots, `host`) | *pending card run* | *pending card run* | *pending card run* | Auto-selected by PCIe check; zero peer BAR writes; `XEN_PLE_RESIDENT=1` if >= 96 GiB RAM |
-| 8 (two RCs, 4 per RC) | 2 x TP4 behind router (`--max-inflight 64`) | ~300/copy | ~1,520 *(ESTIMATE ONLY)* | ~1,880 *(ESTIMATE ONLY)* | Multi-copy throughput is **ESTIMATE ONLY, not measured** |
+| 8 (two RCs, 4 per RC) | 2 x TP4 behind router (`--max-inflight 64`) | ~300/copy (quiet box) | ~1,492 *(ESTIMATE ONLY)* | ~1,870 *(ESTIMATE ONLY)* | Multi-copy throughput is **ESTIMATE ONLY, not measured** |
 
 ## Beside other servers (`--pci`, `--share-host`, `--no-serve`)
 
@@ -138,6 +138,6 @@ Overrides for all copies go in `~/.local/share/bline/copies.env` (the copies int
 ## Tests
 
 ```bash
-tests/install/test-install.sh /tmp/bline-inst-test   # 302 checks on fake machines (no GPU, no network, no sudo)
+tests/install/test-install.sh /tmp/bline-inst-test   # 306 checks on fake machines (no GPU, no network, no sudo)
 python3 -I tests/install/test-router.py              # 36 router checks against fake backends
 ```

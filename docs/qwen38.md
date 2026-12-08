@@ -12,18 +12,20 @@ A complete guide to running **Qwen3.8-Flash-Next** on **4 Intel Arc Pro B70 / B6
 
 ## Expected speeds
 
-Community reports on other inference engines see roughly **~85 tok/s on 1x Arc Pro B70** and **under 150 tok/s on 4 cards**. On **4x Arc Pro B70 in a single PCIe root complex**, B-Line measures **~300 tok/s for 1 user (production build)**, **773 tok/s total for 16 users**, and **934 tok/s total for 64 users** (release card gate; pure writing, 1 user, **311 tok/s**), on upstream Xenithium's hard benchmark.
+Community reports on other inference engines see roughly **~85 tok/s on 1x Arc Pro B70** and **under 150 tok/s on 4 cards**. On **4x Arc Pro B70 in a single PCIe root complex**, B-Line gives **~300 tok/s for 1 user on a quiet box** (production build, our measurement), **746 tok/s total for 16 users** and **935 tok/s total for 64 users** (release card gate, 8 Dec 2026), on upstream Xenithium's hard benchmark. Pure writing (fixed length, thinking off) with 1 user: **306 tok/s**. With the box busy (other programs running on the same host) the 1-user speed drops: the release build measured 242 tok/s while the machine was busy, and the production build 234.9 busy against 298.3 quiet.
+
+**Why one root complex.** For full speed all 4 cards must sit in **one PCIe root complex**. Inside one root complex the cards access each other's memory directly (direct card-to-card access), so partial results never take a detour through system RAM, and that is what makes ~300 tok/s for one user possible. Cards spread over several root complexes cannot do this safely, so B-Line switches them to a slower, safe host-staged mode (see below).
 
 | Setup | Cards | Transport (`XEN_P2P_MODE`) | Experts in VRAM | 1 user (tok/s) | 16 users total (tok/s) | 64 users total (tok/s) | Status / source |
 |---|---:|---|---|---:|---:|---:|---|
-| **B-Line 4-card preset (same PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **100%** (14.51 GiB/card) | **~300** *(production build; release re-measure pending)* | **773** | **934** | 16 / 64 users and pure writing (311 tok/s, 1 user) measured by the release card gate on 4x B70; 1 user ~300 is the production build (298) until re-measured on this preset |
+| **B-Line 4-card preset (same PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **100%** (14.51 GiB/card) | **~300** *(quiet box; production build, our measurement)* | **746** | **935** | 16 / 64 users and pure writing (306 tok/s, 1 user) measured by the release card gate (8 Dec 2026, 4x B70, greedy output identical to production 8/8). The release gate's 1-user run (242 tok/s) was taken on a busy box; the production build measured 298.3 quiet vs 234.9 busy |
 | Upstream Xenithium reference (easy bench, 220 W cap) | 4 x B70 (32 GB) | `peer` | 100% | 353 | 757 *(16 slots)* | — | Upstream `README.md` easy mode (different bench mix, 16 slots) |
 | **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (or `topo`) | **100%** (14.51 GiB/card) | *not yet measured by us* | *not yet measured by us* | *not yet measured by us* | Safe across root complexes (zero peer BAR writes); expected slower than same-RC `peer`; hard-bench numbers not yet measured by us (needs a cross-root-complex card window) |
 | **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` (same RC) or `host` | ~73% hot + ~15–16 GiB cold in RAM | *not yet measured by us* (upstream easy-bench ref ~145) | *not yet measured by us* (upstream easy-bench ref ~214) | — *(max 16 slots)* | Upstream easy-bench reference only; not yet measured by us on this build |
 | **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~31% hot + ~40 GiB cold in RAM | ~88.4 at 262K *(community result by a Reddit tester — not our measurement)* | — *(default 4 slots)* | — | Reddit tester's community run on 9950X + 1x B70 (`XEN_MOE_CPU=avx512`, 22 threads); hard-bench on this build not yet measured by us |
 | Other engines (community reports) | 1x / 4x B70 | — | — | ~85 (1x) / <150 (4x) | — | — | Public community reports |
 
-> **Honesty note:** Only the 4-card single-root-complex hard-bench figures (~300 production / 773 / 934 tok/s) are our measured B-Line Qwen3.8 headline numbers. Multi-copy 8-card layouts (`2 x 4` cards behind `bline-router.py`) are **estimates only** (`ESTIMATE ONLY, not measured`). Host-staged (`XEN_P2P_MODE=host` / `topo`) throughput and final release-build re-measurements are part of our pre-publish card verification checklist.
+> **Honesty note:** Only the 4-card single-root-complex hard-bench figures (~300 quiet-box production / 746 / 935 tok/s) are our measured B-Line Qwen3.8 headline numbers. Multi-copy 8-card layouts (`2 x 4` cards behind `bline-router.py`) are **estimates only** (`ESTIMATE ONLY, not measured`). Host-staged (`XEN_P2P_MODE=host` / `topo`) throughput and final release-build re-measurements are part of our pre-publish card verification checklist.
 
 ---
 
@@ -35,13 +37,13 @@ In Intel's symmetric int4 (`group_size=128`) checkpoint, the 24,576 routed exper
 
 | Layout | Routed experts per card | Dense + runtime + DFlash 2 per card | Remaining VRAM per card (KV pool) | Cold experts in host RAM | Min free host RAM (installer) | Default slots (`XEN_SLOTS`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **4 x 32 GB (TP4, recommended)** | **14.51 GiB** | ~7.5–10.0 GiB | ~6.75–9.27 GiB (**~1.86M–2.83M tok** `int8` split by tokens) | **0 GiB (all in VRAM)** | **32 GiB** *(>= 96 GiB recommended in host-staged mode for `XEN_PLE_RESIDENT=1`)* | **64** |
+| **4 x 32 GB (TP4, recommended)** | **14.51 GiB** | ~7.5–10.0 GiB | ~6.75–9.27 GiB (production setting `int8-v4`, heads split: **1,259,968 tok** measured at 64 slots) | **0 GiB (all in VRAM)** | **32 GiB** *(>= 96 GiB recommended in host-staged mode for `XEN_PLE_RESIDENT=1`)* | **64** |
 | **2 x 32 GB (TP2, RAM experts)** | 29.02 GiB total (~21 GiB hot fit) | ~7.6 GiB | ~2.2 GiB (**524K tok** `int8-v4`) | **~15–16 GiB** (`XEN_MOE_CPU=auto`, `XEN_KV_LEND=on`) | **48 GiB** | **16** |
 | **1 x 32 GB (TP1, RAM experts)** | 58.03 GiB total (~18 GiB hot fit) | ~8.2 GiB | ~4.4 GiB (**524K tok** `int8-v4`) | **~40 GiB** (`XEN_MOE_CPU=auto`, `XEN_KV_LEND=on`) | **64 GiB** | **4** |
 
 ### Why 4 cards are the sweet spot
 
-On 4 x 32 GB Arc Pro B70 / B65 cards, **every single routed expert fits in VRAM** (14.51 GiB/card). The CPU expert path (`XEN_MOE_CPU=off`) never runs, PCIe is never stalled streaming cold expert weights, and ~6.75–9.27 GiB/card remains for an `int8` KV cache split across token pairs (`XEN_KV_SPLIT=tokens`, holding ~1.86M tokens at 64 slots or ~2.56M–2.83M tokens at 16 slots, with YaRN per-request scaling up to 1,048,576 context).
+On 4 x 32 GB Arc Pro B70 / B65 cards, **every single routed expert fits in VRAM** (14.51 GiB/card). The CPU expert path (`XEN_MOE_CPU=off`) never runs, PCIe is never stalled streaming cold expert weights, and ~6.75–9.27 GiB/card remains for the KV cache. With the production setting (`XEN_KV=int8-v4`, `XEN_KV_SPLIT=heads`) the release gate measured a pool of **1,259,968 tokens** at 64 slots and 262,144 context; YaRN per-request scaling reaches 1,048,576 on request. The larger `XEN_KV_SPLIT=tokens` pool is opt-in and not part of the measured production setup.
 
 ### 2-card and 1-card modes (experts in host RAM)
 
@@ -74,7 +76,7 @@ If you have 1 or 2 Arc Pro B70 / B65 cards, B-Line still runs Qwen3.8-Flash-Next
 
 In default direct-P2P mode (`XEN_P2P_MODE=peer`), all 4 cards exchange partial sums, MoE activations, and tiny 4-byte readiness flags directly across PCIe BAR memory on every layer and decode step.
 
-- **All 4 cards in ONE PCIe root complex** (either behind a single 4-slot PCIe switch/riser or on root ports of the same CPU root complex): direct P2P stays local to that root complex or switch. This is where B-Line achieves **~300 tok/s (1 user, production) / 773 tok/s (16 users) / 934 tok/s (64 users)** with `0` PCIe/xe faults.
+- **All 4 cards in ONE PCIe root complex** (either behind a single 4-slot PCIe switch/riser or on root ports of the same CPU root complex): direct P2P stays local to that root complex or switch. This is where B-Line achieves **~300 tok/s (1 user, quiet box, production) / 746 tok/s (16 users) / 935 tok/s (64 users)** with `0` PCIe/xe faults.
 - **Cards split across TWO OR MORE PCIe root complexes** (common on dual-socket servers and AMD EPYC 7xx2/7xx3/9xx4 multi-die boards where slots belong to different NBIO root complexes such as `0000:00`, `0000:40`, `0000:80`, `0000:c0`): sustained direct GPU-to-GPU peer BAR writes and zero-backoff spin-polling across root complexes can trigger **AMD EPYC Data Fabric sync floods, PCIe Completion Timeouts (CTOs), and hard machine resets**.
 
 ### How to check your machine's PCIe layout
@@ -172,11 +174,11 @@ scripts/b70/build.sh --test           # Release AOT build for Battlemage (bmg) +
 ```bash
 pipx install huggingface_hub && pipx ensurepath   # open a new shell if newly installed
 hf download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --revision 4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897 --local-dir ~/models/qwen38-w4a16-intel
-# Optional but strongly recommended for ~300 tok/s 1-user speed (third-party drafter; check its HF page licence):
+# Optional but strongly recommended for ~300 tok/s 1-user speed on a quiet box (third-party drafter by Inco AI, Apache-2.0):
 hf download incoai/Qwen3.8-Flash-Next-DFlash2 --revision a22a1744e85c17364dcc54a6a420af7135d4c7f6 --local-dir ~/models/qwen38-flash-next-dflash2
 ```
 
-*(Exact 40-hex `--revision` hashes and `scripts/data/qwen38-*.sha256` checksum lists will be pinned before the public release is published.)*
+*(Both 40-hex `--revision` hashes above are the pinned commits. The matching `sha256sum -c` lists ship in this repository at `scripts/data/qwen38-model.sha256` and `scripts/data/qwen38-drafter.sha256`; `scripts/install.sh --model qwen38` checks every listed file after it downloads.)*
 
 ### 4. Check PCIe layout and Level Zero card indices
 
@@ -287,10 +289,10 @@ B-Line ships **no model weights** in this repository. Downloads follow a two-pha
 
 ### Phase 1 (Now — Public Release)
 
-1. **Main checkpoint:** [`Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) (~116 GB, symmetric int4 group 128 + FP8 PLE).
+1. **Main checkpoint:** [`Intel/Qwen3.8-Flash-Next-W4A16-AutoRound`](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound) (181.2 GB in 29 files at the pinned revision, symmetric int4 group 128 + FP8 PLE).
    - Ready to serve directly with zero local baking time and zero extra baking disk space.
-   - Downloaded via `hf download` into `<target>.part`, validated by content (`qwen4_exp`, symmetric int4 g128, all index shards present) and `sha256sum` against a pinned manifest (`scripts/data/qwen38-w4a16-intel.sha256`, to be generated at a pinned 40-hex commit before public publish), then atomically renamed into place.
-2. **Speculative drafter (optional, on by default; `--no-drafter` skips it):** Third-party DFlash 2 drafter ([`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), ~1 GB; credit RadixArk / upstream author).
+   - Downloaded via `hf download` into `<target>.part`, validated by content (`qwen4_exp`, symmetric int4 g128, all index shards present) and `sha256sum -c` against the pinned manifest `scripts/data/qwen38-model.sha256` (generated from the HF API listing at revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897`), then atomically renamed into place.
+2. **Speculative drafter (optional, on by default; `--no-drafter` skips it):** Third-party DFlash 2 drafter ([`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), 1.2 GB in 6 files at the pinned revision; by **Inco AI**, Apache-2.0 — see the credit at the top of this page).
    - **Never re-hosted by B-Line.** Always fetched directly from its upstream Hugging Face repository to the user's local disk, with a prompt reminding users to check the licence on its Hugging Face page.
 
 ### Phase 2 (Later — B-Line's Own int4 Checkpoint)
@@ -329,6 +331,8 @@ scripts/gate-q38-wins.sh
 
 ## Known limits and pre-publish status
 
-- **Pre-publish card verification:** This release branch (`q38-release`) has passed all CPU/host checks and 302 fake-machine installer tests + 36 router tests on host. Before publishing publicly, final real-card verification on 4x Arc Pro B70 must confirm the release-build hard-bench numbers (~300 / ~760 / ~940 same-RC), measure cross-RC `XEN_P2P_MODE=host` / `topo`, run `gate-rows128.sh` and `gate-q38-wins.sh`, confirm exact Qwen3.8 DFlash 2 repo/owner/licence/`--drafter-feat-tap`, and pin 40-hex commits + `scripts/data/qwen38-*.sha256` manifests.
+- **Release card gate (8 Dec 2026, 4x B70, one root complex):** greedy output identical to production (8 of 8 one at a time, 8 of 8 at once), 16 users 746 tok/s, 64 users 935 tok/s, pure writing 306 tok/s, load 70 s, no new card or PCIe faults. The 1-user run measured 242 tok/s on a busy box; the ~300 figure is the production build on a quiet box (298.3 quiet vs 234.9 busy, same build), not yet re-run on a quiet box with the release build.
+- **Still not measured by us:** cross-root-complex `XEN_P2P_MODE=host` / `topo` speeds (needs a card window across two root complexes), 2-card and 1-card hard-bench speeds, and the opt-in `scripts/gate-rows128.sh` / `scripts/gate-q38-wins.sh` GPU gates on this release build. Those switches are off by default.
+- **Checksums:** `scripts/data/qwen38-model.sha256` and `qwen38-drafter.sha256` hold the sha256 of every large (LFS) file at the pinned revisions, taken from the Hugging Face API. The small files have no sha256 in the API; for those the lists carry the git blob id and the `--revision` pin is the check; mark them 'verify after download'.
 - **Vision + 4 cards:** Enabling `XEN_VISION=1` takes ~0.7 GiB/card from the KV pool (on 2-card/1-card modes it also displaces a slice of hot experts into host RAM). `XEN_QWEN38_MROPE=1` requires `XEN_VISION=1` and is refused with YaRN tiers.
 - **Cross-RC direct P2P:** Never force `--p2p peer --unsafe-cross-rc` across PCIe root complexes on AMD EPYC hosts unless you specifically accept the risk of PCIe completion timeouts and hard resets.

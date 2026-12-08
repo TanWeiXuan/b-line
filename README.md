@@ -12,18 +12,25 @@
 **Credit:** Xenithium is Niluthon's native C++20 / SYCL / ESIMD inference engine (Apache-2.0); B-Line is our unofficial
 modified fork on top of it. **Qwen3.8-Flash-Next** is Qwen's model. The public W4A16 int4 checkpoint is Intel's
 ([Intel/Qwen3.8-Flash-Next-W4A16-AutoRound](https://huggingface.co/Intel/Qwen3.8-Flash-Next-W4A16-AutoRound)).
-Speculative decoding uses the third-party **DFlash 2** drafter architecture (credit RadixArk and the upstream drafter
-author, [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)); B-Line
-**never re-hosts** any drafter or third-party weights — the installer downloads directly from Hugging Face to your disk.
+The checkpoint (181.2 GB, revision `4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897`) is under the Qwen community licence
+(`qwen-community-1.0`). Speculative decoding uses the third-party **DFlash 2** drafter by **Inco AI**
+([`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), Apache-2.0, revision
+`a22a1744e85c17364dcc54a6a420af7135d4c7f6`); B-Line **never re-hosts** any drafter or third-party weights — the installer
+downloads directly from Hugging Face to your disk and checks every large file against a pinned sha256 list.
 
 Community reports with other inference engines see roughly **~85 tok/s on 1x Arc Pro B70** and **under 150 tok/s on
-4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measures **~300 tok/s (1 user) / ~760 tok/s (16 users
-total) / ~940 tok/s (64 users total)** on upstream Xenithium's hard benchmark (all 58.03 GiB of symmetric int4 experts
-in VRAM, `int8` token-split KV cache, DFlash 2 drafter, 64 slots).
+4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measures **~300 tok/s for 1 user on a quiet box
+(production build, our measurement) / 746 tok/s for 16 users together / 935 tok/s for 64 users together** on upstream
+Xenithium's hard benchmark (all 58.03 GiB of symmetric int4 experts in VRAM, `int8-v4` KV cache, DFlash 2 drafter, 64
+slots). The 1-user speed drops when other programs keep the box busy (242 tok/s measured that way).
+
+**Why one root complex:** inside one PCIe root complex the 4 cards access each other directly (direct card-to-card
+access), with no detour through system RAM. That is what makes this speed possible, so put all 4 cards in one root
+complex. If they are not, the installer switches to a slower, safe mode on its own.
 
 | Setup | Cards | Transport (`XEN_P2P_MODE`) | 1 user (tok/s) | 16 users total (tok/s) | 64 users total (tok/s) | Notes |
 |---|---:|---|---:|---:|---:|---|
-| **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~300** | **~760** | **~940** | Measured on upstream hard bench (all 58 GiB experts in VRAM; final release-build re-check before publish) |
+| **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~300** *(quiet box)* | **746** | **935** | Measured on upstream hard bench (all 58 GiB experts in VRAM). 16 / 64 users: release card gate, 8 Dec 2026; 1 user: production build on a quiet box (release build measured 242 on a busy box) |
 | **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (auto-selected) | *pending card run* | *pending card run* | *pending card run* | Safe across PCIe root complexes (zero peer BAR writes; prevents EPYC Data Fabric CTO resets) |
 | **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — *(max 16 slots)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM |
 | **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~88.4 *(community ref)* | — *(4 slots)* | — | ~40 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 64 GiB free RAM |

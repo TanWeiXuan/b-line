@@ -671,7 +671,7 @@ chk "--help lists --model qwen38 and --p2p" bash -c "'$RR/scripts/install.sh' --
 PCI_RCS=00,00,00,00 SHARED_SW=1 machine q38_same 4
 inst --model qwen38 --dry-run --port $BP
 chk "qwen38 4 cards same RC: exit 0, peer P2P, 64 slots, no router, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'all 4 cards share one root complex (pci0000:00; shared-switch) -> direct P2P safe' <<<\"\$1\" && grep -q 'XEN_P2P_MODE=peer XEN_SLOTS=64' <<<\"\$1\" && grep -q 'serve-qwen38.sh' <<<\"\$1\" && ! grep -q 'router: port' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
-chk "qwen38 4 cards same RC: measured ~300/~760/~940 speeds + Intel AutoRound + third-party drafter credit" bash -c "grep -q '1 user ~300 tok/s; 16 users together ~760 tok/s; 64 users together ~940 tok/s' <<<\"\$1\" && grep -q 'Intel/Qwen3.8-Flash-Next-W4A16-AutoRound' <<<\"\$1\" && grep -q 'NEVER re-hosted by B-Line' <<<\"\$1\"" _ "$OUT"
+chk "qwen38 4 cards same RC: measured ~300/746/935 speeds + Intel AutoRound + third-party drafter credit" bash -c "grep -q '1 user ~300 tok/s on a quiet box; 16 users together 746 tok/s; 64 users together 935 tok/s' <<<\"\$1\" && grep -q 'Intel/Qwen3.8-Flash-Next-W4A16-AutoRound' <<<\"\$1\" && grep -q 'NEVER re-hosted by B-Line' <<<\"\$1\"" _ "$OUT"
 # direct check-pcie-topo.py exit codes: 0 (same-RC), 3 (cross-RC), 4 (unknown), 2 (bad arg)
 chk "check-pcie-topo.py exit 0 on same-RC 4 cards" python3 -I "$REPO/scripts/b70/check-pcie-topo.py" --sysfs "$D/sys" --no-lspci --pci 03:00.0,04:00.0,05:00.0,06:00.0
 chk "check-pcie-topo.py exit 2 on invalid PCI address" bash -c "python3 -I '$REPO/scripts/b70/check-pcie-topo.py' --pci not-a-bdf >/dev/null 2>&1; [ \$? = 2 ]"
@@ -787,6 +787,16 @@ rm -f "$D/hf-bad"
 Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+152))
 inst --uninstall --yes --purge-models
 chk "qwen38 --uninstall --purge-models: removes downloaded Qwen3.8 checkpoint and drafter" bash -c "[ $RC = 0 ] && [ ! -e '$D/home/models/qwen38-w4a16-intel' ] && [ ! -e '$D/home/models/qwen38-flash-next-dflash2' ]"
+
+# the pinned checksum lists: shipped lists are well formed; an older checkout's list name still works; no list = refused
+chk "shipped qwen38 checksum lists: 19 + 2 sha256sum lines, 64 hex, no path with .. or a leading /" bash -c "[ \$(grep -vc '^#' '$REPO/scripts/data/qwen38-model.sha256') = 19 ] && [ \$(grep -vc '^#' '$REPO/scripts/data/qwen38-drafter.sha256') = 2 ] && ! grep -v '^#' '$REPO/scripts/data/qwen38-model.sha256' '$REPO/scripts/data/qwen38-drafter.sha256' | grep -Evq ':[0-9a-f]{64}  [A-Za-z0-9_./-]+\$' && ! grep -v '^#' '$REPO/scripts/data/qwen38-model.sha256' | awk '{print \$2}' | grep -E '(^/|\.\.)'"
+chk "shipped qwen38 installer pins both revisions to the 40-hex commits of this release" bash -c "grep -q '^Q38_REV=\\\${BLINE_Q38_REV:-4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897}\$' '$REPO/scripts/install.sh' && grep -q '^Q38_DRAFT_REV=\\\${BLINE_Q38_DRAFT_REV:-a22a1744e85c17364dcc54a6a420af7135d4c7f6}\$' '$REPO/scripts/install.sh'"
+PCI_RCS=00,00,00,00 machine q38_oldname 4 256; mv "$D/data/qwen38-model.sha256" "$D/data/qwen38-w4a16-intel.sha256"; mv "$D/data/qwen38-drafter.sha256" "$D/data/qwen38-flash-next-dflash2.sha256"
+Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+154))
+chk "qwen38 list under the old file names: still checked, install completes" bash -c "[ $RC = 0 ] && grep -q 'matches its sha256' <<<\"\$1\" && [ -f '$D/home/models/qwen38-w4a16-intel/config.json' ]" _ "$OUT"
+PCI_RCS=00,00,00,00 machine q38_nolist 4 256; rm -f "$D/data/qwen38-model.sha256" "$D/data/qwen38-drafter.sha256"
+Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+156))
+chk "qwen38 pinned revision without a checksum list: refused before any download" bash -c "[ $RC != 0 ] && grep -q 'no checksum list for Intel/Qwen3.8-Flash-Next-W4A16-AutoRound' <<<\"\$1\" && ! grep -q '^hf ' '$D/calls.log'" _ "$OUT"
 
 echo
 echo "$PASS passed, $FAIL failed"

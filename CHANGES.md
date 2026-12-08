@@ -19,9 +19,9 @@ mean thinking off), and bug fixes in the server, batch engine, and Tier-2 KV spi
 
 - **Documentation:**
   - `README.md`: added B-Line header, Apache-2.0 §4(b) unofficial-copy notice, and Qwen3.8-Flash-Next section
-    (crediting Niluthon's Xenithium, Qwen, Intel AutoRound, and RadixArk / upstream DFlash 2 drafter without
-    re-hosting; community ~85 / <150 tok/s context vs B-Line ~300 / ~760 / ~940 tok/s on 4x B70 in one PCIe root
-    complex; 4/2/1-card and host-staged summary; quick start).
+    (crediting Niluthon's Xenithium, Qwen, Intel AutoRound, and Inco AI's DFlash 2 drafter (Apache-2.0) without
+    re-hosting, Qwen community licence for the Intel checkpoint; community ~85 / <150 tok/s context vs B-Line ~300
+    (quiet box) / 746 / 935 tok/s on 4x B70 in one PCIe root complex; 4/2/1-card and host-staged summary; quick start).
   - `docs/qwen38.md`: complete Qwen3.8-Flash-Next guide covering 4-card VRAM math (all 58.03 GiB experts in VRAM),
     2-card and 1-card modes with cold experts in host RAM, why one PCIe root complex matters vs host-staged mode across
     root complexes, expected speeds, core and opt-in settings, manual setup, card clocks, and two-phase model-download
@@ -34,8 +34,8 @@ mean thinking off), and bug fixes in the server, batch engine, and Tier-2 KV spi
   - `scripts/b70/check-pcie-topo.py`: read-only PCIe root-complex and switch topology checker matching
     `src/util/transport.cpp` sysfs `pciDDDD:BB` rules with `lspci -Dtv` fallback (exit codes: 0 same-RC, 3 cross-RC, 4
     unknown, 2 bad args; JSON output + `--pci` quad suggestion).
-  - `scripts/b70/serve-qwen38.sh`: B-Line Qwen3.8 launcher supporting 4-card TP4 preset (`XEN_SLOTS=64`, `XEN_KV=int8`,
-    `XEN_KV_SPLIT=tokens`, `XEN_MOE_CPU=off`, `XEN_P2P_MODE=peer`), 2-card TP2 (`XEN_SLOTS=16`, `XEN_KV=int8-v4`,
+  - `scripts/b70/serve-qwen38.sh`: B-Line Qwen3.8 launcher supporting 4-card TP4 preset (`XEN_SLOTS=64`, `XEN_KV=int8-v4`,
+    `XEN_KV_SPLIT=heads`, `XEN_MOE_CPU=off`, `XEN_P2P_MODE=peer`), 2-card TP2 (`XEN_SLOTS=16`, `XEN_KV=int8-v4`,
     `XEN_MOE_CPU=auto`), and 1-card TP1 (`XEN_SLOTS=4`, `XEN_KV=int8-v4`, `XEN_MOE_CPU=auto`), plus B-Line defaults
     (`XEN_UNCOMPRESSED=peer`, `XEN_MARKUP_GUARD=1`, `XEN_REPETITION_DETECTION`, `XEN_PC_MARK_LAST=1`,
     `XEN_PC_SLOT_RESERVE=1`, async batched Tier-2 KV spill when `--kv-spill-dir` is passed).
@@ -51,7 +51,7 @@ mean thinking off), and bug fixes in the server, batch engine, and Tier-2 KV spi
     `scripts/container-check.sh`, `scripts/oneapi-env.sh`, and `scripts/start-server.sh` (`XEN_UNCOMPRESSED`
     validation, `XEN_OTHER_SERVER_OK`, container-check guard).
 - **Tests (host, no GPU / no network / no sudo):**
-  - `tests/install/test-install.sh` (302 checks, 0 failed): full fake-machine installer suite covering Qwen3.8 4-card
+  - `tests/install/test-install.sh` (306 checks; a few timing checks can fail on a heavily loaded host, a different few each run, and pass on rerun): full fake-machine installer suite covering Qwen3.8 4-card
     same-RC, cross-RC `host`/`topo`/`peer` refusal + `--unsafe-cross-rc`, `lspci -Dtv` fallback, unknown topology,
     8-card `2 x 4` + interleaved `--pci` tips, 5-card leftover warning, 2-card/1-card RAM modes, `--no-drafter`,
     `--model-dir`, end-to-end download/serve/smoke/401/rerun/uninstall/purge, and Qwen4 regression compatibility.

@@ -32,7 +32,7 @@ topology checker, router, and documentation.
 
 Credits for weights and drafters (none are shipped or re-hosted in this repository): Qwen3.8-Flash-Next is Qwen's model;
 the public W4A16 checkpoint is Intel's (Intel/Qwen3.8-Flash-Next-W4A16-AutoRound); speculative decoding uses the
-third-party DFlash 2 drafter architecture (credit RadixArk and the upstream checkpoint author, never re-hosted by
-B-Line). The original LICENSE (Apache-2.0) is kept unchanged, and all upstream copyright, patent, trademark, and
+third-party DFlash 2 drafter by Inco AI (incoai/Qwen3.8-Flash-Next-DFlash2, Apache-2.0, never re-hosted by B-Line). Intel's
+checkpoint is under the Qwen community licence (qwen-community-1.0) of the original model. The original LICENSE (Apache-2.0) is kept unchanged, and all upstream copyright, patent, trademark, and
 attribution notices above are retained. These modifications are unofficial, are not endorsed by Niluthon, and have not
 been contributed upstream.

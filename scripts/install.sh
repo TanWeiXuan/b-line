@@ -17,7 +17,7 @@
 # scripts/data/*.sha256), so step 5 (the bake) is skipped; --bits 8 takes the 8-bit one (about 60 GB). --from-source
 # downloads Qwen's BF16 originals (about 106 GB) and bakes them (step 5) instead.
 # For --model qwen38: Step 4 downloads Intel/Qwen3.8-Flash-Next-W4A16-AutoRound (public int4 checkpoint; no bake needed)
-# and the third-party DFlash 2 drafter (never re-hosted; --no-drafter skips it), checks PCIe root-complex layout via
+# and the third-party DFlash 2 drafter by Inco AI (never re-hosted; --no-drafter skips it), checks PCIe root-complex layout via
 # sysfs / lspci (auto-selecting XEN_P2P_MODE=host when cards span multiple root complexes), and serves the 4-card preset
 # (or 2-card / 1-card with cold experts in host RAM). See docs/qwen38.md and docs/install.md. --help lists every flag.
 set -euo pipefail
@@ -65,15 +65,22 @@ unset BITS; BITS=4
 
 # ---- pinned sources (Qwen3.8-Flash-Next) ------------------------------------------------------------------------
 # Phase 1: Intel's public AutoRound W4A16 checkpoint now (no local bake needed); Phase 2: B-Line's own int4 checkpoint
-# later after quality checks (generic calibration only). Revisions are pinned to 40-hex commits before publishing.
+# later after quality checks (generic calibration only). Both are pinned to the 40-hex commits measured for this release:
+# every download below passes --revision, and sha256sum -c checks every listed file against scripts/data/ afterwards.
 Q38_REPO=${BLINE_Q38_REPO:-Intel/Qwen3.8-Flash-Next-W4A16-AutoRound}
-Q38_REV=${BLINE_Q38_REV:-UNPINNED}
-Q38_MANIFEST=qwen38-w4a16-intel.sha256
-Q38_DL_GIB=116 Q38_NEED_GIB=122
-# Third-party DFlash 2 drafter (credit RadixArk / upstream author; NEVER re-hosted by B-Line; downloaded directly from HF)
+# Intel's checkpoint at this commit: 181.2 GB (181240433939 bytes) in 29 files, 19 of them LFS (HF API, .siblings[])
+Q38_REV=${BLINE_Q38_REV:-4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897}
+# scripts/data/qwen38-model.sha256: '<sha256>  <file>' for every LFS blob of that revision, '#' lines for the small
+# non-LFS files. Q38_MANIFEST_OLD is the same list under the name earlier checkouts use; the first one found wins.
+Q38_MANIFEST=qwen38-model.sha256
+Q38_MANIFEST_OLD=qwen38-w4a16-intel.sha256
+Q38_DL_GIB=181 Q38_NEED_GIB=175          # 181.2 GB to download; 168.8 GiB on disk, plus a spare
+# Third-party DFlash 2 drafter by Inco AI (Apache-2.0; NEVER re-hosted by B-Line; downloaded directly from HF)
 Q38_DRAFT_REPO=${BLINE_Q38_DRAFT_REPO:-incoai/Qwen3.8-Flash-Next-DFlash2}
-Q38_DRAFT_REV=${BLINE_Q38_DRAFT_REV:-UNPINNED}
-Q38_DRAFT_MANIFEST=qwen38-flash-next-dflash2.sha256
+# Inco AI's drafter at this commit: 1.2 GB (1206437758 bytes) in 6 files, 2 of them LFS (HF API)
+Q38_DRAFT_REV=${BLINE_Q38_DRAFT_REV:-a22a1744e85c17364dcc54a6a420af7135d4c7f6}
+Q38_DRAFT_MANIFEST=qwen38-drafter.sha256
+Q38_DRAFT_MANIFEST_OLD=qwen38-flash-next-dflash2.sha256
 Q38_DRAFT_DL_GIB=1
 Q38_SERVED_NAME=qwen38-flash-next-w4a16-intel
 Q38_ENV_ID=qwen38-w4a16-intel
@@ -484,15 +491,15 @@ layout_summary() {
     if [ $t4 -gt 0 ]; then
       if [ "$P2P_EFF" = peer ]; then
         if [ -z "$ROUTER_PORT" ]; then
-          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~300 tok/s; 16 users together ~760 tok/s; 64 users together ~940 tok/s"
-          info "(community reports ~85 tok/s on 1x B70 and under 150 on 4 cards with other engines; exact final-build re-measurement pending pre-publish check)"
+          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~300 tok/s on a quiet box; 16 users together 746 tok/s; 64 users together 935 tok/s"
+          info "(community reports ~85 tok/s on 1x B70 and under 150 on 4 cards with other engines; 1-user speed drops when other programs keep the box busy)"
         else
-          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~300 tok/s; 16 users ~760 tok/s; 64 users ~940 tok/s."
-          info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t4*760)) tok/s at 16 users/copy, about $((t4*940)) tok/s at 64 users/copy"
+          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~300 tok/s on a quiet box; 16 users 746 tok/s; 64 users 935 tok/s."
+          info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t4*746)) tok/s at 16 users/copy, about $((t4*935)) tok/s at 64 users/copy"
           info "(multi-copy router and host contention are not measured on this layout)"
         fi
       else
-        info "speed (host-staged / topology transport, XEN_P2P_MODE=$P2P_EFF): safe across PCIe root complexes; slower than direct-P2P same-RC (~300 / ~760 / ~940 tok/s); exact host-staged hard-bench numbers pending verification on this build"
+        info "speed (host-staged / topology transport, XEN_P2P_MODE=$P2P_EFF): safe across PCIe root complexes; slower than direct-P2P same-RC (~300 quiet box / 746 / 935 tok/s); exact host-staged hard-bench numbers pending verification on this build"
       fi
     elif [ $t2 -gt 0 ]; then
       info "speed (2 cards, cold experts in host RAM): upstream standard-bench reference ~145 tok/s (1 user) / ~214 tok/s (16 users); hard-bench on this build not measured (4 cards keep all 58 GiB of experts in VRAM)"
@@ -585,7 +592,7 @@ uninstall() {
 [ $UNINSTALL = 1 ] && uninstall
 
 if [ "$MODEL_KIND" = qwen38 ]; then
-  say "${B}B-Line install (Qwen3.8-Flash-Next)$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; DFlash 2 drafter third-party (RadixArk / upstream, never re-hosted)"
+  say "${B}B-Line install (Qwen3.8-Flash-Next)$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; DFlash 2 drafter by Inco AI (Apache-2.0, never re-hosted)"
 else
   say "${B}B-Line install$([ $DRY = 1 ] && echo ' (dry run: nothing is changed)')${Z}   built on Niluthon's Xenithium; drafter by RadixArk"
 fi
@@ -1104,6 +1111,33 @@ verify_sums() {  # verify_sums DIR MANIFEST NAME
   info "checking sha256 of $3 (reads every file once)"
   ( cd "$1" && sha256sum --quiet -c "$2" ) || return 1
 }
+# ---- Qwen3.8 integrity: the pinned revision's own list, scripts/data/qwen38-model.sha256 and qwen38-drafter.sha256 ----
+# Both lists are sha256sum -c format: one '<sha256>  <file>' line per LFS blob of the pinned revision, and '#' comment
+# lines for the small non-LFS files (they carry no lfs.sha256, so --revision covers them; GNU coreutils sha256sum
+# ignores '#' lines, so they are harmless here). A file that does not match is never renamed into place: the failing
+# names are printed and the installer stops with a non-zero exit.
+q38_sums() {  # q38_sums NEW OLD : the list to use ($DATA/NEW, else $DATA/OLD for a checkout that still has the old name)
+  local n
+  for n in "$1" "$2"; do
+    if [ -n "$n" ] && [ -f "$DATA/$n" ]; then printf '%s\n' "$DATA/$n"; return 0; fi
+  done
+  return 1
+}
+q38_verify() {  # q38_verify DIR MANIFEST NAME : sha256sum -c every listed file in DIR; stops, naming each bad or absent one
+  local dir=$1 man=$2 name=$3 out rc=0 bad
+  [ -f "$man" ] || die "the checksum list $man for $name is missing: it carries the sha256 of every file of the pinned revision. Put it back in scripts/data/ and run again."
+  [ -s "$man" ] || die "the checksum list $man for $name is empty: there is nothing to check against. Put it back in scripts/data/ and run again."
+  if [ $DRY = 1 ]; then plan "check sha256 of $name files against $(basename "$man")"; return 0; fi
+  info "checking sha256 of $name against $(basename "$man") (reads every file once)"
+  out=$( cd "$dir" && sha256sum --quiet -c "$man" 2>&1 ) || rc=$?
+  if [ "$rc" != 0 ]; then
+    if [ -n "$out" ]; then printf '%s\n' "$out" >&2; fi
+    bad=$(sed -n 's/^\(.*\): FAILED.*/\1/p' <<<"$out" | awk '{printf "%s%s", sep, $0; sep=", "}')
+    [ -n "$bad" ] || bad="a file listed in $(basename "$man")"
+    die "sha256 check of $name failed: $bad does not match its sha256 (or is missing) in $dir. Delete those files and run again: the download resumes and fetches them anew."
+  fi
+  ok "$name: every file in $(basename "$man") matches its sha256"
+}
 # a check that passed is remembered (state "verified:DIR"); one that failed is run again next time
 verified() { [ -f "$STATE" ] && grep -qxF "verified:$1" "$STATE"; }
 mark_verified() { [ $DRY = 1 ] && return 0; mkhome; grep -qxF "verified:$1" "$STATE" 2>/dev/null || echo "verified:$1" >> "$STATE"; }
@@ -1134,15 +1168,27 @@ need_hf() {  # the hf command, or a plain way to get it
 if [ "$MODEL_KIND" = qwen38 ]; then
   if [ -n "$Q38_DIR" ]; then
     skip "Qwen3.8-Flash-Next int4 on disk: $Q38_DIR"
-    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]] && [ -f "$DATA/$Q38_MANIFEST" ]; then
-      check_found "$Q38_DIR" "$DATA/$Q38_MANIFEST" "Qwen3.8-Flash-Next" "$Q38_REV"
+    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+      Q38_FOUND_SUMS=$(q38_sums "$Q38_MANIFEST" "$Q38_MANIFEST_OLD") || Q38_FOUND_SUMS=
+      if [ -n "$Q38_FOUND_SUMS" ]; then
+        check_found "$Q38_DIR" "$Q38_FOUND_SUMS" "Qwen3.8-Flash-Next" "$Q38_REV"
+      else
+        warn "no checksum list for $Q38_REPO ($DATA/$Q38_MANIFEST or $DATA/$Q38_MANIFEST_OLD): the folder on disk is not checked against any sha256 list."
+      fi
     fi
   else
     if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
-      info "Downloads $Q38_REPO at pinned revision ${Q38_REV:0:12} (about $Q38_DL_GIB GB, resumable) to $MODEL_OUT."
+      info "Downloads $Q38_REPO at pinned revision $Q38_REV (about $Q38_DL_GIB GB, resumable) to $MODEL_OUT."
     else
       warn "$Q38_REPO has no pinned commit revision in this pre-release checkout yet (Q38_REV=$Q38_REV); downloading main branch (pin before public release)."
       info "Downloads $Q38_REPO (about $Q38_DL_GIB GB, Intel AutoRound W4A16 int4 public checkpoint; no local bake needed) to $MODEL_OUT."
+    fi
+    # the checksum list of the pinned revision: without it a pinned download is refused before it starts (a 181 GB
+    # download that cannot be checked is not an install), and an unpinned one simply skips the check as before
+    Q38_SUMS=$(q38_sums "$Q38_MANIFEST" "$Q38_MANIFEST_OLD") || Q38_SUMS=
+    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+      [ -n "$Q38_SUMS" ] || die "no checksum list for $Q38_REPO at revision $Q38_REV: looked for $DATA/$Q38_MANIFEST and $DATA/$Q38_MANIFEST_OLD. A pinned download is only accepted when every listed file can be checked. Restore scripts/data/ and run again."
+      info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_SUMS"); the --revision pin covers the small non-LFS files."
     fi
     info "Plan: Intel's public AutoRound int4 checkpoint now; B-Line's own int4 (generic calibration only) will follow after quality checks (see docs/qwen38.md)."
     need_hf
@@ -1162,10 +1208,12 @@ if [ "$MODEL_KIND" = qwen38 ]; then
       act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --local-dir "$MODEL_OUT.part"
     fi
     if [ $DRY = 1 ]; then
-      plan "validate Qwen3.8-Flash-Next checkpoint$([ -f "$DATA/$Q38_MANIFEST" ] && echo " + sha256 against $Q38_MANIFEST"), then rename $MODEL_OUT.part to $MODEL_OUT"
+      plan "validate Qwen3.8-Flash-Next checkpoint${Q38_SUMS:+ + sha256 against $(basename "$Q38_SUMS")}, then rename $MODEL_OUT.part to $MODEL_OUT"
     else
-      if [ -f "$DATA/$Q38_MANIFEST" ]; then
-        verify_sums "$MODEL_OUT.part" "$DATA/$Q38_MANIFEST" "Qwen3.8-Flash-Next" || die "a file in $MODEL_OUT.part does not match its sha256. Delete that file and run again: the download resumes and fetches it anew."
+      if [ -n "$Q38_SUMS" ]; then
+        q38_verify "$MODEL_OUT.part" "$Q38_SUMS" "Qwen3.8-Flash-Next"
+      else
+        warn "no checksum list for $Q38_REPO ($DATA/$Q38_MANIFEST or $DATA/$Q38_MANIFEST_OLD): the download is not checked against any sha256 list."
       fi
       valid_kind q38-int4 "$MODEL_OUT.part" || die "the download in $MODEL_OUT.part is not a complete Qwen3.8-Flash-Next symmetric int4 g128 checkpoint (config.json and every shard of model.safetensors.index.json)."
       rm -rf -- "$MODEL_OUT.part/.cache"
@@ -1180,15 +1228,25 @@ if [ "$MODEL_KIND" = qwen38 ]; then
     Q38_DRAFTER_DIR=
   elif [ -n "$Q38_DRAFTER_DIR" ]; then
     skip "drafter on disk: $Q38_DRAFTER_DIR"
-    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]] && [ -f "$DATA/$Q38_DRAFT_MANIFEST" ]; then
-      check_found "$Q38_DRAFTER_DIR" "$DATA/$Q38_DRAFT_MANIFEST" "the Qwen3.8 DFlash 2 drafter" "$Q38_DRAFT_REV"
+    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+      Q38_DRAFT_FOUND_SUMS=$(q38_sums "$Q38_DRAFT_MANIFEST" "$Q38_DRAFT_MANIFEST_OLD") || Q38_DRAFT_FOUND_SUMS=
+      if [ -n "$Q38_DRAFT_FOUND_SUMS" ]; then
+        check_found "$Q38_DRAFTER_DIR" "$Q38_DRAFT_FOUND_SUMS" "the Qwen3.8 DFlash 2 drafter" "$Q38_DRAFT_REV"
+      else
+        warn "no checksum list for $Q38_DRAFT_REPO ($DATA/$Q38_DRAFT_MANIFEST or $DATA/$Q38_DRAFT_MANIFEST_OLD): the drafter on disk is not checked against any sha256 list."
+      fi
     fi
   else
-    info "The DFlash 2 drafter ($Q38_DRAFT_REPO, about $Q38_DRAFT_DL_GIB GB) is a third-party model (credit RadixArk / upstream author)."
+    info "The DFlash 2 drafter ($Q38_DRAFT_REPO, about $Q38_DRAFT_DL_GIB GB) is a third-party model by Inco AI (Apache-2.0)."
     info "It is downloaded directly from Hugging Face to your disk, NEVER re-hosted by B-Line. Check its licence on its Hugging Face page (or pass --no-drafter)."
     need_hf
     confirm "Download the DFlash 2 drafter (~$Q38_DRAFT_DL_GIB GB) from huggingface.co/$Q38_DRAFT_REPO?" || die "download not confirmed."
     [ -e "$Q38_DRAFT_OUT" ] || added model "$Q38_DRAFT_OUT"
+    Q38_DRAFT_SUMS=$(q38_sums "$Q38_DRAFT_MANIFEST" "$Q38_DRAFT_MANIFEST_OLD") || Q38_DRAFT_SUMS=
+    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+      [ -n "$Q38_DRAFT_SUMS" ] || die "no checksum list for $Q38_DRAFT_REPO at revision $Q38_DRAFT_REV: looked for $DATA/$Q38_DRAFT_MANIFEST and $DATA/$Q38_DRAFT_MANIFEST_OLD. Restore scripts/data/ and run again."
+      info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_DRAFT_SUMS"); the --revision pin covers the small non-LFS files."
+    fi
     if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
       act "download the DFlash 2 drafter" "${HF:-hf}" download "$Q38_DRAFT_REPO" --revision "$Q38_DRAFT_REV" --local-dir "$Q38_DRAFT_OUT"
     else
@@ -1196,8 +1254,10 @@ if [ "$MODEL_KIND" = qwen38 ]; then
       act "download the DFlash 2 drafter" "${HF:-hf}" download "$Q38_DRAFT_REPO" --local-dir "$Q38_DRAFT_OUT"
     fi
     if [ $DRY = 0 ]; then
-      if [ -f "$DATA/$Q38_DRAFT_MANIFEST" ]; then
-        verify_sums "$Q38_DRAFT_OUT" "$DATA/$Q38_DRAFT_MANIFEST" "the Qwen3.8 DFlash 2 drafter" || die "the drafter does not match its sha256: delete $Q38_DRAFT_OUT/model.safetensors and run again."
+      if [ -n "$Q38_DRAFT_SUMS" ]; then
+        q38_verify "$Q38_DRAFT_OUT" "$Q38_DRAFT_SUMS" "the Qwen3.8 DFlash 2 drafter"
+      else
+        warn "no checksum list for $Q38_DRAFT_REPO ($DATA/$Q38_DRAFT_MANIFEST or $DATA/$Q38_DRAFT_MANIFEST_OLD): the drafter download is not checked against any sha256 list."
       fi
       valid_kind drafter "$Q38_DRAFT_OUT" || die "the drafter download in $Q38_DRAFT_OUT is not a complete Qwen3.8 DFlash 2 drafter."
       mark_verified "$Q38_DRAFT_OUT"
@@ -1628,7 +1688,7 @@ say "  logs       $CTL logs [copy1|router|supervisor]"
 [ "$HOST" = 127.0.0.1 ] || say "  note       listening on $HOST: reachable from the network; the key is required for every /v1 call."
 say "  uninstall  scripts/install.sh --uninstall   (keeps the model files unless --purge-models)"
 if [ "$MODEL_KIND" = qwen38 ]; then
-  say "  B-Line is built on Niluthon's Xenithium; checkpoint by Intel (AutoRound); DFlash 2 drafter third-party (RadixArk / upstream, never re-hosted)."
+  say "  B-Line is built on Niluthon's Xenithium; checkpoint by Intel (AutoRound) at revision $Q38_REV; DFlash 2 drafter by Inco AI (Apache-2.0, never re-hosted)."
 else
   say "  B-Line is built on Niluthon's Xenithium; the drafter is RadixArk's."
 fi

@@ -1,0 +1,39 @@
+# qwen38-model.sha256 - sha256sum -c checksum list (format: '<sha256>  <filename>')
+# model id: Intel/Qwen3.8-Flash-Next-W4A16-AutoRound
+# revision: 4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897
+# total size: 181.2 GB (181240433939 bytes, sum of .siblings[].size) across 29 files
+# 19 LFS files (siblings carrying .lfs.sha256) are checksummed below; the 10 small non-LFS files carry no lfs.sha256, so no sha256 is invented for them - they are listed at the bottom as '# blob <git-blob-oid> <filename>' comment lines and are verified by fetching with --revision 4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897 instead.
+# source (read-only): /home/nxtlvl/claude-jobs/c288-bline-q38-release/hf/Intel_Qwen3.8-Flash-Next-W4A16-AutoRound.json
+70734bddc4db7476d4ba03a86f808290e88488d39bf513c639ad3957768692de  model-00001-of-00017.safetensors
+0ecb3e52cad98e4c3c042432f3db2f12ca6c41ea6844a964f29e66f673fb5be5  model-00003-of-00017.safetensors
+2865e0756b9a3cc0e045eeec349d3e495d1630476cc5355ea0da6a272092d9b0  model-00004-of-00017.safetensors
+5f0b9642174a7bfbfa57c6fda7917effeb3afb23c2377cfc5f8f9e29222dd048  model-00005-of-00017.safetensors
+0d06de9de63a1cdabd39a6c11ea1b6431b24be17c4a51fe4db236ea77c33d0b9  model-00006-of-00017.safetensors
+a632e777190fac1ee19b8706925862af7b4f3ce44e58b40f01a79c0ab7697e96  model-00007-of-00017.safetensors
+cfc3279b2981d2b6c319b6be03d33091c0dea1b94d194705450b4cece4df6a7d  model-00008-of-00017.safetensors
+f3f8390dc32f3a2ea3980fa1a44cc37d02394c40388bd4688b16779431791327  model-00009-of-00017.safetensors
+48f9d03732bc89e177b946da67702e3eeec55d185a4c795dfebfecf380014d42  model-00010-of-00017.safetensors
+8592f8599a883e1a57f4010b3cfa7516e8f1c5777d21a62f9b0e20e06e56840c  model-00011-of-00017.safetensors
+6d58f6a6ac680e6cde7e061025a55cac650ec32f00a7ae1fb6aa95839971ba40  model-00012-of-00017.safetensors
+901b9e3f509df9a051d99ad5a9815339b68b4e78006805175e7c1f75423883c0  model-00013-of-00017.safetensors
+a77beb75499e376d0de54232d510f533eaf730149c4d9f69e5b327850b3da66b  model-00014-of-00017.safetensors
+f457d062094bda4c6bd486fe373ae56d04f2b205ef083e95cfdee9400da86d2c  model-00015-of-00017.safetensors
+59d1ce2df8a9e4441e0d6328b5fd620f427734274bf559ba4f15a8f98bf35abf  model-00016-of-00017.safetensors
+fdbe0ca6b1bfab1dece276c48efadbc7d24ebb4c2619497c19db47b400f31782  model-00017-of-00017.safetensors
+35e503b758cf5441886042d315c48dfba70f947611816cbb90e02d4d5c5e58ff  model.safetensors.index.json
+e9e4786a8ef584c9cb112b0a2ce7063cb72db8e002694888d2a36d440edad83d  model_extra_tensors.safetensors
+06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523  tokenizer.json
+# Shard numbering: the HF API lists model-00001, then model-00003 to model-00017 (16 shards); there is no model-00002 file
+# at this revision, and model.safetensors.index.json (read on the octo copy, read-only) names exactly these 16 shards plus
+# model_extra_tensors.safetensors, so nothing is missing. No hash is invented for any file the API gives none for.
+# --- small non-LFS files (no lfs.sha256): verified by --revision 4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897, not by checksum. Official sha256: none published, so 'verify after download' (git blob ids below are sha1) ---
+# blob aa7aacd0134a92c3c1943fdecc75cd8b7420cce6 .gitattributes
+# blob 6af3c52bf766ee0a4e62c0ddb1c3ca259ba266f6 README.md
+# blob c0c686f9c38d70d179fb7b5f5aa7530bc913dda3 chat_template.jinja
+# blob 52f62d8c1ac5d34f245f400810274c0b9170bec5 config.json
+# blob c001bfa12fca664f028d90b39f6224ef4db0ccd1 config.json.autoround.bak
+# blob 1f489fac1c66a575e119c65483a27147f0aab231 generation_config.json
+# blob 8ed39680d90d989c35a3e308338a24875bafbc42 preprocessor_config.json
+# blob 43c4343ec493f200e452f87a7c6649ecdfcce1ac processor_config.json
+# blob 87676249a21f0a6c38d33783ab2bde77b7068482 quantization_config.json
+# blob 1d134cd298be1e3be25db393d93a1cefe80e3214 tokenizer_config.json

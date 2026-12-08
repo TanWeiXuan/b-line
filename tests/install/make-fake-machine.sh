@@ -214,8 +214,8 @@ T=$(mktemp -d); ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download 
 ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int8 --local-dir "$T/m8" && cd "$T/m8" &&
   find . -type f -not -path './.cache/*' -not -name .gitattributes -printf '%P\n' | LC_ALL=C sort | xargs sha256sum > "$D/data/qwen4-35b-a3b-bline-int8.sha256" )
 ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --local-dir "$T/q38" && cd "$T/q38" &&
-  sha256sum model-0000*.safetensors > "$D/data/qwen38-w4a16-intel.sha256" )
+  sha256sum model-0000*.safetensors > "$D/data/qwen38-model.sha256" )
 ( PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download incoai/Qwen3.8-Flash-Next-DFlash2 --local-dir "$T/q38d" && cd "$T/q38d" &&
-  sha256sum model.safetensors > "$D/data/qwen38-flash-next-dflash2.sha256" ); rm -rf "$T"
+  sha256sum model.safetensors > "$D/data/qwen38-drafter.sha256" ); rm -rf "$T"
 chmod +x "$S"/*.sh "$D"/bin/* "$D"/oneapi/compiler/2026.2.0/bin/icpx
 echo "$D"

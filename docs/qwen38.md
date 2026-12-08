@@ -248,7 +248,7 @@ echo performance > /sys/module/pcie_aspm/parameters/policy
 | Setting | 4-card default | 2-card / 1-card default | Why |
 |---|---:|---:|---|
 | `XEN_Q38_TP` | `4` | `2` / `1` | Tensor-parallel card count derived from `CARDS`. |
-| `XEN_SLOTS` | `64` | `16` / `4` | Concurrent decoding slots. 64 slots drive ~934 tok/s aggregate on 4 cards; lower to `16` for a larger KV pool per user. |
+| `XEN_SLOTS` | `64` | `16` / `4` | Concurrent decoding slots. 64 slots drive ~935 tok/s aggregate on 4 cards; lower to `16` for a larger KV pool per user. |
 | `XEN_CONTEXT` | `262144` | `262144` | Max per-request context: the model's native length on every layout (YaRN to 1,048,576 only when asked per request). |
 | `XEN_KV` | `int8-v4` | `int8-v4` | The production setting on every layout (keys int8, values int4). `int8` changes the numerics (greedy output no longer matches production) and the 1-user speed; keep `int8-v4` unless you re-measure. |
 | `XEN_KV_SPLIT` | `heads` | `heads` | Production setting. `tokens` (TP4 only) gives a larger pool but is not part of the proven production setup (numerics and 1-user speed differ). |

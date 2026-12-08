@@ -81,7 +81,7 @@ export XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
 export XEN_SERVED_NAME=${SERVED_NAME:-qwen38-flash-next-w4a16-intel}
 
 if [ "$TP" = 4 ]; then
-  # 4-card B-Line preset = our proven production setup (build q38final2, earlier quiet-box run 7 Dec: 298 / 760 / 936 tok/s at 1 / 16 / 64 users,
+  # 4-card B-Line preset = our proven setup (an earlier build, quiet-box run 7 Dec: 298 / 760 / 936 tok/s at 1 / 16 / 64 users,
   # greedy-exact against production). Do not change these without re-running the card gate: KV int8 vs int8-v4 and
   # KV split tokens vs heads change the numerics and the 1-user speed.
   export XEN_SLOTS=${XEN_SLOTS:-64}

@@ -22,8 +22,7 @@ Community reports with other inference engines see roughly **~85 tok/s on 1x Arc
 4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measured **~250 tok/s for 1 user on normal answers (311 on pure writing) / 746 tok/s for 16 users together / 935
 tok/s for 64 users together** (8 Dec 2026: all 58.03 GiB of symmetric int4 experts in VRAM, `int8-v4` KV cache, DFlash 2
 drafter, 64 slots). The 1-user figures are medians of the 8 Dec parity run (run 20261208T231755Z), taken while other jobs
-kept the box busy (load 5-23). Earlier runs on a quiet box (7 Dec) read 288.55 tok/s (default) and 304.5 with bf16
-decode wires. Greedy output is identical to our production build (8 of 8 prompts). This is a **preview** branch.
+kept the box busy (load 5-23). An earlier build of ours read 298 tok/s for 1 user on a quiet box (7 Dec). Greedy output is identical to our production build (8 of 8 prompts). This is a **preview** branch.
 
 > **Model upload in progress:** B-Line's own int4 checkpoint (`nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4`) is still being
 > uploaded to Hugging Face and is not there yet. The installer in this preview downloads Intel's public checkpoint above
@@ -35,7 +34,7 @@ complex. If they are not, the installer switches to a slower, safe mode on its o
 
 | Setup | Cards | Transport (`XEN_P2P_MODE`) | 1 user (tok/s) | 16 users total (tok/s) | 64 users total (tok/s) | Notes |
 |---|---:|---|---:|---:|---:|---|
-| **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~250** *(normal answers; 311 pure writing)* | **746** | **935** | All 58 GiB experts in VRAM. 8 Dec 2026: 16 / 64 users from the release card gate, 1 user from the parity run (box busy, load 5-23). Quiet-box 1-user on 7 Dec: 288.55 (304.5 with bf16 wires) |
+| **B-Line 4-card preset (one PCIe root complex)** | 4 x B70 (32 GB) | `peer` (direct P2P) | **~250** *(normal answers; 311 pure writing)* | **746** | **935** | All 58 GiB experts in VRAM. 8 Dec 2026: 16 / 64 users from the release card gate, 1 user from the parity run (box busy, load 5-23). Quiet-box 1-user, earlier build, 7 Dec: 298 |
 | **B-Line 4-card host-staged (across root complexes)** | 4 x B70 (32 GB) | `host` (auto-selected) | *pending card run* | *pending card run* | *pending card run* | Safe across PCIe root complexes (zero peer BAR writes; prevents EPYC Data Fabric CTO resets) |
 | **B-Line 2-card mode (TP2, experts in RAM)** | 2 x B70 (32 GB) | `peer` or `host` | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — *(max 16 slots)* | ~15–16 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 48 GiB free RAM |
 | **B-Line 1-card mode (TP1, experts in RAM)** | 1 x B70 (32 GB) | none | ~88.4 *(community ref)* | — *(4 slots)* | — | ~40 GiB cold experts in host RAM (`XEN_MOE_CPU=auto`), >= 64 GiB free RAM |

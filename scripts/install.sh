@@ -496,10 +496,10 @@ layout_summary() {
     if [ $t4 -gt 0 ]; then
       if [ "$P2P_EFF" = peer ]; then
         if [ -z "$ROUTER_PORT" ]; then
-          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 288 on a quiet box, 7 Dec); 16 users together 746 tok/s; 64 users together 935 tok/s"
+          info "speed (measured, 4 cards in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 298 on a quiet box, earlier build, 7 Dec); 16 users together 746 tok/s; 64 users together 935 tok/s"
           info "(community reports ~85 tok/s on 1x B70 and under 150 on 4 cards with other engines; 1-user speed drops when other programs keep the box busy)"
         else
-          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 288 on a quiet box, 7 Dec); 16 users 746 tok/s; 64 users 935 tok/s."
+          info "speed: per 4-card copy (measured in one PCIe root complex, upstream hard bench): 1 user ~250 tok/s on normal answers (busy box, 8 Dec; 298 on a quiet box, earlier build, 7 Dec); 16 users 746 tok/s; 64 users 935 tok/s."
           info "all users together, ESTIMATE ONLY, not measured on this layout: about $((t4*746)) tok/s at 16 users/copy, about $((t4*935)) tok/s at 64 users/copy"
           info "(multi-copy router and host contention are not measured on this layout)"
         fi

@@ -82,7 +82,7 @@ Environment variables: `BLINE_HOME` (state, key, logs, spill; default `~/.local/
 |---:|---|---:|---:|---:|---|
 | 1 | 1 x TP1 (4 slots) | ~88.4 *(community ref)* | — | — | ~40 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 64 GiB RAM |
 | 2 | 1 x TP2 (16 slots) | ~145 *(upstream easy ref)* | ~214 *(upstream easy ref)* | — | ~15–16 GiB experts in RAM (`XEN_MOE_CPU=auto`), >= 48 GiB RAM |
-| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~250** *(1 user, normal answers, busy box, 8 Dec; 288 quiet, 7 Dec)* | **746** *(16 users, 8 Dec)* | **935** *(64 users, 8 Dec)* | All 58 GiB experts in VRAM; no router |
+| 4 (one RC) | 1 x TP4 (64 slots, `peer`) | **~250** *(1 user, normal answers, busy box, 8 Dec; 298 quiet, earlier build, 7 Dec)* | **746** *(16 users, 8 Dec)* | **935** *(64 users, 8 Dec)* | All 58 GiB experts in VRAM; no router |
 | 4 (cross RC) | 1 x TP4 (64 slots, `host`) | *pending card run* | *pending card run* | *pending card run* | Auto-selected by PCIe check; zero peer BAR writes; `XEN_PLE_RESIDENT=1` if >= 96 GiB RAM |
 | 8 (two RCs, 4 per RC) | 2 x TP4 behind router (`--max-inflight 64`) | ~250/copy (1 user, busy box) | ~1,492 *(ESTIMATE ONLY)* | ~1,870 *(ESTIMATE ONLY)* | Multi-copy throughput is **ESTIMATE ONLY, not measured** |
 

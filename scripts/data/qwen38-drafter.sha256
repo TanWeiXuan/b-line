@@ -3,7 +3,7 @@
 # revision: a22a1744e85c17364dcc54a6a420af7135d4c7f6
 # total size: 1.2 GB (1206437758 bytes, sum of .siblings[].size) across 6 files
 # 2 LFS files (siblings carrying .lfs.sha256) are checksummed below; the 4 small non-LFS files carry no lfs.sha256, so no sha256 is invented for them - they are listed at the bottom as '# blob <git-blob-oid> <filename>' comment lines and are verified by fetching with --revision a22a1744e85c17364dcc54a6a420af7135d4c7f6 instead.
-# source (read-only): internal job c288 (not published)
+# source (read-only): our Hugging Face API record
 6d8dcc9a9472bddb644c881fe83050b5343d09bf5ffb0912e5598e55fe671e99  assets/dflash2-figure.png
 d6723f2a359eaf33ec0c95f22ae8edda896774020c552296a85e1913b4d3186f  model.safetensors
 # --- small non-LFS files (no lfs.sha256): verified by --revision a22a1744e85c17364dcc54a6a420af7135d4c7f6, not by checksum. Official sha256: none published, so 'verify after download' (git blob ids below are sha1) ---

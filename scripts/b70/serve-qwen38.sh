@@ -79,20 +79,22 @@ export XEN_Q38_TP=$TP XEN_Q38_CARD=0
 export XEN_MODEL_ENV=$ENV_ID
 export XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
 export XEN_SERVED_NAME=${SERVED_NAME:-qwen38-flash-next-w4a16-intel}
-export XEN_VISION=${XEN_VISION:-0}
 
 if [ "$TP" = 4 ]; then
-  # 4-card B-Line preset: every routed expert (14.5 GiB/card) stays in VRAM, zero cold experts
+  # 4-card B-Line preset = our proven production setup (build q38final2: 298 / 760 / 936 tok/s at 1 / 16 / 64 users,
+  # greedy-exact against production). Do not change these without re-running the card gate: KV int8 vs int8-v4 and
+  # KV split tokens vs heads change the numerics and the 1-user speed.
   export XEN_SLOTS=${XEN_SLOTS:-64}
   export XEN_CONTEXT=${XEN_CONTEXT:-262144}
-  export XEN_KV=${XEN_KV:-int8}
-  export XEN_KV_SPLIT=${XEN_KV_SPLIT:-tokens}
+  export XEN_KV=${XEN_KV:-int8-v4}
+  export XEN_KV_SPLIT=${XEN_KV_SPLIT:-heads}
   export XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto}
-  export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096}
+  export XEN_RESERVE=${XEN_RESERVE:-1.6}
+  export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-0}
   export XEN_PREFIX_CACHE_GIB=${XEN_PREFIX_CACHE_GIB:-24}
-  export XEN_PREFIX_MARK_MIN=${XEN_PREFIX_MARK_MIN:-2048}
-  export XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}
+  export XEN_PREFIX_MARK_MIN=${XEN_PREFIX_MARK_MIN:-256}
   export XEN_MOE_CPU=${XEN_MOE_CPU:-off}
+  export XEN_VISION=${XEN_VISION:-1}
   export XEN_P2P_MODE=${XEN_P2P_MODE:-peer}
 elif [ "$TP" = 2 ]; then
   # 2-card mode: 29 GiB/card of experts do not all fit VRAM; cold experts stay in pinned RAM + CPU offload
@@ -103,8 +105,9 @@ elif [ "$TP" = 2 ]; then
   export XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-524288}
   export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096}
   export XEN_PREFIX_CACHE_GIB=${XEN_PREFIX_CACHE_GIB:-8}
-  export XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}
   export XEN_RESERVE=${XEN_RESERVE:-0.25}
+  export XEN_PREFIX_MARK_MIN=${XEN_PREFIX_MARK_MIN:-256}
+  export XEN_VISION=${XEN_VISION:-0}
   export XEN_MOE_CPU=${XEN_MOE_CPU:-auto}
   export XEN_KV_LEND_PRESSURE=${XEN_KV_LEND_PRESSURE:-lru}
   export XEN_KV_LEND_GRACE_S=${XEN_KV_LEND_GRACE_S:-300}
@@ -119,8 +122,9 @@ else
   export XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-524288}
   export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096}
   export XEN_PREFIX_CACHE_GIB=${XEN_PREFIX_CACHE_GIB:-8}
-  export XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}
   export XEN_RESERVE=${XEN_RESERVE:-0.25}
+  export XEN_PREFIX_MARK_MIN=${XEN_PREFIX_MARK_MIN:-256}
+  export XEN_VISION=${XEN_VISION:-0}
   export XEN_MOE_CPU=${XEN_MOE_CPU:-auto}
   export XEN_KV_LEND_PRESSURE=${XEN_KV_LEND_PRESSURE:-lru}
   export XEN_KV_LEND_GRACE_S=${XEN_KV_LEND_GRACE_S:-300}
@@ -134,6 +138,18 @@ else
   export XEN_DRAFTER_MODEL=
   [ -n "${XEN_MTP:-}" ] || export XEN_DRAFTER=${XEN_DRAFTER:-0}
 fi
+
+# Production q38final2 settings shared by every card count (same values production :8000 runs):
+# the Qwen3.8 chat template with the thinking switch, the thinking budget per effort, the prefill grouping flags,
+# and the engine switches production sets (merged/fused prefill on 4 cards, M-RoPE, warm-up sweep, graph room).
+QWEN38_TEMPLATE=${XEN_CHAT_TEMPLATE:-$PWD/models/presets/qwen38-flash-next-chat_template.jinja}
+[ -f "$QWEN38_TEMPLATE" ] || { echo "serve-qwen38: chat template $QWEN38_TEMPLATE missing (set XEN_CHAT_TEMPLATE)" >&2; exit 1; }
+export XEN_CHAT_TEMPLATE=$QWEN38_TEMPLATE
+export XEN_QWEN38_PF_MERGE=${XEN_QWEN38_PF_MERGE:-1} XEN_QWEN38_PF_FUSED=${XEN_QWEN38_PF_FUSED:-1}
+export XEN_QWEN38_MROPE=${XEN_QWEN38_MROPE:-1} XEN_WARM_SWEEP=${XEN_WARM_SWEEP:-1}
+export XEN_GRAPH_FLOOR_GIB=${XEN_GRAPH_FLOOR_GIB:-1.35} XEN_GRAPH_ROOM_MIB=${XEN_GRAPH_ROOM_MIB:-1100}
+THINK_TABLE=${THINK_TABLE:-minimal=512,low=512,medium=2048,high=4096,xhigh=8192,max=12288,ultra=12288,default=8192}
+Q38_FLAGS=(--thinking-budget-table "$THINK_TABLE" --prefill-burst-min 4 --prefill-burst-ms 2500 --prefill-group-ms 250)
 
 # B-Line safety & reliability defaults (all overridable via environment or copies.env)
 export XEN_UNCOMPRESSED=${XEN_UNCOMPRESSED:-peer}
@@ -152,4 +168,4 @@ if [ "$_spill_on" = 1 ]; then
 fi
 unset _spill_on _a
 
-exec scripts/start-server.sh "$@"
+exec scripts/start-server.sh "${Q38_FLAGS[@]}" "$@"

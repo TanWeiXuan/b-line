@@ -347,6 +347,7 @@ cmd+=(--moe-cpu "$XEN_MOE_CPU" --moe-cpu-threads "$XEN_MOE_CPU_THREADS" --moe-cp
 [[ -n "$XEN_MOE_CPU_CORES" ]] && cmd+=(--moe-cpu-cores "$XEN_MOE_CPU_CORES")
 [[ "$XEN_STUB" == 1 ]] && cmd+=(--stub)
 [[ "$XEN_REPORT_LAUNCH" == 1 ]] && cmd+=(--report-launch)
+[[ -n "${XEN_MAX_OUTPUT_TOKENS:-}" ]] && cmd+=(--max-output-tokens "$XEN_MAX_OUTPUT_TOKENS")
 # issue #9: the bind guard's escape hatch, passed through (the engine reads the same env; "0" and empty leave it
 # off, as every XEN_ switch). A non-loopback bind then starts without an API key only when this is set.
 if [[ -n "${XEN_ALLOW_INSECURE_BIND:-}" && "${XEN_ALLOW_INSECURE_BIND}" != "0" ]]; then cmd+=(--allow-insecure-bind); fi

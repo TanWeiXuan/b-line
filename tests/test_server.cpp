@@ -4807,8 +4807,10 @@ void test_output_token_limit(const std::string &tokdir) {
     const auto v = post(r.base + route, body + ",\"" + field + "\":9}", &st);
     const auto *error = v.get_object("error");
     const auto *message = error ? error->get_string("message") : nullptr;
-    expect(st == 400 && message && *message == "The server output limit is 8 tokens.",
-           "server: " + route + " rejects a request over the configured output cap");
+    const auto *param = error ? error->get_string("param") : nullptr;
+    expect(st == 400 && message && *message == "max_tokens 9 is over the server limit of 8 tokens." &&
+               param && *param == "max_tokens",
+           "server: " + route + " reports the requested tokens and the configured output cap");
   }
   int st = 0;
   post(r.base + "/v1/chat/completions", messages + R"(,"max_tokens":9,"max_completion_tokens":8})", &st);

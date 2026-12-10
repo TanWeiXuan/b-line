@@ -1362,7 +1362,8 @@ struct Server::Impl final : core::EventSink {
     // prompt does not fit, and that is the context error below, not a max_tokens one.
     if (have && mt < 1) return err = {400, "max_tokens must be at least 1", "BadRequestError", "max_tokens"}, false;
     if (cfg.max_output_tokens > 0 && mt > cfg.max_output_tokens) {
-      err = {400, "The server output limit is " + std::to_string(cfg.max_output_tokens) + " tokens.",
+      err = {400, "max_tokens " + std::to_string(mt) + " is over the server limit of " +
+                      std::to_string(cfg.max_output_tokens) + " tokens.",
              "BadRequestError", "max_tokens"};
       return false;
     }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -969,6 +970,380 @@ struct Grammar {
     c.f[0].node = static_cast<uint32_t>(root);
     return c;
   }
+
+  // A plain string (no length bounds or pattern, not in an escape): every token without a quote, backslash or control
+  // byte keeps it (the mask's fast path).
+  bool plain_string(const Config &c) const {
+    if (c.done || c.depth == 0) return false;
+    const Frame &f = c.f[c.depth - 1];
+    if (f.t != F_STR || f.ph != S_NORMAL) return false;
+    const Node &n = nodes[f.node];
+    return n.min_len == 0 && n.max_len < 0 && n.re < 0;
+  }
+
+  // The SpecT hooks
+  using Cfg = Config;
+  // 0 = walk the whole vocabulary, 1 = the plain tokens + a walk of the others (ConstraintVocab::Impl::plain / s_*)
+  int fast(const std::vector<Config> &set) const { return set.size() == 1 && plain_string(set[0]) ? 1 : 0; }
+  bool is_free(const std::vector<Config> &) const { return false; }  // c791: only the lazy DSML grammar has a no-mask state
+};
+
+// ---------------------------------------------------------------- c762: DeepSeek-V4.1 DSML calls (tool_choice required / named)
+// The grammar of json_constraint.hpp's compile_dsml_call_constraint, byte by byte over the same vocabulary. A configuration is
+// one position in the call block; inside a string="false" value it carries the JSON automaton's configuration (one Grammar per
+// tool: the tool's "parameters" are the root its $refs resolve against). Nondeterminism (a JSON value that may end or go on, an
+// enum text that is also a prefix of a longer one) is a set of configurations, as in the JSON automaton.
+
+// No value may contain this (parser_dsv41.cpp cuts a value at the first "</｜DSML｜ parameter>" and an invoke at the first
+// "</｜DSML｜ invoke>"); '<' is only at index 0, so a mismatch restarts the match at 1 on '<' and at 0 otherwise.
+constexpr std::string_view kDsmlCut = "</｜DSML｜";
+
+enum DP : uint8_t { D_LEAD, D_LSET, D_TNAME, D_PNAME, D_RAW, D_RLIT, D_JSON, D_DONE, D_FREE };
+// c791: lazy mode (tool_choice auto): free text until the calls opener, then the grammar of the call block takes over
+constexpr std::string_view kDsmlTrigger = "<｜DSML｜ calls>";
+// literal sets (alternatives; none is a prefix of another in its set)
+enum DL : uint8_t { L_OPEN, L_INVGT, L_BODY, L_STR, L_FLAG, L_TERM, L_AFTER, L_COUNT };
+const std::vector<std::string> &dsml_set(int s) {
+  static const std::vector<std::string> sets[L_COUNT] = {
+      {"<｜DSML｜ calls>\n<｜DSML｜ invoke name=\""},                                       // L_OPEN (after the leading whitespace)
+      {">\n"},                                                                             // L_INVGT (after the tool name's '"')
+      {"<｜DSML｜ parameter name=\"", "</｜DSML｜ invoke>", "\n</｜DSML｜ invoke>"},        // L_BODY: a parameter or the invoke's end
+      {" string=\""},                                                                      // L_STR (after the property name's '"')
+      {"true\">", "false\">"},                                                             // L_FLAG
+      {"</｜DSML｜ parameter>\n"},                                                         // L_TERM (the value's end)
+      {"\n<｜DSML｜ invoke name=\"", "\n</｜DSML｜ calls>"},                                // L_AFTER: another invoke or the block's end
+  };
+  return sets[s];
+}
+constexpr int kDsmlLeadWs = 4;   // '\n' / ' ' bytes before the block
+constexpr size_t kDsmlMaxProps = 64;  // properties per tool: DConfig::seen / DsmlTool::required are 64-bit sets
+constexpr size_t kDsmlMaxName = 1024;  // bytes of a tool / property name or an enum text (DConfig::pos is 16-bit)
+static_assert(kDsmlMaxProps <= 64, "seen / required are uint64_t bit sets");
+constexpr int kDsmlFreeName = 64;  // bytes of a property name of a tool without "properties"
+
+struct DConfig {
+  uint8_t ph = D_LEAD, set = 0, cand = 0, ws = 0, k = 0;  // k: bytes of kDsmlCut matched at the end of the value so far
+  uint16_t pos = 0, tool = 0, prop = 0, lo = 0, hi = 0;   // pos: in the literal / name; lo..hi: the names still matching
+  uint64_t seen = 0;  // properties written in this invoke
+  Config json;        // D_JSON only
+  bool same(const DConfig &o) const {
+    if (ph != o.ph || set != o.set || cand != o.cand || ws != o.ws || k != o.k || pos != o.pos || tool != o.tool || prop != o.prop ||
+        lo != o.lo || hi != o.hi || seen != o.seen)
+      return false;
+    return ph != D_JSON || json.same(o.json);
+  }
+  void key(std::string &out) const {
+    const uint8_t a[5] = {ph, set, cand, ws, k};
+    const uint16_t b[5] = {pos, tool, prop, lo, hi};
+    out.append(reinterpret_cast<const char *>(a), sizeof a);
+    out.append(reinterpret_cast<const char *>(b), sizeof b);
+    out.append(reinterpret_cast<const char *>(&seen), sizeof seen);
+    if (ph == D_JSON) json.key(out);
+  }
+};
+
+struct DsmlProp {
+  std::string name;
+  bool raw = false, js = false;  // string="true" / string="false" offered
+  std::vector<std::string> lits;  // raw text restricted to these (sorted; an enum / const of strings); empty = any text
+  int node = 0;                   // the value's node in the tool's Grammar
+};
+struct DsmlTool {
+  std::string name;
+  bool free = false;  // no "properties": any name, any value either way
+  std::vector<DsmlProp> props;
+  std::vector<uint16_t> by_name;  // props sorted by name
+  uint64_t required = 0;
+  Grammar g;
+};
+
+struct DsmlGrammar {
+  using Cfg = DConfig;
+  std::vector<DsmlTool> tools;
+  std::vector<uint16_t> by_name;  // tools sorted by name
+  bool single = false;
+  bool lazy = false;  // c791: starts in D_FREE (see kDsmlTrigger)
+
+  static void add(std::vector<DConfig> &out, const DConfig &c) {
+    for (const auto &o : out)
+      if (o.same(c)) return;
+    if (out.size() < kMaxConfigs) out.push_back(c);
+  }
+  DConfig initial() const {
+    DConfig c;
+    if (lazy) c.ph = D_FREE;
+    return c;
+  }
+  bool can_end(const DConfig &c) const { return c.ph == D_DONE || c.ph == D_FREE; }
+  // c791: free text with no part of the opener matched: every token is allowed, no mask needed
+  bool is_free(const std::vector<DConfig> &set) const { return set.size() == 1 && set[0].ph == D_FREE && set[0].k == 0; }
+  int fast(const std::vector<DConfig> &set) const {
+    if (set.size() != 1 || set[0].k != 0) return 0;
+    const DConfig &c = set[0];
+    if (c.ph == D_RAW) return 2;
+    if (c.ph == D_JSON && tools[c.tool].g.plain_string(c.json)) return 2;
+    return 0;
+  }
+
+  static uint8_t cut_step(uint8_t k, uint8_t b) {
+    if (static_cast<uint8_t>(kDsmlCut[k]) == b) return static_cast<uint8_t>(k + 1);
+    return b == '<' ? 1 : 0;
+  }
+  bool unused_left(const DConfig &c) const {
+    const DsmlTool &t = tools[c.tool];
+    if (t.free) return true;
+    for (size_t i = 0; i < t.props.size(); ++i)
+      if (!((c.seen >> i) & 1)) return true;
+    return false;
+  }
+  bool required_done(const DConfig &c) const { return (c.seen & tools[c.tool].required) == tools[c.tool].required; }
+
+  void enter(DConfig c, uint8_t set, uint16_t pos, std::vector<DConfig> &out) const {
+    uint8_t cand = 1;
+    if (set == L_BODY) cand = static_cast<uint8_t>((unused_left(c) ? 1 : 0) | (required_done(c) ? 6 : 0));
+    else if (set == L_FLAG) {
+      const DsmlTool &t = tools[c.tool];
+      cand = t.free ? 3 : static_cast<uint8_t>((t.props[c.prop].raw ? 1 : 0) | (t.props[c.prop].js ? 2 : 0));
+    } else if (set == L_AFTER) cand = single ? 2 : 3;
+    if (!cand) return;
+    c.ph = D_LSET;
+    c.set = set;
+    c.cand = cand;
+    c.pos = pos;
+    c.k = 0;
+    c.lo = c.hi = 0;
+    add(out, c);
+  }
+  // a finished literal of set s (alternative i)
+  void done_lit(DConfig c, int s, int i, std::vector<DConfig> &out) const {
+    c.cand = 0;
+    c.pos = 0;
+    switch (s) {
+      case L_OPEN:
+      case L_AFTER:
+        if (s == L_AFTER && i == 1) {
+          c.ph = D_DONE;
+          c.set = 0;
+          add(out, c);
+          return;
+        }
+        c.ph = D_TNAME;
+        c.set = 0;
+        c.lo = 0;
+        c.hi = static_cast<uint16_t>(by_name.size());
+        add(out, c);
+        return;
+      case L_INVGT:
+        c.seen = 0;
+        enter(c, L_BODY, 0, out);
+        return;
+      case L_BODY:
+        if (i == 0) {
+          c.ph = D_PNAME;
+          c.set = 0;
+          c.lo = 0;
+          c.hi = static_cast<uint16_t>(tools[c.tool].by_name.size());
+          add(out, c);
+        } else {
+          enter(c, L_AFTER, 0, out);
+        }
+        return;
+      case L_STR:
+        enter(c, L_FLAG, 0, out);
+        return;
+      case L_FLAG: {
+        const DsmlTool &t = tools[c.tool];
+        c.set = 0;
+        if (i == 0) {
+          if (!t.free && !t.props[c.prop].lits.empty()) {
+            c.ph = D_RLIT;
+            c.lo = 0;
+            c.hi = static_cast<uint16_t>(t.props[c.prop].lits.size());
+          } else {
+            c.ph = D_RAW;
+          }
+        } else {
+          c.ph = D_JSON;
+          c.json = Config{};
+          c.json.depth = 1;
+          c.json.f[0].t = F_VAL;
+          c.json.f[0].node = static_cast<uint32_t>(t.free ? 0 : t.props[c.prop].node);  // node 0 = any JSON value (Compiler's fixed nodes)
+        }
+        c.k = 0;
+        add(out, c);
+        return;
+      }
+      case L_TERM:
+        enter(c, L_BODY, 0, out);
+        return;
+      default:
+        return;
+    }
+  }
+
+  // Name bytes against a sorted list (names[order[lo..hi)] share their first pos bytes). '"' ends the name: the exact one is at lo
+  // (a name sorts before the names it is a prefix of). ok(i) = original index i may be taken.
+  template <class Name, class Ok>
+  static bool name_step(uint16_t &lo, uint16_t &hi, uint16_t pos, uint8_t b, const std::vector<uint16_t> &order, Name name, Ok ok, int &chosen) {
+    chosen = -1;
+    if (b == '"') {
+      if (lo < hi && name(order[lo]).size() == pos && ok(order[lo])) {
+        chosen = order[lo];
+        return true;
+      }
+      return false;
+    }
+    uint16_t nlo = hi, nhi = hi;
+    bool any = false;
+    for (uint16_t j = lo; j < hi; ++j) {
+      const std::string &s = name(order[j]);
+      if (s.size() > pos && static_cast<uint8_t>(s[pos]) == b) {
+        if (nlo == hi) nlo = j;
+        nhi = static_cast<uint16_t>(j + 1);
+        any |= ok(order[j]);
+      }
+    }
+    if (!any) return false;
+    lo = nlo;
+    hi = nhi;
+    return true;
+  }
+
+  void feed(DConfig c, uint8_t b, std::vector<DConfig> &out) const {
+    switch (c.ph) {
+      case D_FREE:  // '<' occurs only at index 0 of the opener, so a mismatch restarts at 1 on '<' and at 0 otherwise
+        if (static_cast<uint8_t>(kDsmlTrigger[c.k]) == b) {
+          if (static_cast<size_t>(c.k) + 1 == kDsmlTrigger.size()) {
+            c.k = 0;
+            c.ph = D_LSET;
+            c.set = L_OPEN;
+            c.cand = 1;
+            c.pos = static_cast<uint16_t>(kDsmlTrigger.size());
+          } else {
+            ++c.k;
+          }
+        } else {
+          c.k = b == '<' ? 1 : 0;
+        }
+        add(out, c);
+        return;
+      case D_LEAD:
+        if ((b == '\n' || b == ' ') && c.ws < kDsmlLeadWs) {
+          ++c.ws;
+          add(out, c);
+          return;
+        }
+        c.ws = 0;
+        c.ph = D_LSET;
+        c.set = L_OPEN;
+        c.cand = 1;
+        c.pos = 0;
+        [[fallthrough]];
+      case D_LSET: {
+        const auto &alts = dsml_set(c.set);
+        uint8_t cand = 0;
+        int fin = -1;
+        for (size_t i = 0; i < alts.size(); ++i)
+          if (((c.cand >> i) & 1) && alts[i].size() > c.pos && static_cast<uint8_t>(alts[i][c.pos]) == b) {
+            cand |= static_cast<uint8_t>(1u << i);
+            if (alts[i].size() == static_cast<size_t>(c.pos) + 1) fin = static_cast<int>(i);
+          }
+        if (!cand) return;
+        if (fin >= 0) {
+          done_lit(c, c.set, fin, out);
+          return;
+        }
+        c.cand = cand;
+        ++c.pos;
+        add(out, c);
+        return;
+      }
+      case D_TNAME: {
+        int chosen = -1;
+        if (!name_step(c.lo, c.hi, c.pos, b, by_name, [&](uint16_t i) -> const std::string & { return tools[i].name; }, [](uint16_t) { return true; }, chosen)) return;
+        if (chosen >= 0) {
+          c.tool = static_cast<uint16_t>(chosen);
+          c.lo = c.hi = 0;
+          enter(c, L_INVGT, 0, out);
+          return;
+        }
+        ++c.pos;
+        add(out, c);
+        return;
+      }
+      case D_PNAME: {
+        const DsmlTool &t = tools[c.tool];
+        if (t.free) {
+          if (b == '"') {
+            if (c.pos == 0) return;
+            c.prop = 0;
+            enter(c, L_STR, 0, out);
+            return;
+          }
+          if (b < 0x20 || b == '<' || c.pos >= kDsmlFreeName) return;
+          ++c.pos;
+          add(out, c);
+          return;
+        }
+        int chosen = -1;
+        const uint64_t seen = c.seen;
+        if (!name_step(c.lo, c.hi, c.pos, b, t.by_name, [&](uint16_t i) -> const std::string & { return t.props[i].name; },
+                       [seen](uint16_t i) { return !((seen >> i) & 1); }, chosen))
+          return;
+        if (chosen >= 0) {
+          c.prop = static_cast<uint16_t>(chosen);
+          c.seen |= 1ull << chosen;
+          c.lo = c.hi = 0;
+          enter(c, L_STR, 0, out);
+          return;
+        }
+        ++c.pos;
+        add(out, c);
+        return;
+      }
+      case D_RAW:
+        c.k = cut_step(c.k, b);
+        if (c.k == kDsmlCut.size()) {
+          enter(c, L_TERM, static_cast<uint16_t>(kDsmlCut.size()), out);
+          return;
+        }
+        add(out, c);
+        return;
+      case D_RLIT: {
+        const DsmlProp &p = tools[c.tool].props[c.prop];
+        if (b == '<' && c.lo < c.hi && p.lits[c.lo].size() == c.pos) enter(c, L_TERM, 1, out);  // the text is one of the values: its end
+        uint16_t nlo = c.hi, nhi = c.hi;
+        for (uint16_t j = c.lo; j < c.hi; ++j)
+          if (p.lits[j].size() > c.pos && static_cast<uint8_t>(p.lits[j][c.pos]) == b) {
+            if (nlo == c.hi) nlo = j;
+            nhi = static_cast<uint16_t>(j + 1);
+          }
+        if (nlo == nhi) return;
+        c.lo = nlo;
+        c.hi = nhi;
+        ++c.pos;
+        add(out, c);
+        return;
+      }
+      case D_JSON: {
+        const Grammar &g = tools[c.tool].g;
+        if (b == '<' && g.can_end(c.json)) enter(c, L_TERM, 1, out);  // the value ends here
+        const uint8_t k = cut_step(c.k, b);
+        if (k == kDsmlCut.size()) return;  // the cut inside the value (a string): the parser would end the value there
+        std::vector<Config> nx;
+        g.feed(c.json, b, nx);
+        for (auto &j : nx) {
+          DConfig d = c;
+          d.json = j;
+          d.k = k;
+          add(out, d);
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
 };
 
 }  // namespace
@@ -993,6 +1368,13 @@ struct ConstraintVocab::Impl {
   std::vector<TNode> s_nodes;
   std::vector<std::pair<uint8_t, uint32_t>> s_edges;
   std::vector<int32_t> s_tok_ids;
+  // c762 (DSML values): the plain tokens without '<' as a mask (free in raw text and in a plain JSON string while no part of
+  // "</｜DSML｜" is pending), and the trie of all the others
+  std::vector<uint64_t> plain_nolt;
+  std::vector<TNode> d_nodes;
+  std::vector<std::pair<uint8_t, uint32_t>> d_edges;
+  std::vector<int32_t> d_tok_ids;
+  uint64_t fp = 0;  // fingerprint()
 
   static void build_trie(const std::vector<std::pair<std::string, int32_t>> &toks, std::vector<TNode> &nodes,
                          std::vector<std::pair<uint8_t, uint32_t>> &edges, std::vector<int32_t> &ids) {
@@ -1037,6 +1419,8 @@ struct ConstraintVocab::Impl {
 ConstraintVocab::ConstraintVocab() : impl_(std::make_unique<Impl>()) {}
 ConstraintVocab::~ConstraintVocab() = default;
 int64_t ConstraintVocab::vocab() const { return impl_->vocab; }
+uint64_t ConstraintVocab::fingerprint() const { return impl_->fp; }
+const std::vector<int32_t> &ConstraintVocab::eos() const { return impl_->eos; }
 
 std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &tok, int64_t model_vocab, const std::vector<int32_t> &eos) {
   std::shared_ptr<ConstraintVocab> v(new ConstraintVocab());
@@ -1045,60 +1429,90 @@ std::shared_ptr<const ConstraintVocab> ConstraintVocab::build(const Tokenizer &t
   m.eos = eos;
   m.bytes.assign(static_cast<size_t>(model_vocab), {});
   m.plain.assign(static_cast<size_t>((model_vocab + 63) / 64), 0);
-  std::vector<std::pair<std::string, int32_t>> all, special;
+  m.plain_nolt.assign(m.plain.size(), 0);
+  std::vector<std::pair<std::string, int32_t>> all, special, dsml;
   const int32_t n = std::min<int64_t>(tok.vocab_size(), model_vocab);
   for (int32_t id = 0; id < n; ++id) {
     if (tok.is_special(id)) continue;
     std::string s;
     tok.decode_piece(id, s, false);
     if (s.empty()) continue;
-    bool plain = true;
-    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20;
+    bool plain = true, lt = false;
+    for (unsigned char ch : s) plain &= ch != '"' && ch != '\\' && ch >= 0x20, lt |= ch == '<';
     if (plain) m.plain[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63);
     else special.push_back({s, id});
+    if (plain && !lt) m.plain_nolt[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63);
+    else dsml.push_back({s, id});
     all.push_back({s, id});
     m.bytes[static_cast<size_t>(id)] = std::move(s);
   }
   auto cmp = [](const auto &a, const auto &b) { return a.first < b.first || (a.first == b.first && a.second < b.second); };
   std::sort(all.begin(), all.end(), cmp);
   std::sort(special.begin(), special.end(), cmp);
+  std::sort(dsml.begin(), dsml.end(), cmp);
   Impl::build_trie(all, m.nodes, m.edges, m.tok_ids);
   Impl::build_trie(special, m.s_nodes, m.s_edges, m.s_tok_ids);
+  Impl::build_trie(dsml, m.d_nodes, m.d_edges, m.d_tok_ids);
+  uint64_t h = 1469598103934665603ull;  // FNV-1a 64
+  auto mix = [&h](const void *p, size_t len) {
+    for (size_t i = 0; i < len; ++i) h = (h ^ static_cast<const uint8_t *>(p)[i]) * 1099511628211ull;
+  };
+  mix(&model_vocab, sizeof model_vocab);
+  for (const std::string &b : m.bytes) {
+    const uint32_t len = static_cast<uint32_t>(b.size());
+    mix(&len, sizeof len);
+    mix(b.data(), b.size());
+  }
+  for (int32_t e : m.eos) mix(&e, sizeof e);
+  m.fp = h;
   return v;
 }
 
 // ---------------------------------------------------------------- spec + per-request constraint
+// One template for both grammars (G = Grammar: JSON, G = DsmlGrammar: c762's DSML calls); G::Cfg is a configuration, G::fast()
+// picks the mask's fast path.
 
 namespace {
 
-class Spec;
-
-class Constraint final : public core::TokenConstraint {
+class ConstraintBase : public core::TokenConstraint {
  public:
-  Constraint(const Spec &s, int32_t start_after);
+  virtual bool complete() const = 0;
+  int computed = 0;
+};
+
+template <class G>
+class SpecT;
+
+template <class G>
+class ConstraintT final : public ConstraintBase {
+ public:
+  using Cfg = typename G::Cfg;
+  ConstraintT(const SpecT<G> &s, int32_t start_after) : s_(s), wait_(start_after) { set_.push_back(s.grammar().initial()); }
   const uint64_t *allowed() override;
   void accept(int32_t token) override;
-  bool failed() const { return failed_; }
-  bool complete() const;
-  int computed = 0;
+  bool complete() const override { return wait_ < 0 && !failed_ && s_.can_end(set_); }
 
  private:
-  const Spec &s_;
+  const SpecT<G> &s_;
   int32_t wait_;
   bool failed_ = false;
-  std::vector<Config> set_;
+  std::vector<Cfg> set_;
   std::shared_ptr<const std::vector<uint64_t>> mask_;  // keeps the cached mask alive
 };
 
-class Spec final : public core::ConstraintSpec {
+template <class G>
+class SpecT final : public core::ConstraintSpec {
  public:
-  Spec(Grammar g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after) : g_(std::move(g)), v_(std::move(v)), start_after_(start_after) {}
-  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Constraint>(*this, start_after_); }
-  const Grammar &grammar() const { return g_; }
+  using Cfg = typename G::Cfg;
+  SpecT(G g, std::shared_ptr<const ConstraintVocab> v, int32_t start_after, std::string wire)
+      : g_(std::move(g)), v_(std::move(v)), start_after_(start_after), wire_(std::move(wire)) {}
+  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<ConstraintT<G>>(*this, start_after_); }
+  std::string wire() const override { return wire_; }
+  const G &grammar() const { return g_; }
   const ConstraintVocab::Impl &vocab() const { return v_->impl(); }
 
   // The mask of a state, cached by its configurations.
-  std::shared_ptr<const std::vector<uint64_t>> mask(const std::vector<Config> &set, bool &computed) const {
+  std::shared_ptr<const std::vector<uint64_t>> mask(const std::vector<Cfg> &set, bool &computed) const {
     std::string key;
     for (const auto &c : set) c.key(key);
     {
@@ -1116,35 +1530,33 @@ class Spec final : public core::ConstraintSpec {
     return m;
   }
 
-  bool can_end(const std::vector<Config> &set) const {
+  bool can_end(const std::vector<Cfg> &set) const {
     for (const auto &c : set)
       if (g_.can_end(c)) return true;
     return false;
   }
 
-  void feed_all(const std::vector<Config> &in, uint8_t b, std::vector<Config> &out) const {
+  void feed_all(const std::vector<Cfg> &in, uint8_t b, std::vector<Cfg> &out) const {
     out.clear();
     for (const auto &c : in) g_.feed(c, b, out);
   }
 
  private:
-  std::vector<uint64_t> compute(const std::vector<Config> &set) const {
+  std::vector<uint64_t> compute(const std::vector<Cfg> &set) const {
     const auto &V = vocab();
     std::vector<uint64_t> m(static_cast<size_t>((V.vocab + 63) / 64), 0);
     auto allow = [&](int32_t id) { m[static_cast<size_t>(id) >> 6] |= 1ull << (id & 63); };
-    // A plain string (no length bounds or pattern, not in an escape): every plain token keeps it; walk only the
-    // tokens with a quote / backslash / control byte.
-    bool plain = set.size() == 1 && !set[0].done && set[0].depth > 0;
-    if (plain) {
-      const Frame &f = set[0].f[set[0].depth - 1];
-      const Node &n = g_.nodes[f.node];
-      plain = f.t == F_STR && f.ph == S_NORMAL && n.min_len == 0 && n.max_len < 0 && n.re < 0;
-    }
-    if (plain) {
-      m = V.plain;
-      walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
-    } else {
-      walk(set, V.nodes, V.edges, V.tok_ids, allow);
+    switch (g_.fast(set)) {
+      case 1:  // a plain JSON string: every plain token keeps it; walk only the tokens with a quote / backslash / control byte
+        m = V.plain;
+        walk(set, V.s_nodes, V.s_edges, V.s_tok_ids, allow);
+        break;
+      case 2:  // c762: raw DSML text or a plain JSON string in a DSML value, no cut pending: also walk the tokens with '<'
+        m = V.plain_nolt;
+        walk(set, V.d_nodes, V.d_edges, V.d_tok_ids, allow);
+        break;
+      default:
+        walk(set, V.nodes, V.edges, V.tok_ids, allow);
     }
     if (can_end(set))
       for (int32_t e : V.eos)
@@ -1153,10 +1565,10 @@ class Spec final : public core::ConstraintSpec {
   }
 
   template <class Allow>
-  void walk(const std::vector<Config> &root, const std::vector<ConstraintVocab::Impl::TNode> &nodes,
+  void walk(const std::vector<Cfg> &root, const std::vector<ConstraintVocab::Impl::TNode> &nodes,
             const std::vector<std::pair<uint8_t, uint32_t>> &edges, const std::vector<int32_t> &ids, Allow allow) const {
     if (nodes.empty()) return;
-    std::vector<std::vector<Config>> level(2);
+    std::vector<std::vector<Cfg>> level(2);
     level[0] = root;
     struct It {
       uint32_t node, e;
@@ -1181,26 +1593,25 @@ class Spec final : public core::ConstraintSpec {
     }
   }
 
-  Grammar g_;
+  G g_;
   std::shared_ptr<const ConstraintVocab> v_;
   int32_t start_after_;
+  std::string wire_;
   mutable std::mutex mu_;
   mutable std::unordered_map<std::string, std::shared_ptr<const std::vector<uint64_t>>> cache_;
 };
 
-Constraint::Constraint(const Spec &s, int32_t start_after) : s_(s), wait_(start_after) { set_.push_back(s.grammar().initial()); }
-
-const uint64_t *Constraint::allowed() {
-  if (wait_ >= 0 || failed_) return nullptr;
+template <class G>
+const uint64_t *ConstraintT<G>::allowed() {
+  if (wait_ >= 0 || failed_ || s_.grammar().is_free(set_)) return nullptr;
   bool computed = false;
   mask_ = s_.mask(set_, computed);
   if (computed) ++this->computed;
   return mask_->data();
 }
 
-bool Constraint::complete() const { return wait_ < 0 && !failed_ && s_.can_end(set_); }
-
-void Constraint::accept(int32_t token) {
+template <class G>
+void ConstraintT<G>::accept(int32_t token) {
   if (wait_ >= 0) {
     if (token == wait_) wait_ = -1;
     return;
@@ -1212,7 +1623,7 @@ void Constraint::accept(int32_t token) {
     failed_ = true;
     return;
   }
-  std::vector<Config> next;
+  std::vector<Cfg> next;
   for (unsigned char b : V.bytes[static_cast<size_t>(token)]) {
     s_.feed_all(set_, b, next);
     set_.swap(next);
@@ -1221,6 +1632,20 @@ void Constraint::accept(int32_t token) {
       return;
     }
   }
+}
+
+using Spec = SpecT<Grammar>;
+using DsmlSpec = SpecT<DsmlGrammar>;
+
+// The vocabulary half of a wire text
+void wire_vocab(const ConstraintVocab &v, json::Value &w) {
+  w.set("vocab", json::Value::integer(v.vocab()));
+  json::Value e = json::Value::array();
+  for (int32_t x : v.eos()) e.push(json::Value::integer(x));
+  w.set("eos", std::move(e));
+  char fp[24];
+  std::snprintf(fp, sizeof fp, "%016llx", static_cast<unsigned long long>(v.fingerprint()));
+  w.set("fp", json::Value::string(fp));
 }
 
 }  // namespace
@@ -1262,13 +1687,264 @@ std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::
     g.pats = std::move(c.pats_);
     g.root = root;
   }
-  return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after);
+  json::Value w = json::Value::object();  // c762: the wire form (WireConstraints::get compiles it again in an engine process)
+  w.set("kind", json::Value::string("json"));
+  w.set("schema", schema);
+  w.set("raw", json::Value::boolean(raw_choice));
+  w.set("start_after", json::Value::integer(start_after));
+  wire_vocab(*vocab, w);
+  return std::make_shared<Spec>(std::move(g), std::move(vocab), start_after, json::dump(w));
+}
+
+namespace {
+// Which DSML forms a property's schema admits: string="true" (raw text; lits = the allowed texts when the schema is an enum /
+// const of strings) and / or string="false" (a JSON value, checked against the schema). Raw text is offered only where nothing
+// in the schema would check it: a string type without pattern / minLength / maxLength, an enum / const of strings, or no keyword
+// at all. Everything else (a constrained string, anyOf / oneOf / allOf / $ref, any other type) takes the JSON form, which the
+// JSON automaton checks (as the JSON tool_choice form does).
+void dsml_forms(const json::Value &s, DsmlProp &p) {
+  p.raw = p.js = false;
+  p.lits.clear();
+  if (s.is_bool() && !s.b) {  // false (nothing): the JSON form, whose compile refuses it as the JSON tool_choice form does
+    p.js = true;
+    return;
+  }
+  if (!s.is_object()) {  // true (anything)
+    p.raw = p.js = true;
+    return;
+  }
+  const json::Value *c = s.get("const");
+  const json::Value *e = s.get_array("enum");
+  if (c || e) {
+    std::vector<const json::Value *> vals;
+    if (c) vals.push_back(c);
+    else
+      for (const auto &v : e->arr) vals.push_back(&v);
+    bool any_str = false;
+    for (const json::Value *v : vals) {
+      if (!v->is_string()) {
+        p.js = true;
+        continue;
+      }
+      any_str = true;
+      if (v->str.find(kDsmlCut) == std::string::npos) p.lits.push_back(v->str);
+    }
+    std::sort(p.lits.begin(), p.lits.end());
+    p.lits.erase(std::unique(p.lits.begin(), p.lits.end()), p.lits.end());
+    // c783 fix: an enum next to ANY other checking keyword (pattern, length bounds, anyOf / oneOf / allOf / $ref / not / if) takes the JSON form, which checks all of them
+    bool other = s.get("pattern") || s.get("minLength") || s.get("maxLength");
+    for (const char *k : {"anyOf", "oneOf", "allOf", "$ref", "not", "if"}) other = other || s.get(k);
+    p.raw = any_str && !p.lits.empty() && !other;
+    if (!p.raw) p.js = true;
+    return;
+  }
+  for (const char *k : {"anyOf", "oneOf", "allOf", "$ref", "not", "if"})
+    if (s.get(k)) {
+      p.js = true;
+      return;
+    }
+  const bool checked_string = s.get("pattern") || s.get("minLength") || s.get("maxLength");
+  const json::Value *t = s.get("type");
+  if (t && t->is_string()) {
+    if (t->str == "string" && !checked_string) p.raw = true;
+    else p.js = true;
+    return;
+  }
+  if (t && t->is_array()) {
+    for (const auto &x : t->arr)
+      if (x.is_string()) (x.str == "string" && !checked_string ? p.raw : p.js) = true;
+    if (!p.raw && !p.js) p.js = true;
+    return;
+  }
+  if (checked_string || s.get("properties") || s.get("additionalProperties") || s.get("required") || s.get("items")) {
+    p.js = true;  // an object / array / checked string without "type" (the JSON automaton reads it so too)
+    return;
+  }
+  p.raw = p.js = true;  // no keyword that checks anything: any value either way
+}
+}  // namespace
+
+std::shared_ptr<const core::ConstraintSpec> compile_dsml_call_constraint(const json::Value &tools, bool single_call,
+                                                                         std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
+                                                                         std::string &err, bool lazy) {
+  if (!vocab) {
+    err = "no vocabulary";
+    return nullptr;
+  }
+  if (!tools.is_array() || tools.arr.empty()) {
+    err = "tool_choice needs a non-empty tools list";
+    return nullptr;
+  }
+  if (tools.arr.size() > 4096) {
+    err = "more than 4096 tools";
+    return nullptr;
+  }
+  DsmlGrammar g;
+  g.single = single_call;
+  g.lazy = lazy;
+  for (const json::Value &t : tools.arr) {
+    const json::Value *f = t.get_object("function");
+    const std::string *nm = f ? f->get_string("name") : nullptr;
+    if (!nm || nm->empty()) continue;  // as the JSON form: a tool without a name is never offered
+    if (nm->size() > kDsmlMaxName) {
+      err = "a tool name is longer than " + std::to_string(kDsmlMaxName) + " bytes";
+      return nullptr;
+    }
+    if (nm->find('"') != std::string::npos || nm->find(kDsmlCut) != std::string::npos) {
+      err = "tool name '" + *nm + "' cannot be written in a DSML call (a '\"' or \"</｜DSML｜\" in it)";
+      return nullptr;
+    }
+    DsmlTool dt;
+    dt.name = *nm;
+    json::Value params;
+    if (const json::Value *ps = f->get("parameters"); ps && ps->is_object()) {
+      params = *ps;
+    } else {  // no parameters: an empty object (as the JSON form's params_of)
+      params = json::Value::object();
+      params.set("type", json::Value::string("object"));
+      params.set("properties", json::Value::object());
+    }
+    Compiler c(params);
+    const json::Value *props = params.get_object("properties");
+    if (!props) {  // c783 fix: "required" without "properties": the required names become unconstrained properties so they must appear (any other name is then refused)
+      if (const json::Value *r = params.get_array("required")) {
+        json::Value synth = json::Value::object();
+        for (const auto &x : r->arr)
+          if (x.is_string() && !x.str.empty()) synth.set(x.str, json::Value::object());
+        if (!synth.obj.empty()) {
+          params.set("properties", std::move(synth));
+          props = params.get_object("properties");
+        }
+      }
+    }
+    if (!props) {
+      dt.free = true;  // any parameter name, any value (an object schema without "properties" accepts any object)
+    } else {
+      if (props->obj.size() > kDsmlMaxProps) {
+        err = "tool '" + dt.name + "' has more than " + std::to_string(kDsmlMaxProps) + " parameters";
+        return nullptr;
+      }
+      for (const auto &[pname, psch] : props->obj) {
+        if (pname.empty() || pname.size() > kDsmlMaxName || pname.find('"') != std::string::npos || pname.find('<') != std::string::npos) {
+          err = "tool '" + dt.name + "': parameter name '" + pname + "' cannot be written in a DSML call";
+          return nullptr;
+        }
+        DsmlProp p;
+        p.name = pname;
+        dsml_forms(psch, p);
+        for (const std::string &l : p.lits)
+          if (l.size() > kDsmlMaxName) {
+            err = "tool '" + dt.name + "', parameter '" + pname + "': an enum value is longer than " + std::to_string(kDsmlMaxName) + " bytes";
+            return nullptr;
+          }
+        p.node = c.compile(psch, 1);
+        if (!c.err.empty()) {
+          err = "tool '" + dt.name + "', parameter '" + pname + "': " + c.err;
+          return nullptr;
+        }
+        dt.props.push_back(std::move(p));
+      }
+      if (const json::Value *r = params.get_array("required"))
+        for (const auto &x : r->arr) {
+          if (!x.is_string()) continue;
+          bool found = false;
+          for (size_t i = 0; i < dt.props.size(); ++i)
+            if (dt.props[i].name == x.str) dt.required |= 1ull << i, found = true;
+          if (!found) {
+            err = "tool '" + dt.name + "': required property '" + x.str + "' is not in properties";
+            return nullptr;
+          }
+        }
+      for (size_t i = 0; i < dt.props.size(); ++i) dt.by_name.push_back(static_cast<uint16_t>(i));
+      std::sort(dt.by_name.begin(), dt.by_name.end(), [&](uint16_t a, uint16_t b) { return dt.props[a].name < dt.props[b].name; });
+    }
+    dt.g.nodes = std::move(c.nodes_);
+    dt.g.pats = std::move(c.pats_);
+    dt.g.root = 0;
+    g.tools.push_back(std::move(dt));
+  }
+  if (g.tools.empty()) {
+    err = "no tool in the request has a name";
+    return nullptr;
+  }
+  for (size_t i = 0; i < g.tools.size(); ++i) g.by_name.push_back(static_cast<uint16_t>(i));
+  std::sort(g.by_name.begin(), g.by_name.end(), [&](uint16_t a, uint16_t b) { return g.tools[a].name < g.tools[b].name; });
+  json::Value w = json::Value::object();
+  w.set("kind", json::Value::string("dsml"));
+  w.set("tools", tools);
+  w.set("single", json::Value::boolean(single_call));
+  if (lazy) w.set("lazy", json::Value::boolean(true));
+  w.set("start_after", json::Value::integer(start_after));
+  wire_vocab(*vocab, w);
+  return std::make_shared<DsmlSpec>(std::move(g), std::move(vocab), start_after, json::dump(w));
+}
+
+std::shared_ptr<const core::ConstraintSpec> WireConstraints::get(const json::Value &wire, std::string &err) {
+  const std::string *kind = wire.is_object() ? wire.get_string("kind") : nullptr;
+  const json::Value *vv = kind ? wire.get("vocab") : nullptr, *ev = kind ? wire.get_array("eos") : nullptr, *sa = kind ? wire.get("start_after") : nullptr;
+  const std::string *fp = kind ? wire.get_string("fp") : nullptr;
+  if (!kind || !vv || !vv->is_int() || vv->num <= 0 || vv->num > (1 << 24) || !ev || !sa || !sa->is_int() || !fp) {
+    err = "constraint: expected {kind, vocab, eos, fp, start_after, ...}";
+    return nullptr;
+  }
+  std::vector<int32_t> eos;
+  for (const auto &x : ev->arr)
+    if (x.is_int()) eos.push_back(static_cast<int32_t>(x.num));
+  const std::string key = json::dump(wire);
+  std::lock_guard<std::mutex> lk(mu_);
+  for (size_t i = 0; i < specs_.size(); ++i)
+    if (specs_[i].first == key) {
+      auto hit = specs_[i];
+      specs_.erase(specs_.begin() + static_cast<std::ptrdiff_t>(i));
+      specs_.push_back(hit);
+      return hit.second;
+    }
+  std::shared_ptr<const ConstraintVocab> v;
+  for (const auto &x : vocabs_)
+    if (x->vocab() == static_cast<int64_t>(vv->num) && x->eos() == eos) v = x;
+  if (!v) {
+    v = ConstraintVocab::build(tok_, static_cast<int64_t>(vv->num), eos);
+    vocabs_.push_back(v);
+  }
+  char mine[24];
+  std::snprintf(mine, sizeof mine, "%016llx", static_cast<unsigned long long>(v->fingerprint()));
+  if (*fp != mine) {
+    err = "constraint: this engine's tokenizer differs from the server's (vocabulary fingerprint " + std::string(mine) + ", the server's " + *fp + ")";
+    return nullptr;
+  }
+  const int32_t start_after = static_cast<int32_t>(sa->num);
+  std::shared_ptr<const core::ConstraintSpec> spec;
+  if (*kind == "json") {
+    const json::Value *schema = wire.get("schema");
+    const json::Value *raw = wire.get("raw");
+    if (!schema) {
+      err = "constraint: json without a schema";
+      return nullptr;
+    }
+    spec = compile_json_constraint(*schema, raw && raw->is_bool() && raw->b, v, start_after, err);
+  } else if (*kind == "dsml") {
+    const json::Value *tools = wire.get_array("tools");
+    const json::Value *single = wire.get("single");
+    if (!tools) {
+      err = "constraint: dsml without tools";
+      return nullptr;
+    }
+    const json::Value *lazy = wire.get("lazy");
+    spec = compile_dsml_call_constraint(*tools, single && single->is_bool() && single->b, v, start_after, err, lazy && lazy->is_bool() && lazy->b);
+  } else {
+    err = "constraint: unknown kind '" + *kind + "'";
+    return nullptr;
+  }
+  if (!spec) return nullptr;
+  specs_.emplace_back(key, spec);
+  if (specs_.size() > 16) specs_.erase(specs_.begin());
+  return spec;
 }
 
 WalkResult walk_constraint(const core::ConstraintSpec &spec, const std::vector<int32_t> &ids) {
   WalkResult r;
   auto c = spec.start();
-  auto *k = static_cast<Constraint *>(c.get());
+  auto *k = static_cast<ConstraintBase *>(c.get());
   for (size_t i = 0; i < ids.size(); ++i) {
     const uint64_t *m = k->allowed();
     if (m && !((m[static_cast<size_t>(ids[i]) >> 6] >> (ids[i] & 63)) & 1)) {

@@ -166,6 +166,7 @@ the issues (#1's second run in its follow-up on r/LocalLLM; the single B60 on r/
 | HP Z6 G4 workstation, Xeon Gold 6230R, 192 GB DDR4-2933, PCIe 3.0 x16 to each card, runtime 26.44.40734.8 (unpacked), oneAPI 2026.2.1, 8-bit model, `serve-2card.sh` (1M context, 16 slots), thinking off | 2 x Arc Pro B70 | 7.0.0-44 (Ubuntu 26.04) | 400 (175 with the drafter off; `reproduce.sh` median 331 over 18 runs, 217-516) | 829 (554 at 4 users) | 10,300-10,400 from 8K to 64K | [#9](https://github.com/nxtlvlyt/b-line/issues/9) |
 | i5-14400, Proxmox VM with GPU passthrough, 256K, one slot | 1 x Arc Pro B70 | Ubuntu 26.04 (VM) | chat 227, code 314, maths 502, agent 269 (136 with the drafter off, flat to 258K) | not run (one slot) | 6,690 at 8K to 5,621 at 258K | Reddit |
 | AMD EPYC 9115 (16 cores), 128 GB, Proxmox VM (12 cores, 64 GB) with PCIe passthrough of both cards | 2 x Arc Pro B70 (ASUS) | Ubuntu Server 26.04 (VM) | 451 (agent mix 424) | 1,210 (89.9 each) | 11,587-12,062 flat from 2K to 128K | [#20](https://github.com/nxtlvlyt/b-line/issues/20) |
+| Core Ultra 7 270K Plus, 94 GiB, cards on different PCIe root complexes (host-staged TP2), runtime 26.40, b-line v1.0.0, Qwen4-35B-A3B int8 experts, drafter off | 2 x Arc Pro B70 | 7.0.0-44 | 173 (4 users 426, 8 users 461) | not run | 6.0K; 164 tok/s at 32K depth; 1M-token prompt: 338 s to the first token, 131 tok/s after it, needle at 35 % found | [#30](https://github.com/nxtlvlyt/b-line/issues/30) |
 
 Quality checks: 34/34 on #1, #2 and #4, 34/34 on #20, 34/34 in 10 of 10 reruns on #9 (5 with the prefix cache off, 5 with it on and warm; one earlier 33/34 with the cache on is being looked into), 33/34 on the single B60, 107/107 of the Proxmox tester's own checks (99/99 repeat runs byte-identical). On 24 GB cards all experts fit on two cards; one card holds fewer, so speed drops more. #1's prompt-read numbers with the switches are within 0.3-1.9 % of ours on x8
 slots, and on kernel 7.0.0-44 `XEN_UNCOMPRESSED=none` changed nothing in #1's control run (no driver compression there).
@@ -416,6 +417,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
+| **DeepSeek-V4.1-Flash-1214** *(compact quant, 4 x B70)* | `deepseek41` | 4 | our quant [`nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ`](https://huggingface.co/nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ) *(download it, then install from that folder)* + DeepSeek-AI's Engram files from [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (linked from your folder or downloaded for you) | DeepSeek's own DSpark (MTP) layers, in the engine's API |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -425,6 +427,7 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Qwen3.8-27B** *(Dense Gated DeltaNet hybrid)*: Dual drafters support (DSpine b16 for 1–8 streams + internal MTP layer kicking in at $\ge 9$ streams via `XEN_DRAFTER_MTP_FROM=9`). W4A8 prefill GEMM and page-selected sparse attention.
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
+- **DeepSeek-V4.1-Flash-1214** *(MoE, 256 routed experts per layer, mHC, Engram, compressed + indexed attention; DeepSeek-AI, MIT)*: our compact quant puts every expert in the cards of a 4 x Arc Pro B70 box (all 4 cards on one PCIe root complex, each working on every layer), DeepSeek's Engram tables (190 GiB) are read from RAM (about 206 GiB RAM in all); parallel tool calls through the OpenAI API and `/ui`. One request at a time, 8192-token context in this release; measured speeds, copied from our test logs, are in [docs/deepseek.md](docs/deepseek.md).
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
 
@@ -548,6 +551,7 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/chat/completions` | `POST` | Multi-turn chat, SSE streaming, reasoning output (`reasoning`), tool calling |
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
+| `/v1/messages`, `/v1/messages/count_tokens` | `POST` | Anthropic Messages API (stateless): text, images, tool use, streaming, thinking blocks; `x-api-key` or Bearer key |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Readiness check (`503` while startup prefix-cache pinning / warm-up runs, `200` once ready), build commit hash, real-time Level Zero metrics |
 

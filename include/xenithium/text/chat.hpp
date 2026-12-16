@@ -93,6 +93,10 @@ class ChatFormat {
   // tool_choice "none": true = the prompt is rendered without the tools (Flint), false = rendered with them (the
   // parser still drops calls).
   virtual bool exclude_tools_on_none() const { return false; }
+  // c762: tool_choice "required" / a named function constrains the output to this format's OWN call markup
+  // (text::compile_dsml_call_constraint: DeepSeek-V4.1's DSML block, which its parser reads) instead of the JSON form
+  // ([{name, parameters}] / the arguments object, turned into calls by the server).
+  virtual bool dsml_calls() const { return false; }
   // The format reports its own reference tokenization's spans (Qwen4: encoding_qwen4.py's segments) whatever the markup guard
   // says: the server then tokenizes with Tokenizer::encode_spans and never with the Qwen3.8 guard path.
   virtual bool native_spans() const { return false; }

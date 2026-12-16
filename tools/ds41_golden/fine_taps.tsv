@@ -1,0 +1,33 @@
+# Fine taps of Forward (ForwardOptions::fine_taps, runner --fine): tap name = golden tensor name unless "derived" is set. Names are relative to "layers.N".
+# ours = what the forward copies to the host (dtype rows x cols); golden = tensor(s) of the torch golden it is judged against; host = host-all.tsv row used for the x-host column.
+# scope: L0 = every layer, L2c = layers with a compressor (layer 2), L2i = layers with an indexer (layer 2); P = prefill call only.
+suffix	scope	ours	golden	derived	host_row	note
+.attn.wq_a/out	all	bf16 R x 1280	.attn.wq_a/out	-	same	q_lora projection, before the norm
+.attn.q_norm/out	all	bf16 R x 1280	.attn.q_norm/out	-	same	q_lora out; tapped before the fp8 round trip (the hook sees the Linear input)
+.attn.wq_b/out	all	bf16 R x 32768	.attn.wq_b/out	-	same	q projection, before head norm + rope
+.attn/sparse_attn.q	all	bf16 R x 32768	.attn/sparse_attn.q	-	same	after per-head rms norm + rope
+.attn/rope.out	all	(slice of sparse_attn.q)	.attn/rope.out	last 64 of every 512	-	derived row; exact in fq0 and fq1
+.attn.wkv/out	all	bf16 R x 512	.attn.wkv/out	-	same	kv projection
+.attn/sparse_attn.kv	all,P	bf16 R x 512	.attn/sparse_attn.kv (first R rows)	prefix compare	-	kv out: norm + rope + fp8; golden rows R.. are the compressed rows; decode has no linear rows (ring)
+.attn/rope.out#1	all,P	(slice of sparse_attn.kv)	.attn/rope.out#1	last 64 of 512	-	derived row; golden is before the fp8 round trip: fq0 run only
+.attn.compressor.wkv/out	L2c	f32 R x 512	.attn.compressor.wkv/out	-	same	compressor projection
+.attn.compressor.wgate/out	L2c	f32 R x 512	.attn.compressor.wgate/out	-	same	compressor gate projection
+.attn.compressor.norm/out	L2c	bf16 G x 512	.attn.compressor.norm/out	-	-	normed pre-rope latents of the G groups finished in the call
+.attn/fakequant_fp4_b16.out	L2c	bf16 G x 512	.attn/fakequant_fp4_b16.out	-	same	stored compressed rows (rope + fp4 round trip when fake quant is on)
+.attn/rope.out#2	L2c	(slice of the stored rows)	.attn/rope.out#2	last 64 of 512	-	derived row; fq0 run only
+.attn.indexer/fakequant_fp4_b32.out	L2c	bf16 G x 128	.attn.indexer/fakequant_fp4_b32.out	-	same	index keys of the finished groups
+.attn.indexer.wq_b/out	L2i	bf16 R x 4096	.attn.indexer.wq_b/out	-	same	indexer q projection
+.attn.indexer.weights_proj/out	L2i	bf16 R x 32	.attn.indexer.weights_proj/out	-	same	indexer head weights
+.attn.indexer/fakequant_fp4_b32.out#1	L2i	bf16 R x 4096	.attn.indexer/fakequant_fp4_b32.out#1	-	same	scored query (rope + rotation + fp4)
+.attn.indexer/topk.in	L2i	f32 R x W	.attn.indexer/topk.in	-	same	scores, W = keys written so far; keys a token cannot see are -inf on both sides
+.attn.indexer/out	L2i	i32 R x 512	.attn.indexer/out	set compare, golden ids minus offset	proxy: indexer/topk.in	offset = rows(sparse_attn.kv) - W (window rows in front); -1 fill
+.attn/fakequant_fp8.out#1	all	bf16 R x 32768	.attn/fakequant_fp8.out#1	-	same	core attention out after the inverse rope (+ fp8 when on)
+.attn/rope_inv.out	all	(slice of core out)	.attn/rope_inv.out	last 64 of every 512	-	derived row; golden is before the fp8 round trip: fq0 run only
+.attn/einsum_wo_a	all	bf16 R x 8192	.attn/einsum_wo_a	-	same	wo_a out, before the fp8 round trip
+(.attn/out, existing tap)	all	f32 R x 5120	.attn/out = .attn.wo_b/out	-	same	o_proj out, already one of the 16 boundary taps
+.ffn.gate/score	all	f32 R x 384	.ffn.gate/router_logits	sqrt(softplus(logit)), gate_temp 1	proxy: router_logits	router score (our kernel stores the score, not the logit)
+.ffn.gate/topk.in	all	f32 R x 384	.ffn.gate/topk.in	-	same	score + bias (host-side add of the bias vector)
+.ffn.gate/out.1	all	i32 R x 6	.ffn.gate/out.1	set compare per row	.ffn.gate/top6_set_mismatch_fraction	top-6 ids, best first
+.ffn.gate/out.0	all	f32 R x 6	.ffn.gate/out.0	compared id by id	proxy: topk.in	top-6 weights
+.ffn/routed_sum	all	f32 R x 5120	(none stored)	sum over experts N ascending of .ffn.experts.N/out rows	proxy: .ffn/out	n/a when the golden keeps only some experts (pL)
+.ffn.shared_experts/out	all	f32 R x 5120	.ffn.shared_experts/out	-	same	shared expert alone (a second shared_down into the idle y buffer, only with fine taps)

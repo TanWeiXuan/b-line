@@ -15,6 +15,16 @@ xenithium_tool(xenithium-server SOURCES server/main.cpp server/options.cpp ${XEN
 add_dependencies(xenithium-server xenithium-build-rev)
 
 # Checkpoint catalog, arch validation and the byte budget.
+# c220: DeepSeek-V4.1 arch module probe: host only (config, roles, shard headers, validate); never opens a card
+xenithium_tool(xenithium-ds41-probe HOST SOURCES probe/ds41.cpp LIBS xenithium_model)
+# c220 ds41 runtime, host mode: --plan / --dry-run prints the per-card VRAM plan (truncated and full model) from the config; opens no device
+xenithium_tool(xenithium-ds41-run HOST SOURCES ../src/arch/ds41/runtime_main.cpp LIBS xenithium_model)
+target_include_directories(xenithium-ds41-run PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_compile_definitions(xenithium-ds41-run PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# c220 m7: the pipeline planner, host only: --plan prints per-card VRAM, pinned host RAM and the expected PCIe bytes per token of PP3 x TP2
+xenithium_tool(xenithium-ds41-pipe HOST SOURCES ../src/arch/ds41/pipeline_main.cpp LIBS xenithium_model)
+target_include_directories(xenithium-ds41-pipe PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_compile_definitions(xenithium-ds41-pipe PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
 
 # A chat-format golden from the engine's Jinja interpreter over a checkpoint's chat template (or --check one).
@@ -84,3 +94,39 @@ xenithium_tool(xenithium-probe
           probe/prefix.cpp probe/qwen35.cpp probe/qwen35_gdn.cpp probe/qwen35_attn.cpp probe/qwen35_model.cpp probe/qwen35_dflash.cpp
           probe/qwen35_prefix.cpp probe/qwen35_select.cpp probe/qwen35_headx.cpp probe/llama.cpp probe/flint.cpp probe/rank.cpp probe/dflash38.cpp
   LIBS xenithium_kernels xenithium_arch xenithium_eval xenithium_gpu_engine)
+
+# The DeepSeek-V4.1-Flash-1214 engine process (tools/ds41_serve, scripts/start-ds41.sh): token ids in and out over loopback HTTP; B-Line's server fronts it.
+# xenithium-ds41-1214 = DeepSeek's own fp4 experts (RAM pool + per-card slab + AVX2 CPU experts), xenithium-ds41-1214-iq = the compact IQ quant, every expert
+# resident in VRAM. cpu_experts.cpp is the AVX2 host kernel, built with its own flags (strict IEEE, no contraction). Compile-and-link only here: nothing runs at build.
+add_library(xenithium_ds41_cpu OBJECT ../src/arch/ds41/cpu_experts.cpp)
+target_include_directories(xenithium_ds41_cpu PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_compile_options(xenithium_ds41_cpu PRIVATE -O2 -mavx2 -mf16c -mfma -ffp-contract=off -fno-fast-math)
+foreach(ds41_srv xenithium-ds41-1214:ds41_serve/ds41_1214_server.cpp xenithium-ds41-1214-iq:ds41_serve/iq/ds41_1214_iq_server.cpp)
+  string(REPLACE ":" ";" ds41_pair "${ds41_srv}")
+  list(GET ds41_pair 0 ds41_name)
+  list(GET ds41_pair 1 ds41_src)
+  # xenithium_text: c762 constrained requests (tokenizer + text::WireConstraints)
+  xenithium_tool(${ds41_name} SOURCES ${ds41_src} $<TARGET_OBJECTS:xenithium_ds41_cpu> LIBS xenithium_ds41 xenithium_text)
+  target_include_directories(${ds41_name} PRIVATE ${PROJECT_SOURCE_DIR}/tools/ds41_serve ${PROJECT_SOURCE_DIR}/tools/ds41_serve/iq/inc ${PROJECT_SOURCE_DIR}/tools/ds41_m3
+                             ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src)
+endforeach()
+target_compile_definitions(xenithium-ds41-1214-iq PRIVATE XEN_DS41_IQ=1)
+# c763: one-card gate + microbench of the grouped DPAS MoE prefill on a TP4 expert slice vs the exact c676 kernels (real weights of one layer)
+xenithium_tool(xenithium-ds41-pf-moe-bench SOURCES ds41_serve/iq/ds41_pf_moe_bench.cpp LIBS xenithium_ds41)
+target_include_directories(xenithium-ds41-pf-moe-bench PRIVATE ${PROJECT_SOURCE_DIR}/tools/ds41_serve ${PROJECT_SOURCE_DIR}/tools/ds41_serve/iq/inc ${PROJECT_SOURCE_DIR}/tools/ds41_m3
+                           ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(xenithium-ds41-pf-moe-bench PRIVATE XEN_DS41_IQ=1)
+# c770: one-card identity bench of the XMX tiled expert path vs the exact path (real layer slices through iq_load_layer, c693 taps); runs only when started
+xenithium_tool(xenithium-ds41-c770-xmx-identity SOURCES ds41_serve/iq/ds41_c770_xmx_identity.cpp LIBS xenithium_ds41)
+target_include_directories(xenithium-ds41-c770-xmx-identity PRIVATE ${PROJECT_SOURCE_DIR}/tools/ds41_serve ${PROJECT_SOURCE_DIR}/tools/ds41_serve/iq/inc ${PROJECT_SOURCE_DIR}/tools/ds41_m3
+                           ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src)
+target_compile_definitions(xenithium-ds41-c770-xmx-identity PRIVATE XEN_DS41_IQ=1)
+xenithium_tool(xenithium-ds41-c794-mixed-gateup SOURCES ds41_serve/iq/ds41_c794_mixed_gateup_test.cpp LIBS xenithium_ds41)
+target_include_directories(xenithium-ds41-c794-mixed-gateup PRIVATE ${PROJECT_SOURCE_DIR}/tools/ds41_serve ${PROJECT_SOURCE_DIR}/tools/ds41_serve/iq/inc ${PROJECT_SOURCE_DIR}/tools/ds41_m3)
+target_compile_definitions(xenithium-ds41-c794-mixed-gateup PRIVATE XEN_DS41_IQ=1)
+# c751: exchange-only probe of the TP4 peer collectives (4 cards, real Exchange + Fabric mailboxes, every collective verified word by word); no model
+xenithium_tool(xenithium-ds41-tp4-peer-probe SOURCES ds41_serve/iq/ds41_tp4_peer_probe.cpp LIBS xenithium_ds41)
+target_include_directories(xenithium-ds41-tp4-peer-probe PRIVATE ${PROJECT_SOURCE_DIR}/tools/ds41_serve ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src)
+# c765: ONE-card check of the exchange kernels (send / take / broadcast / reduce at any row count, no peers) + a plain-range ESIMD diagnostic of DPC++ range rounding
+xenithium_tool(xenithium-ds41-peer-kernels-1card SOURCES ds41_serve/iq/ds41_peer_kernels_1card.cpp LIBS xenithium_rt)
+target_include_directories(xenithium-ds41-peer-kernels-1card PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)

@@ -1,0 +1,13 @@
+{
+ "note": "sha256 of converter outputs for tests/ds41_conv/testdata/{src,t.gguf} with layers 0,1, --top embed,norm (manifest.json excluded: it holds a timestamp)",
+ "outputs": {
+  "config.json": "cf1a206b55852cad0f668ecbb745e04403e161df0d5cad26b4042de27add45b1",
+  "engram-small.safetensors": "2187d9703cd3163fb8a214156ab71ac13922789475c5237b16af77b4345aa7fd",
+  "engram.json": "55b2fd07c335cf996205d3fc1a02c1e721d0492bb762d59f2c9b514f75d62409",
+  "experts-L00.safetensors": "52ddec0994a25dd2e2fb793601872f0e0dbde21adce9f81c102799e4854e1598",
+  "experts-L01.safetensors": "35538e1a17decf4155c2e8b5a6e72200728dc0736ef7f35718d86c938a5326c4",
+  "top.safetensors": "5900fbe47908a7b9c7223635b588f01c1ab983c2d6031bd2ee4597370ffb85a7",
+  "trunk-L00.safetensors": "3e36d89bdb8dab4e232edc5bfa82f73774d195cac4eb102fdf0351b5407162dc",
+  "trunk-L01.safetensors": "6ec4c6d352f956c7df5d6fa04ccb124a122d629db71d61dad6a5701220bad7a9"
+ }
+}

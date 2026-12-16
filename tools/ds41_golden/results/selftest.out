@@ -1,0 +1,23 @@
+PASS fp4 round grid+ties (positive) [0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 4.0, 6.0, 6.0]
+PASS fp4 round sign
+PASS unpack lo-first
+PASS unpack hi-first
+PASS act_quant inplace == float64 recipe (pow2 scale, e4m3)
+PASS act_quant non-inplace dtype/scale shape
+PASS act_quant dequant error < 2^-4 of max 0.0412
+PASS fp4_act_quant block 32 torch.float8_e8m0fnu idempotent
+PASS fp4_act_quant block 32 torch.float8_e8m0fnu at most 8 magnitudes per block
+PASS fp4_act_quant block 32 error bounded
+PASS fp4_act_quant block 16 torch.float8_e4m3fn idempotent
+PASS fp4_act_quant block 16 torch.float8_e4m3fn at most 8 magnitudes per block
+PASS fp4_act_quant block 16 error bounded
+PASS fp4_act_quant all-zero block stays zero
+PASS FAKEQUANT=False makes inplace quant a no-op
+PASS hc_split_sinkhorn == numpy float64
+PASS sinkhorn comb ~doubly stochastic
+PASS sparse_attn vs float64 naive (rel max err < 2e-2, bf16 P) 0.0024
+PASS fp8_gemm == float64 dequant matmul (bf16 out)
+PASS fp4_gemm == float64 dequant matmul
+PASS nibble order switch changes the result
+
+21 passed, 0 failed

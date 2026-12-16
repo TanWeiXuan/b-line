@@ -1,0 +1,93 @@
+[23:19:59] torch 2.15.0+cpu threads 16 src <home>/...
+[23:19:59] config: gate_temp in config: None (reference default 1.0 used)
+[23:19:59] config: yarn attention factor (mscale): not in reference model.py; softmax_scale = head_dim**-0.5
+[23:20:03] prompt p0: 16 tokens, mode chat
+[23:20:03] prompt p1: 16 tokens, mode chat
+[23:20:03] prompt p2: 22 tokens, mode chat
+[23:20:03] prompt p3: 27 tokens, mode chat
+[23:20:03] prompt p4: 24 tokens, mode chat
+[23:20:03] prompt p5: 41 tokens, mode thinking
+[23:20:03] prompt pL: 1724 tokens, mode chat
+[23:20:05] engram hash ids: 17 tensors, max |token*mult| = 8186821771683697781 (int64 max 9223372036854775807), 2s
+[23:20:35] loaded layer 0: 2332 params in 30s
+[23:20:44] loaded layer 2: 2340 params in 9s
+[23:20:46] model ready in 41s (layers (0, 2), embed, norm, head)
+[23:20:46] == variant fq1: FAKEQUANT=True NIBBLE_ORDER=lo acc=f32
+[23:21:15]   prefill: 1011 tensors, 58 MB, 28s
+[23:21:36]   prefill_part: 912 tensors, 41 MB, 22s
+[23:21:41]   decode0: 318 tensors, 4 MB, 5s
+[23:21:45]   decode1: 302 tensors, 4 MB, 4s
+[23:21:49]   decode2: 318 tensors, 4 MB, 3s
+[23:21:49]    fq1/p0: argmax 103758 [' Slam', 'ANSW', '做什么', '�', ' modular'] decode-vs-prefill cos 0.999694
+[23:22:21]   prefill: 1047 tensors, 58 MB, 33s
+[23:22:51]   prefill_part: 921 tensors, 41 MB, 29s
+[23:22:55]   decode0: 318 tensors, 4 MB, 5s
+[23:23:00]   decode1: 302 tensors, 4 MB, 5s
+[23:23:05]   decode2: 318 tensors, 4 MB, 5s
+[23:23:06]    fq1/p1: argmax 54951 ['itta', ' modular', 'ofa', ' Lifestyle', 'LF'] decode-vs-prefill cos 0.999890
+[23:23:52]   prefill: 1236 tensors, 79 MB, 47s
+[23:24:22]   prefill_part: 1173 tensors, 59 MB, 29s
+[23:24:25]   decode0: 318 tensors, 4 MB, 4s
+[23:24:28]   decode1: 302 tensors, 4 MB, 3s
+[23:24:31]   decode2: 318 tensors, 4 MB, 3s
+[23:24:31]    fq1/p2: argmax 103758 [' Slam', ' slam', '炭', '做什么', 'ANSW'] decode-vs-prefill cos 0.999859
+[23:25:05]   prefill: 1344 tensors, 97 MB, 33s
+[23:25:36]   prefill_part: 1290 tensors, 75 MB, 32s
+[23:25:39]   decode0: 302 tensors, 4 MB, 3s
+[23:25:43]   decode1: 318 tensors, 4 MB, 3s
+[23:25:46]   decode2: 302 tensors, 4 MB, 4s
+[23:25:46]    fq1/p3: argmax 59525 ['URES', ' Kendall', '掏', ' modular', '见到'] decode-vs-prefill cos 0.999904
+[23:26:10]   prefill: 1182 tensors, 87 MB, 24s
+[23:26:31]   prefill_part: 1137 tensors, 65 MB, 20s
+[23:26:34]   decode0: 318 tensors, 4 MB, 4s
+[23:26:37]   decode1: 302 tensors, 4 MB, 3s
+[23:26:40]   decode2: 318 tensors, 4 MB, 3s
+[23:26:40]    fq1/p4: argmax 109683 ['CBD', ' Slam', ' Immunity', '�', 'itta'] decode-vs-prefill cos 0.988892
+[23:27:15]   prefill: 1767 tensors, 148 MB, 34s
+[23:27:51]   prefill_part: 1686 tensors, 118 MB, 37s
+[23:27:55]   decode0: 302 tensors, 4 MB, 4s
+[23:27:58]   decode1: 318 tensors, 4 MB, 3s
+[23:28:01]   decode2: 302 tensors, 4 MB, 3s
+[23:28:01]    fq1/p5: argmax 112463 [' garb', 'ayu', 'about', 'ardy', 'lik'] decode-vs-prefill cos 0.999865
+[23:30:30]   prefill: 210 tensors, 4082 MB, 149s
+[23:30:31]    fq1/pL: argmax 41532 [' Ridge', 'ridge', ' plentiful', ' Kendall', ' Curry'] 
+[23:30:31] == variant fq0: FAKEQUANT=False NIBBLE_ORDER=lo acc=f32
+[23:30:47]   prefill: 1038 tensors, 58 MB, 16s
+[23:31:02]   prefill_part: 939 tensors, 41 MB, 15s
+[23:31:05]   decode0: 318 tensors, 4 MB, 3s
+[23:31:08]   decode1: 302 tensors, 4 MB, 3s
+[23:31:11]   decode2: 318 tensors, 4 MB, 3s
+[23:31:11]    fq0/p0: argmax 103758 [' Slam', 'ANSW', '做什么', ' slam', 'itta'] decode-vs-prefill cos 0.999910
+[23:31:30]   prefill: 1074 tensors, 58 MB, 19s
+[23:31:54]   prefill_part: 948 tensors, 41 MB, 25s
+[23:32:01]   decode0: 318 tensors, 4 MB, 6s
+[23:32:08]   decode1: 302 tensors, 4 MB, 8s
+[23:32:14]   decode2: 318 tensors, 4 MB, 6s
+[23:32:14]    fq0/p1: argmax 54951 ['itta', 'LF', ' modular', '做什么', ' Lifestyle'] decode-vs-prefill cos 0.999787
+[23:32:41]   prefill: 1236 tensors, 79 MB, 26s
+[23:33:04]   prefill_part: 1173 tensors, 59 MB, 23s
+[23:33:08]   decode0: 318 tensors, 4 MB, 3s
+[23:33:11]   decode1: 302 tensors, 4 MB, 3s
+[23:33:14]   decode2: 318 tensors, 4 MB, 3s
+[23:33:14]    fq0/p2: argmax 103758 [' Slam', ' slam', '炭', ' modular', 'itta'] decode-vs-prefill cos 0.999847
+[23:33:37]   prefill: 1362 tensors, 97 MB, 23s
+[23:34:00]   prefill_part: 1299 tensors, 75 MB, 23s
+[23:34:04]   decode0: 302 tensors, 4 MB, 3s
+[23:34:07]   decode1: 318 tensors, 4 MB, 3s
+[23:34:10]   decode2: 302 tensors, 4 MB, 3s
+[23:34:10]    fq0/p3: argmax 59525 ['URES', '掏', ' Kendall', '见到', '炭'] decode-vs-prefill cos 0.999933
+[23:34:31]   prefill: 1182 tensors, 87 MB, 20s
+[23:34:51]   prefill_part: 1137 tensors, 65 MB, 20s
+[23:34:54]   decode0: 318 tensors, 4 MB, 4s
+[23:34:58]   decode1: 302 tensors, 4 MB, 4s
+[23:35:01]   decode2: 318 tensors, 4 MB, 3s
+[23:35:01]    fq0/p4: argmax 109683 ['CBD', ' Slam', 'itta', '�', ' slam'] decode-vs-prefill cos 0.999886
+[23:35:33]   prefill: 1758 tensors, 148 MB, 32s
+[23:36:03]   prefill_part: 1668 tensors, 118 MB, 30s
+[23:36:06]   decode0: 302 tensors, 4 MB, 3s
+[23:36:09]   decode1: 318 tensors, 4 MB, 3s
+[23:36:12]   decode2: 302 tensors, 4 MB, 3s
+[23:36:12]    fq0/p5: argmax 112463 [' garb', 'about', 'ayu', 'ardy', 'lik'] decode-vs-prefill cos 0.999839
+[23:38:22]   prefill: 210 tensors, 4082 MB, 130s
+[23:38:23]    fq0/pL: argmax 41532 [' Ridge', 'ridge', ' plentiful', '姆斯', ' Kendall'] 
+[23:38:23] done

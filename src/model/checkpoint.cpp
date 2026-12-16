@@ -21,6 +21,7 @@ DType dtype_from_string(std::string_view s) {
   if (s == "BF16") return DType::bf16;
   if (s == "F8_E4M3") return DType::f8_e4m3;
   if (s == "F8_E5M2") return DType::f8_e5m2;
+  if (s == "F8_E8M0") return DType::f8_e8m0;
   if (s == "I64") return DType::i64;
   if (s == "I32") return DType::i32;
   if (s == "I16") return DType::i16;
@@ -37,6 +38,7 @@ std::string_view dtype_name(DType t) {
     case DType::bf16: return "BF16";
     case DType::f8_e4m3: return "F8_E4M3";
     case DType::f8_e5m2: return "F8_E5M2";
+    case DType::f8_e8m0: return "F8_E8M0";
     case DType::i64: return "I64";
     case DType::i32: return "I32";
     case DType::i16: return "I16";

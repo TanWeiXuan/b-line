@@ -1,0 +1,89 @@
+routed params 543.6B, per expert 35.39M, per layer-expert-set 13589.54M
+MXFP4 native (e2m1 + e8m0/32)            4.250 bpw  experts   268.9 GiB  per layer  6.72 GiB  MTP experts  6.72 GiB
+int4 g128 fp16 scale (our W4)            4.125 bpw  experts   261.0 GiB  per layer  6.53 GiB  MTP experts  6.53 GiB
+int3 g32 (RTN-class, ~Q3_K)              3.500 bpw  experts   221.5 GiB  per layer  5.54 GiB  MTP experts  5.54 GiB
+Q3_K (GSQ hot tier)                      3.438 bpw  experts   217.5 GiB  per layer  5.44 GiB  MTP experts  5.44 GiB
+int3 g64                                 3.250 bpw  experts   205.7 GiB  per layer  5.14 GiB  MTP experts  5.14 GiB
+int3 g128 fp16 scale                     3.125 bpw  experts   197.8 GiB  per layer  4.94 GiB  MTP experts  4.94 GiB
+int2 g32 fp16 scale                      2.500 bpw  experts   158.2 GiB  per layer  3.96 GiB  MTP experts  3.96 GiB
+GSQ mixed pack (measured 153.0 GiB)      2.418 bpw  experts   153.0 GiB  per layer  3.83 GiB  MTP experts  3.83 GiB
+Q2_0 / int2 g64                          2.250 bpw  experts   142.4 GiB  per layer  3.56 GiB  MTP experts  3.56 GiB
+ternary PTQ1_0                           1.688 bpw  experts   106.8 GiB  per layer  2.67 GiB  MTP experts  2.67 GiB
+card 29.80 GiB; 6 cards 178.8 GiB (192 GB decimal)
+KV per 1M slot: comp fp4 0.703 + idx 0.166 + ring 0.0052 = 0.874 GiB ; bf16 comp 2.67 GiB
+8 slots: 7.00 GiB (fp4) / Larry per-layer layout measured 55.75 GiB (6 cards log, 8 x 1M)
+
+Per-card overhead (everything but routed experts):
+  A  KV replicated on every card (MQA, 8x1M fp4), drafter int4   14.22 GiB  -> expert room  15.6 GiB/card,   93.5 GiB total
+  B  KV bf16 comp (no fp4), drafter int4                         28.60 GiB  -> expert room   1.2 GiB/card,    7.2 GiB total
+  C  KV 8x1M spilled to host RAM (only 128K/slot resident)        8.10 GiB  -> expert room  21.7 GiB/card,  130.2 GiB total
+  D  C + drafter experts 2.25 bpw                                 7.61 GiB  -> expert room  22.2 GiB/card,  133.2 GiB total
+
+Experts resident (share of all routed experts) and hot layers, by format and scenario
+coverage fit: 5.2% -> 29.8% (census 29.9%)
+
+A  KV replicated on every card (MQA, 8x1M fp4), drafter int4  (room 93 GiB)
+   MXFP4 native (e2m1 + e8m0/32)            resident  34.8%  layers 13.9  hit(rank-hot)  64.8%  host->card  1.48 GiB/token
+   int4 g128 fp16 scale (our W4)            resident  35.8%  layers 14.3  hit(rank-hot)  65.6%  host->card  1.40 GiB/token
+   int3 g32 (RTN-class, ~Q3_K)              resident  42.2%  layers 16.9  hit(rank-hot)  70.2%  host->card  1.03 GiB/token
+   Q3_K (GSQ hot tier)                      resident  43.0%  layers 17.2  hit(rank-hot)  70.7%  host->card  0.99 GiB/token
+   int3 g64                                 resident  45.5%  layers 18.2  hit(rank-hot)  72.4%  host->card  0.89 GiB/token
+   int3 g128 fp16 scale                     resident  47.3%  layers 18.9  hit(rank-hot)  73.6%  host->card  0.82 GiB/token
+   int2 g32 fp16 scale                      resident  59.1%  layers 23.6  hit(rank-hot)  80.6%  host->card  0.48 GiB/token
+   GSQ mixed pack (measured 153.0 GiB)      resident  61.1%  layers 24.4  hit(rank-hot)  81.7%  host->card  0.44 GiB/token
+   Q2_0 / int2 g64                          resident  65.7%  layers 26.3  hit(rank-hot)  84.2%  host->card  0.35 GiB/token
+   ternary PTQ1_0                           resident  87.5%  layers 35.0  hit(rank-hot)  94.7%  host->card  0.09 GiB/token
+
+B  KV bf16 comp (no fp4), drafter int4  (room 7 GiB)
+   MXFP4 native (e2m1 + e8m0/32)            resident   2.7%  layers  1.1  hit(rank-hot)  22.7%  host->card  3.25 GiB/token
+   int4 g128 fp16 scale (our W4)            resident   2.8%  layers  1.1  hit(rank-hot)  23.0%  host->card  3.14 GiB/token
+   int3 g32 (RTN-class, ~Q3_K)              resident   3.3%  layers  1.3  hit(rank-hot)  24.6%  host->card  2.61 GiB/token
+   Q3_K (GSQ hot tier)                      resident   3.3%  layers  1.3  hit(rank-hot)  24.8%  host->card  2.56 GiB/token
+   int3 g64                                 resident   3.5%  layers  1.4  hit(rank-hot)  25.3%  host->card  2.40 GiB/token
+   int3 g128 fp16 scale                     resident   3.7%  layers  1.5  hit(rank-hot)  25.8%  host->card  2.29 GiB/token
+   int2 g32 fp16 scale                      resident   4.6%  layers  1.8  hit(rank-hot)  28.2%  host->card  1.77 GiB/token
+   GSQ mixed pack (measured 153.0 GiB)      resident   4.7%  layers  1.9  hit(rank-hot)  28.6%  host->card  1.71 GiB/token
+   Q2_0 / int2 g64                          resident   5.1%  layers  2.0  hit(rank-hot)  29.5%  host->card  1.57 GiB/token
+   ternary PTQ1_0                           resident   6.8%  layers  2.7  hit(rank-hot)  33.2%  host->card  1.12 GiB/token
+
+C  KV 8x1M spilled to host RAM (only 128K/slot resident)  (room 130 GiB)
+   MXFP4 native (e2m1 + e8m0/32)            resident  48.4%  layers 19.4  hit(rank-hot)  74.3%  host->card  1.08 GiB/token
+   int4 g128 fp16 scale (our W4)            resident  49.9%  layers 20.0  hit(rank-hot)  75.2%  host->card  1.01 GiB/token
+   int3 g32 (RTN-class, ~Q3_K)              resident  58.8%  layers 23.5  hit(rank-hot)  80.4%  host->card  0.68 GiB/token
+   Q3_K (GSQ hot tier)                      resident  59.9%  layers 23.9  hit(rank-hot)  81.0%  host->card  0.64 GiB/token
+   int3 g64                                 resident  63.3%  layers 25.3  hit(rank-hot)  82.9%  host->card  0.55 GiB/token
+   int3 g128 fp16 scale                     resident  65.8%  layers 26.3  hit(rank-hot)  84.3%  host->card  0.49 GiB/token
+   int2 g32 fp16 scale                      resident  82.3%  layers 32.9  hit(rank-hot)  92.3%  host->card  0.19 GiB/token
+   GSQ mixed pack (measured 153.0 GiB)      resident  85.1%  layers 34.0  hit(rank-hot)  93.6%  host->card  0.15 GiB/token
+   Q2_0 / int2 g64                          resident  91.4%  layers 36.6  hit(rank-hot)  96.4%  host->card  0.08 GiB/token
+   ternary PTQ1_0                           resident 100.0%  layers 40.0  hit(rank-hot) 100.0%  host->card  0.00 GiB/token
+
+D  C + drafter experts 2.25 bpw  (room 133 GiB)
+   MXFP4 native (e2m1 + e8m0/32)            resident  49.5%  layers 19.8  hit(rank-hot)  75.0%  host->card  1.05 GiB/token
+   int4 g128 fp16 scale (our W4)            resident  51.0%  layers 20.4  hit(rank-hot)  75.9%  host->card  0.98 GiB/token
+   int3 g32 (RTN-class, ~Q3_K)              resident  60.1%  layers 24.1  hit(rank-hot)  81.2%  host->card  0.65 GiB/token
+   Q3_K (GSQ hot tier)                      resident  61.2%  layers 24.5  hit(rank-hot)  81.8%  host->card  0.62 GiB/token
+   int3 g64                                 resident  64.8%  layers 25.9  hit(rank-hot)  83.7%  host->card  0.52 GiB/token
+   int3 g128 fp16 scale                     resident  67.3%  layers 26.9  hit(rank-hot)  85.0%  host->card  0.46 GiB/token
+   int2 g32 fp16 scale                      resident  84.2%  layers 33.7  hit(rank-hot)  93.2%  host->card  0.17 GiB/token
+   GSQ mixed pack (measured 153.0 GiB)      resident  87.0%  layers 34.8  hit(rank-hot)  94.5%  host->card  0.13 GiB/token
+   Q2_0 / int2 g64                          resident  93.5%  layers 37.4  hit(rank-hot)  97.3%  host->card  0.06 GiB/token
+   ternary PTQ1_0                           resident 100.0%  layers 40.0  hit(rank-hot) 100.0%  host->card  0.00 GiB/token
+
+all-resident bpw allowed, A  KV replicated on every card (MQA, 8x1M fp4), drafter int4 1.48 bpw
+all-resident bpw allowed, B  KV bf16 comp (no fp4), drafter int4                       0.11 bpw
+all-resident bpw allowed, C  KV 8x1M spilled to host RAM (only 128K/slot resident)     2.06 bpw
+all-resident bpw allowed, D  C + drafter experts 2.25 bpw                              2.10 bpw
+int4 g128 fp16 scale (our W4) all-resident needs 16 cards (KV replicated)
+int4 g128 fp16 scale (our W4) all-resident needs 12 cards (KV sharded once)
+MXFP4 native (e2m1 + e8m0/32) all-resident needs 16 cards (KV replicated)
+MXFP4 native (e2m1 + e8m0/32) all-resident needs 12 cards (KV sharded once)
+
+engram tables: 188.8 GiB on disk (2 x 384M rows x 264 B), 48 row reads/token = 12.4 KB/token
+
+Two-tier (hot int4 g128 in VRAM, cold int2 in host) vs uniform, mass-weighted weight error (hit-share x err)
+A  KV replicated on every card (MQA, 8x1M fp4), drafter in hot  5501 experts (35.8%) hit 65.6%  cold int2 g32 2.5bpw        traffic 0.85 GiB/tok  err 0.177  host pool 102 GiB
+A  KV replicated on every card (MQA, 8x1M fp4), drafter in hot  5501 experts (35.8%) hit 65.6%  cold Q2_0/int2 g64 2.25bpw  traffic 0.76 GiB/tok  err 0.189  host pool 91 GiB
+C  KV 8x1M spilled to host RAM (only 128K/slot resident)   hot  7662 experts (49.9%) hit 75.2%  cold int2 g32 2.5bpw        traffic 0.61 GiB/tok  err 0.147  host pool 79 GiB
+C  KV 8x1M spilled to host RAM (only 128K/slot resident)   hot  7662 experts (49.9%) hit 75.2%  cold Q2_0/int2 g64 2.25bpw  traffic 0.55 GiB/tok  err 0.156  host pool 71 GiB
+uniform references: int3 g32 err 0.188, int2 g32 0.379; int4 g128 0.071

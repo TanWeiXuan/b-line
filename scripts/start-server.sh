@@ -415,7 +415,17 @@ cmd+=(--moe-cpu "$XEN_MOE_CPU" --moe-cpu-threads "$XEN_MOE_CPU_THREADS" --moe-cp
 if [[ -n "${XEN_ALLOW_INSECURE_BIND:-}" && "${XEN_ALLOW_INSECURE_BIND}" != "0" ]]; then cmd+=(--allow-insecure-bind); fi
 cmd+=("$@")
 
+# DeepSeek-V4.1-Flash-1214 (XEN_ENGINE=ds41, models/presets/deepseek41-flash-1214-iq.env): its engine is a separate process that scripts/start-ds41.sh starts
+# before this server; the server then reaches it over loopback (XEN_DS41_ENGINE). Nothing of this runs for any other model.
+ds41=0
+if [[ "${XEN_ENGINE:-}" == ds41 ]]; then
+  ds41=1
+  # shellcheck source=start-ds41.sh
+  source "$(dirname "$0")/start-ds41.sh"
+  ds41_prepare
+fi
 if [[ "${SERVE_DRY_RUN:-0}" == 1 ]]; then
+  [[ $ds41 == 1 ]] && { echo "# engine process, started first:"; ds41_print; echo "# then the server:"; }
   printf '%q ' "${cmd[@]}"
   echo
   exit 0
@@ -450,4 +460,5 @@ if [[ "$XEN_STUB" != 1 && -n "$others" ]]; then
 fi
 # Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the resident PLE table in RAM.
 ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true
+[[ $ds41 == 1 ]] && ds41_start
 exec "${cmd[@]}"

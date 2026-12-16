@@ -19,6 +19,9 @@ class Device {
  public:
   // Opens device `index` of the (ZE_AFFINITY_MASK-filtered) L0 device list.
   static Device open(const l0::Loader &loader, size_t index);
+  // c706 (EP4 peer exchange): the same card, but on a SYCL context the caller made from a shared native Level Zero context
+  // (Fabric::card_context), so USM and peer-resident mailboxes are shared with the other cards of that Fabric.
+  static Device open_in(const l0::Loader &loader, size_t index, sycl::context card_context);
   static std::vector<Device> open_all();
   static std::vector<Device> open_all(const l0::Loader &loader);
 
@@ -54,7 +57,7 @@ class Device {
   uint64_t budget_vram() const;
 
  private:
-  Device(const l0::Loader &loader, size_t index);
+  Device(const l0::Loader &loader, size_t index, const sycl::context *shared = nullptr);
 
   size_t index_ = 0;
   l0::DeviceInfo info_;

@@ -74,6 +74,7 @@ with, not the engine's name for the family, so two of the four differ from the a
 | `qwen35` (Qwen3.8-27B) | `qwen3_5` |
 | `llama` (Nanbeige4.3-33B) | `llama` |
 | `flint` (Recursive Flint) | `flint` |
+| `deepseek41` (DeepSeek-V4.1-Flash-1214, [docs/deepseek.md](deepseek.md)) | `deepseek_v41` |
 
 A `model_type` no module serves is refused at load with the value it read:
 `<dir>: no architecture module serves model_type '<value>'`. [Supported
@@ -124,6 +125,7 @@ models](../README.md#-supported-models) table use, so a download under that name
 | `qwen38-27b-dflash2-int4-gptq` (drafter) | `qwen35` | [Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | `nanbeige43-33b-int4` | `llama` | [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) |
 | `flint-int4` | `flint` | [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) |
+| `deepseek41-flash-1214-iq` | `deepseek41` | our compact quant (not published yet: installed from a local folder; the repository name is a placeholder) + the Engram files of [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214); installed by `scripts/install-ds41.sh`, see [deepseek.md](deepseek.md) |
 
 A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
 folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.

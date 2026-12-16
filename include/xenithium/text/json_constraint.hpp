@@ -26,7 +26,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xenithium/core/engine.hpp"
@@ -43,6 +45,10 @@ class ConstraintVocab {
   static std::shared_ptr<const ConstraintVocab> build(const Tokenizer &tok, int64_t model_vocab, const std::vector<int32_t> &eos);
   ~ConstraintVocab();
   int64_t vocab() const;
+  // c762: FNV-1a over the vocabulary size, every id's bytes and the EOS ids: an engine process compiling a sent constraint
+  // checks its own tokenizer gives the same vocabulary (WireConstraints).
+  uint64_t fingerprint() const;
+  const std::vector<int32_t> &eos() const;
   struct Impl;
   const Impl &impl() const { return *impl_; }
 
@@ -58,6 +64,40 @@ class ConstraintVocab {
 std::shared_ptr<const core::ConstraintSpec> compile_json_constraint(const json::Value &schema, bool raw_choice,
                                                                     std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
                                                                     std::string &err);
+
+// c762: tool_choice "required" / a named function for DeepSeek-V4.1, in the model's OWN call format (DSML, what the dsv41
+// template renders for an assistant's calls and parser_dsv41.cpp reads), not as JSON: after up to 4 bytes of '\n' / ' ' the
+// output is exactly
+//   <｜DSML｜ calls>\n (<｜DSML｜ invoke name="TOOL">\n (<｜DSML｜ parameter name="P" string="true|false">VALUE</｜DSML｜ parameter>\n)*
+//   ["\n"]</｜DSML｜ invoke>\n)+ </｜DSML｜ calls>  then an EOS id,
+// with invokes joined by "\n". TOOL is one of `tools` (the request's list; a named function = a one-tool list), P one of that tool's
+// properties (each at most once, any order; every "required" one before the invoke closes; a tool without "properties" takes any
+// name). string="true" (raw text) is offered only where nothing in the schema would check it (a plain string type, an enum / const
+// of strings: then only its values, a schema with no keyword); string="false" (a JSON value, checked by the JSON automaton above
+// against the property's schema) for everything else. No VALUE contains "</｜DSML｜" (the parser cuts at the first one). single_call: one invoke
+// (named function, parallel_tool_calls false); else one or more. start_after as compile_json_constraint.
+// nullptr + err (a message for a 400): no usable tool, a property name with '"' or '<', a name / enum text over 1024 bytes, a schema
+// c791 lazy (tool_choice auto): the output is free text (every token allowed, no mask) until "<｜DSML｜ calls>" is written; from there the
+// call block is constrained as above; a reply that never opens one is unconstrained and may end anywhere.
+// the JSON automaton refuses (a false schema, a required name not in properties, as the JSON form), > 64 properties in one tool.
+std::shared_ptr<const core::ConstraintSpec> compile_dsml_call_constraint(const json::Value &tools, bool single_call,
+                                                                         std::shared_ptr<const ConstraintVocab> vocab, int32_t start_after,
+                                                                         std::string &err, bool lazy = false);
+
+// c762: the receiving side of core::ConstraintSpec::wire() (an engine in its own process, the DeepSeek one): compiles the same
+// grammar against this process's tokenizer, after checking the vocabulary is the sender's (size, EOS ids, fingerprint); specs
+// are cached by their wire text (their token masks with them), vocabularies by (size, EOS ids). Thread-safe.
+class WireConstraints {
+ public:
+  explicit WireConstraints(const Tokenizer &tok) : tok_(tok) {}
+  std::shared_ptr<const core::ConstraintSpec> get(const json::Value &wire, std::string &err);
+
+ private:
+  const Tokenizer &tok_;
+  std::mutex mu_;
+  std::vector<std::shared_ptr<const ConstraintVocab>> vocabs_;
+  std::vector<std::pair<std::string, std::shared_ptr<const core::ConstraintSpec>>> specs_;  // most recent last (16 kept)
+};
 
 // For the gates: walk `text` through a fresh constraint of `spec` token by token (the tokenizer's
 // ids), checking at each token that it is in the allowed set. Returns the index of the first token

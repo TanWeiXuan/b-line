@@ -1,0 +1,3 @@
+xenithium-ds41-m3 (tools/ds41_m3): our port on Xenithium (Niluthon, Apache-2.0).
+DeepSeek-V4.1 reference code, weights and golden tensors: MIT (DeepSeek-AI), see tools/ds41_golden/NOTICE and src/arch/ds41/NOTICE.
+No code from Larry-DS / Strata or xe-serve.

@@ -47,6 +47,12 @@ struct OptionError : std::runtime_error {
 class Backend {
  public:
   virtual ~Backend() = default;
+  // A backend whose engine is not a StepModel (the DeepSeek-V4.1 engine process behind RemoteGenEngine) hands the server its own core::Engine;
+  // the server then builds no BatchEngine and step_model() is never called. nullptr (default) = the usual BatchEngine over step_model().
+  virtual std::unique_ptr<core::Engine> make_engine(const core::ModelInfo &, const std::vector<int32_t> & /*eos*/) { return nullptr; }
+  // c810: a backend whose BatchEngine path is plain decode (the DeepSeek step bridge) may also hand the server a second, FAST engine (the engine process's drafting /v1/generate):
+  // the server then puts a core::HybridEngine in front of both (a lone request drafts, concurrent ones share the step bridge). nullptr (default) = no second engine.
+  virtual std::unique_ptr<core::Engine> make_fast_engine(const core::ModelInfo &, const std::vector<int32_t> & /*eos*/) { return nullptr; }
   virtual core::StepModel &step_model() = 0;
   virtual int64_t vocab() const = 0;  // logits row length (structured-output token masks)
   // The arch's prefill part length while others decode (--prefill-part-ms -1), ms.

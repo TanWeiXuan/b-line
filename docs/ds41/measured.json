@@ -1,0 +1,84 @@
+{
+ "collected": "2026-12-16 08:37 EST",
+ "rows": [
+  {
+   "key": "im-41eb587",
+   "label": "earlier build, release switch set (lean, Q8 head, idx-tile 64)",
+   "source": "our test log",
+   "status": "measured",
+   "cells": {
+    "plain": "40.3 / 40.5 / 40.3 (24.8 ms)",
+    "chat_k3": "47.4",
+    "code_k3": "68.0 (k2 63.7, k1 49.9)",
+    "agent_k3": "55.9",
+    "accepted": "1277/1884",
+    "identity": "ALL IDENTICAL, IM vs IL plain ALL IDENTICAL"
+   },
+   "row": "| FINAL HEAD 41eb587 (c750r) IM: + c743 lean, host embed, Q8 head, idx-tile 64, CAND | 40.3 / 40.5 / 40.3 (24.8 ms) | 47.4 | 68.0 (k2 63.7, k1 49.9) | 55.9 | 1277/1884 | ALL IDENTICAL, IM vs IL plain ALL IDENTICAL |",
+   "sha256_16": "10772a15710257d8",
+   "file_date": "2026-12-16"
+  },
+  {
+   "key": "il-41eb587",
+   "label": "earlier build, 4 slots, no lean memory",
+   "source": "our test log",
+   "status": "measured",
+   "cells": {
+    "plain": "37.7 / 37.7 / 37.3 (26.6 ms)",
+    "chat_k3": "45.1",
+    "code_k3": "64.8 (k2 60.0, k1 47.1)",
+    "agent_k3": "53.3",
+    "accepted": "1277/1884",
+    "identity": "ALL IDENTICAL"
+   },
+   "row": "| FINAL HEAD 41eb587 (c750r) IL: trunk + WO_TILE + mailbox | 37.7 / 37.7 / 37.3 (26.6 ms) | 45.1 | 64.8 (k2 60.0, k1 47.1) | 53.3 | 1277/1884 | ALL IDENTICAL |",
+   "sha256_16": "10772a15710257d8",
+   "file_date": "2026-12-16"
+  },
+  {
+   "key": "im-503f318",
+   "label": "earlier build, release switch set, c749 per-request switches + prompt lookup",
+   "source": "our test log",
+   "status": "not valid",
+   "cells": {},
+   "row": "| 503f318 IM + mask 7, LOADED host | 12-30 | 34.0 (lookup 34.3) | 65.0 (lookup 69.6) | 53.2 (lookup 48.4) | 59.6 (lookup 64.7) | chat 146/324, code 180/225, agent 163/274, edit 142/169 | ALL IDENTICAL |",
+   "sha256_16": "b535b8793c59a1ff",
+   "file_date": "2026-12-16",
+   "note": "| 503f318 IM + mask 7, LOADED host | 12-30 | 34.0 (lookup 34.3) | 65.0 (lookup 69.6) | 53.2 (lookup 48.4) | 59.6 (lookup 64.7) | chat 146/324, code 180/225, age"
+  },
+  {
+   "key": "smoke-c769",
+   "label": "install smoke test (scripts/ds41-smoke.sh), engine-direct, this kit",
+   "source": "our test log",
+   "status": "measured",
+   "cells": {
+    "plain": "41.0 (24.4 ms)",
+    "chat_k3": "80.6",
+    "code_k3": "69.9",
+    "agent_k3": "56.6",
+    "accepted": "195/268",
+    "identity": "ALL IDENTICAL"
+   },
+   "row": "| smoke c769 2272adb = 503f318 + kit (L0 8,9,10,11) | 41.0 (24.4 ms) | 80.6 | 69.9 | 56.6 | 195/268 | ALL IDENTICAL |",
+   "sha256_16": "d9d452843c3b6146",
+   "file_date": "2026-12-16"
+  }
+ ],
+ "pending": [
+  {
+   "key": "engram-nvme",
+   "what": "Engram tables on NVMe (low-RAM mode): RAM needed and speed",
+   "source": "c761-engram-lowram/RESULT.md",
+   "status": "not measured yet"
+  },
+  {
+   "key": "long-prompt",
+   "what": "long prompts on this build: identity with idx-tile 64 vs untiled at 8K and 32K tokens",
+   "source": "c757-integrate2/RESULT.md",
+   "status": "measured",
+   "row": "## idx-tile 64 long-prompt identity: PROVEN (window 20261216T033832Z-c757-g8-11, bin 7587b588e80a, steps LT / LU)",
+   "sha256_16": "b535b8793c59a1ff",
+   "file_date": "2026-12-16"
+  }
+ ]
+}

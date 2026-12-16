@@ -1,0 +1,271 @@
+{
+  "what": "DeepSeek-V4.1-Flash-1214 on 4 x Arc Pro B70: the release settings and where every number in docs/deepseek.md comes from. scripts/ds41-release-doc.py reads this file; tests/install/test-ds41-install.py checks models/presets/deepseek41-flash-1214-iq.env against it.",
+  "base_build": "release/ds41-1214: c745-integrate (TP4 trunk, 4-way experts, mailbox exchange, lean memory, step bridge, AUTO nvfp4 + host KV, drafting by default, sampled verify on the cards) + this installer kit",
+  "switch_source": "the server environment of the measured windows: c757-integrate2/kit/c757-window.sh step IM (= the c750r FINAL HEAD IM row of c750-integrate/RESULT.md)",
+  "switches": [
+    {
+      "name": "XEN_DS41_ENGRAM",
+      "value": "1",
+      "what": "Engram layers 1 and 14 (required: the engine refuses to start without it)"
+    },
+    {
+      "name": "XEN_DS41_CAND",
+      "value": "1",
+      "what": "two-level candidate indexer of layers 20..39 (required)"
+    },
+    {
+      "name": "XEN_DS41_IQ",
+      "value": "1",
+      "what": "our compact quant's expert kernels (required for this quant)"
+    },
+    {
+      "name": "XEN_DS41_TP4",
+      "value": "1",
+      "what": "every card on every layer: dense trunk split over 4 cards, experts split 4 ways"
+    },
+    {
+      "name": "XEN_DS41_IQ_MULTIROW",
+      "value": "1",
+      "what": "multi-row expert kernel (reads each expert once for all rows of a drafted pass)"
+    },
+    {
+      "name": "XEN_DS41_QKV_V2",
+      "value": "1",
+      "what": "fused q / kv projection kernel"
+    },
+    {
+      "name": "XEN_DS41_TP4_PEER_MAXR",
+      "value": "8",
+      "what": "rows per direct exchange (the drafter verifies up to 8 rows)"
+    },
+    {
+      "name": "XEN_DS41_TP4_PEER_KINDS",
+      "value": "7",
+      "what": "all three exchange kinds on the direct path (gathers, broadcasts, embed rows)"
+    },
+    {
+      "name": "XEN_DS41_ATTN_DEC",
+      "value": "1",
+      "what": "decode attention kernel"
+    },
+    {
+      "name": "XEN_DS41_ROUTER_FAST",
+      "value": "1",
+      "what": "router kernel"
+    },
+    {
+      "name": "XEN_DS41_HC_NORM",
+      "value": "1",
+      "what": "fused hyper-connection mixer + norm"
+    },
+    {
+      "name": "XEN_DS41_WO_TILE",
+      "value": "1",
+      "what": "tiled output projection (the boot log says 'wo_tile active')"
+    },
+    {
+      "name": "XEN_DS41_TP4_LEAN",
+      "value": "1",
+      "what": "lean per-card scratch (fits the 8 x 1M plan)"
+    },
+    {
+      "name": "XEN_DS41_EMBED_HOST",
+      "value": "1",
+      "what": "embedding rows from pinned host RAM (frees card memory)"
+    },
+    {
+      "name": "XEN_DS41_NO_SPILL",
+      "value": "1",
+      "what": "refuse to start rather than spill layers to host RAM"
+    },
+    {
+      "name": "XEN_DS41_HEAD_Q8_FILE",
+      "value": "auto",
+      "what": "the Q8_0 output head (auto = the quant folder's top.safetensors, found through <model>/PLACEMENT.json; never inside the engine folder)"
+    },
+    {
+      "name": "XEN_DS41_P2P",
+      "value": "auto",
+      "what": "card exchange: direct (peer) when the 4 cards share one PCIe root complex, refused otherwise; host only by hand"
+    },
+    {
+      "name": "XEN_DS41_ENGINE_STEP",
+      "value": "1",
+      "what": "B-Line's own scheduler drives the engine: 8 users at once, drafting on by default (required for the 8-slot layout)"
+    },
+    {
+      "name": "XEN_DS41_PF_MOE",
+      "value": "1",
+      "what": "grouped MoE for prompt chunks (prompt reading)"
+    },
+    {
+      "name": "XEN_DS41_PF_XCHG",
+      "value": "1",
+      "what": "bf16 exchange wire and parallel host interleave for prompt chunks"
+    },
+    {
+      "name": "XEN_DS41_PF_TRUNK",
+      "value": "1",
+      "what": "trunk GEMMs of prompt chunks on XMX"
+    },
+    {
+      "name": "XEN_DS41_TP4_PEER_BIG",
+      "value": "1",
+      "what": "prompt chunks over the direct card exchange too"
+    },
+    {
+      "name": "XEN_DS41_TP4_QWEN",
+      "value": "1",
+      "what": "Qwen-style exchange between the cards: fewer collectives per call"
+    }
+  ],
+  "not_in_release": [
+    {
+      "name": "XEN_DS41_TP4_PEER_PROBE",
+      "why": "timing probe that gives wrong answers; scripts/start-ds41.sh refuses any value but 0"
+    },
+    {
+      "name": "XEN_DS41_TP4_STATS",
+      "why": "per-exchange counters in the log (the measured windows had it on; diagnostics only)"
+    }
+  ],
+  "engine_flags": [
+    {
+      "name": "XEN_DS41_SLOTS",
+      "flag": "--slots",
+      "value": "8"
+    },
+    {
+      "name": "XEN_CONTEXT",
+      "flag": "--ctx",
+      "value": "1048576"
+    },
+    {
+      "name": "XEN_DS41_MAX_ROWS",
+      "flag": "--max-rows",
+      "value": "512"
+    },
+    {
+      "name": "XEN_DS41_CARD_GIB",
+      "flag": "--card-gib",
+      "value": "31.2"
+    },
+    {
+      "name": "XEN_DS41_IDX_TILE",
+      "flag": "--idx-tile",
+      "value": "64"
+    },
+    {
+      "name": "XEN_DS41_PLAN_CTX",
+      "flag": "--plan-ctx",
+      "value": "1048576"
+    },
+    {
+      "name": "XEN_DS41_MTP_K",
+      "flag": "--mtp-k",
+      "value": "8"
+    },
+    {
+      "name": "XEN_DS41_FILL_THREADS",
+      "flag": "--fill-threads",
+      "value": "12"
+    },
+    {
+      "name": "XEN_DS41_LOOKUP_SPAN",
+      "flag": "--lookup-span",
+      "value": "14"
+    }
+  ],
+  "requirements": {
+    "cards": 4,
+    "ram_gib": 206,
+    "engram_gib": 190,
+    "ram_margin_gib": 16,
+    "quant_gib": 113,
+    "engine_folder_gib": 10,
+    "disk_need_gib": 328
+  },
+  "speed_rows": [
+    {
+      "key": "im-41eb587",
+      "label": "earlier build, release switch set (lean, Q8 head, idx-tile 64)",
+      "file": "c750-integrate/RESULT.md",
+      "row": "^\\| FINAL HEAD 41eb587 \\(c750r\\) IM",
+      "cols": {
+        "plain": 1,
+        "chat_k3": 2,
+        "code_k3": 3,
+        "agent_k3": 4,
+        "accepted": 5,
+        "identity": 6
+      },
+      "src": "our test log"
+    },
+    {
+      "key": "il-41eb587",
+      "label": "earlier build, 4 slots, no lean memory",
+      "file": "c750-integrate/RESULT.md",
+      "row": "^\\| FINAL HEAD 41eb587 \\(c750r\\) IL",
+      "cols": {
+        "plain": 1,
+        "chat_k3": 2,
+        "code_k3": 3,
+        "agent_k3": 4,
+        "accepted": 5,
+        "identity": 6
+      },
+      "src": "our test log"
+    },
+    {
+      "key": "im-503f318",
+      "label": "earlier build, release switch set, per-request switches + prompt lookup",
+      "file": "c757-integrate2/RESULT.md",
+      "row": "^\\|\\s*503f318\\b[^|]*\\bIM\\b",
+      "cols": {
+        "plain": 1,
+        "chat_k3": 2,
+        "code_k3": 3,
+        "agent_k3": 4,
+        "edit_k3": 5,
+        "accepted": 6,
+        "identity": 7
+      },
+      "src": "our test log"
+    },
+    {
+      "key": "smoke-c769",
+      "label": "install smoke test (scripts/ds41-smoke.sh), engine-direct, this kit",
+      "file": "c769-ds-release/RESULT.md",
+      "row": "^\\| smoke c769",
+      "cols": {
+        "plain": 1,
+        "chat_k3": 2,
+        "code_k3": 3,
+        "agent_k3": 4,
+        "accepted": 5,
+        "identity": 6
+      },
+      "src": "our test log"
+    }
+  ],
+  "pending_rows": [
+    {
+      "key": "engram-nvme",
+      "what": "Engram tables on NVMe (low-RAM mode): RAM needed and speed",
+      "file": "c761-engram-lowram/RESULT.md",
+      "row": "^\\| low-RAM",
+      "src": "our test log",
+      "label": ""
+    },
+    {
+      "key": "long-prompt",
+      "what": "long prompts on this build: identity with idx-tile 64 vs untiled at 8K and 32K tokens",
+      "file": "c757-integrate2/RESULT.md",
+      "row": "long-prompt identity: PROVEN",
+      "done_text": "identical tokens (and top-5 values) with idx-tile 64 and untiled, after 8K- and 32K-token prompts",
+      "src": "our test log",
+      "label": ""
+    }
+  ],
+  "invalid_row": "(?i)\\bLOADED\\b|NOT VALID|INVALID"
+}

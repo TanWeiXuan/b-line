@@ -214,6 +214,43 @@ class Glm47Chat final : public text::ChatFormat {
   }
 };
 
+// DeepSeek-V4.1-Flash (c360): the hand-written renderer of the checkpoint's template and the DSML parser. thinking is ON unless chat_template_kwargs says otherwise
+// (the template's default, "thinking" mode); a reasoning_effort of "none" turns it off in the TEMPLATE too (chat_template.jinja line 16), which this method cannot
+// see: the serve adapter must read the opening of the rendered prompt (prompt_opens_reasoning, serve_dsv41.cpp), not this answer, for the parser state.
+class Dsv41Chat final : public text::ChatFormat {
+ public:
+  bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
+    std::vector<Message> msgs;
+    if (!normalise_messages(messages, msgs, err, true, false)) return false;  // developer kept (the renderer maps it to system); no image parts
+    std::vector<Value> tl;
+    const bool have_tools = tools && !tools->is_null();
+    if (have_tools && !normalise_tools(*tools, tl, err)) return false;
+    return render_template_dsv41(msgs, have_tools ? &tl : nullptr, opt, out, err);
+  }
+  bool thinking(const Value *v) const override {
+    if (!v || v->is_null()) return true;
+    switch (v->type) {
+      case Type::boolean: return v->b;
+      case Type::number: return v->num != 0;
+      case Type::string: return !v->str.empty();
+      case Type::array: return !v->arr.empty();
+      case Type::object: return !v->obj.empty();
+      default: return true;
+    }
+  }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return make_dsv41_parser(thinking, tools, nullptr); }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
+    const bool have = tools && !tools->is_null();
+    return make_dsv41_parser(thinking, have, have ? tools : nullptr);
+  }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return make_dsv41_parser(thinking, false, nullptr, true); }
+  bool dsml_calls() const override { return true; }  // c762: tool_choice required / named = a DSML call block by constraint
+  bool exclude_tools_on_none() const override { return true; }  // rc4 43fc463 / issue #10: with the tools rendered the model still writes a call and the reply is empty
+  void finish_content(std::string &content, bool tool_markup) const override {
+    if (tool_markup) content.erase(0, skip_space(content, 0));
+  }
+};
+
 class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
@@ -478,6 +515,7 @@ std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> b
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
+  if (t == ChatTemplate::dsv41) return std::make_unique<Dsv41Chat>();
   return std::make_unique<Qwen3Chat>(t);
 }
 

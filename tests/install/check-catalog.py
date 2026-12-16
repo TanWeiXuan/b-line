@@ -55,6 +55,7 @@ WANTED_IDS = [
     "swift15-27b-int4-baked",
     "nanbeige43-33b-int4",
     "flint-int4",
+    "deepseek41-flash-1214-iq",
 ]
 
 REQUIRED = {
@@ -73,7 +74,7 @@ REQUIRED = {
 NONEMPTY = ("id", "name", "family", "variant", "tier", "arch", "preset", "local_dir_name",
             "repo", "license_note", "install_cmd", "size_source", "ram_source", "vram_source")
 TIERS = ("bline", "upstream")
-INSTALL_MODES = ("bline_install_sh", "upstream_download")
+INSTALL_MODES = ("bline_install_sh", "upstream_download", "ds41_iq")
 
 failures = []
 checks = 0
@@ -248,8 +249,10 @@ def main(argv):
         # sizes: only this repository's own bakes may be presented as measured
         checks += 3
         if entry["tier"] == "bline" and entry["download_gib_approx"]:
-            fail(entry_id, "tier is bline (a size this repository measured) but "
-                           "download_gib_approx is true")
+            # the DeepSeek quant is ours but not published yet: its size is an ESTIMATE, said so in size_source, until the quant job measures it
+            if not (entry["install_mode"] == "ds41_iq" and "ESTIMATE" in entry["size_source"] and "~" in entry["size_source"]):
+                fail(entry_id, "tier is bline (a size this repository measured) but "
+                               "download_gib_approx is true")
         if entry["tier"] == "upstream":
             if not entry["download_gib_approx"]:
                 fail(entry_id, "tier is upstream (no size measured here) but "
@@ -266,10 +269,10 @@ def main(argv):
         want_cmd = "scripts/bline-ctl.sh models install " + entry["id"]
         if entry["install_cmd"] != want_cmd:
             fail(entry_id, "install_cmd is %r, expected %r" % (entry["install_cmd"], want_cmd))
-        if entry["install_mode"] == "upstream_download":
+        if entry["install_mode"] in ("upstream_download", "ds41_iq"):
             launch = entry.get("launch_cmd")
             if not isinstance(launch, str) or "XEN_MODEL_ENV=" not in launch:
-                fail(entry_id, "upstream_download entries need a launch_cmd naming XEN_MODEL_ENV")
+                fail(entry_id, "%s entries need a launch_cmd naming XEN_MODEL_ENV" % entry["install_mode"])
             elif ("XEN_MODEL_ENV=" + entry["preset"] + " ") not in launch + " ":
                 fail(entry_id, "launch_cmd %r does not name this entry's preset %r"
                      % (launch, entry["preset"]))
@@ -355,6 +358,30 @@ def main(argv):
                     if q38_entry.get(field) != int(m.group(1)):
                         fail("qwen38-flash-next-w4a16", "%s is %r but %s=%s in %s"
                              % (field, q38_entry.get(field), var, m.group(1), INSTALL_SH))
+
+    # DeepSeek: the numbers scripts/install-ds41.sh and models/presets/deepseek41-flash-1214-iq.env use are the catalog's (drift check)
+    ds = next((e for e in models if isinstance(e, dict) and e.get("id") == "deepseek41-flash-1214-iq"), None)
+    if ds is not None:
+        try:
+            sh_text = open(os.path.join(root, "scripts", "install-ds41.sh"), encoding="utf-8").read()
+            env_text = open(os.path.join(root, PRESET_DIR, ds["preset"] + ".env"), encoding="utf-8").read()
+        except OSError as exc:
+            fail(ds["id"], "cannot read the installer or the preset for the drift check: %s" % exc)
+            sh_text = env_text = ""
+        def sh_num(name):
+            m = re.search(r"^%s=(\d+)" % name, sh_text, re.M)
+            return int(m.group(1)) if m else None
+        for what, got, want in (("scripts/install-ds41.sh DS41_RAM_GIB", sh_num("DS41_RAM_GIB"), ds["ram_gib_by_tp"].get("4")),
+                                ("scripts/install-ds41.sh DS41_DISK_NEED_GIB", sh_num("DS41_DISK_NEED_GIB"), ds["disk_need_gib"]),
+                                ("scripts/install-ds41.sh DS41_CARDS", sh_num("DS41_CARDS"), 4),
+                                ("preset XEN_DS41_RAM_GIB", (int(re.search(r"^XEN_DS41_RAM_GIB=(\d+)", env_text, re.M).group(1)) if re.search(r"^XEN_DS41_RAM_GIB=(\d+)", env_text, re.M) else None), ds["ram_gib_by_tp"].get("4"))):
+            checks += 1
+            if got != want:
+                fail(ds["id"], "%s is %r, the catalog has %r" % (what, got, want))
+        checks += 1
+        if sh_num("DS41_RAM_GIB") is not None and sh_num("DS41_ENGRAM_GIB") is not None and sh_num("DS41_RAM_MARGIN_GIB") is not None and \
+                sh_num("DS41_ENGRAM_GIB") + sh_num("DS41_RAM_MARGIN_GIB") != sh_num("DS41_RAM_GIB"):
+            fail(ds["id"], "DS41_ENGRAM_GIB + DS41_RAM_MARGIN_GIB is not DS41_RAM_GIB in scripts/install-ds41.sh")
 
     if failures:
         for line in failures:

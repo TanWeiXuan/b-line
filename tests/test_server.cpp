@@ -31,6 +31,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/server/messages.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -4520,6 +4521,539 @@ void test_responses_tools(const std::string &tokdir) {
          "server: /v1/responses stream: function_call item added, argument deltas, arguments done, completed");
 }
 
+// POST /v1/messages (Anthropic, stateless, over the chat path). The block -> message translation is checked on
+// messages::to_chat directly and on the rendered prompt; the content blocks, stop reasons, usage and streamed events
+// on the stub's scripted reply.
+void test_messages_translate() {
+  namespace msg = xenithium::server::messages;
+  auto tr = [](const std::string &body, json::Value &chat, std::string &err, const msg::Options &o = {}) {
+    json::Value r;
+    json::parse(body, r);
+    std::string param;
+    return msg::to_chat(r, chat, err, param, o);
+  };
+  json::Value c;
+  std::string err;
+  {  // system blocks joined, a user turn of text + tool results, an assistant turn of thinking + text + tool_use
+    const bool ok = tr(
+        "{\"system\":[{\"type\":\"text\",\"text\":\"A\"},{\"type\":\"text\",\"text\":\"B\",\"cache_control\":{\"type\":\"ephemeral\"}}],"
+        "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]},"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\",\"signature\":\"x\"},{\"type\":\"redacted_thinking\",\"data\":\"z\"},"
+        "{\"type\":\"text\",\"text\":\"calling\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}]},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"sunny\"}]},"
+        "{\"type\":\"text\",\"text\":\"and?\"}]}],\"max_tokens\":100,\"stop_sequences\":[\"END\"],\"top_k\":5}",
+        c, err);
+    const json::Value *m = c.get_array("messages");
+    auto at = [&](size_t i, const char *k) -> std::string {
+      if (!m || m->arr.size() <= i) return "?";
+      const json::Value *v = m->arr[i].get(k);
+      return v && v->is_string() ? v->str : v ? json::dump(*v) : "-";
+    };
+    const json::Value *tc = m && m->arr.size() > 2 ? m->arr[2].get_array("tool_calls") : nullptr;
+    const json::Value *fn = tc && tc->arr.size() == 1 ? tc->arr[0].get_object("function") : nullptr;
+    expect(ok && m && m->arr.size() == 5 && at(0, "role") == "system" && at(0, "content") == "A\n\nB" && at(1, "content") == "one\n\ntwo" &&
+               at(2, "role") == "assistant" && at(2, "content") == "calling" && at(2, "reasoning") == "hmm" && fn && fn->get_string("name") &&
+               *fn->get_string("name") == "get_weather" && fn->get_string("arguments") && *fn->get_string("arguments") == "{\"city\": \"Paris\"}" &&
+               tc->arr[0].get_string("id") && *tc->arr[0].get_string("id") == "toolu_1" && at(3, "role") == "tool" && at(3, "tool_call_id") == "toolu_1" &&
+               at(3, "content") == "sunny" && at(4, "role") == "user" && at(4, "content") == "and?" && c.get("max_tokens") && c.get("max_tokens")->num == 100 &&
+               c.get_array("stop") && c.get_array("stop")->arr.size() == 1 && c.get("top_k") && c.get("top_k")->num == 5,
+           "server: messages: system blocks, text blocks, thinking / tool_use / tool_result blocks become the chat turns (" + err + " " + json::dump(c) + ")");
+  }
+  {  // tools, tool_choice any / tool / none, disable_parallel_tool_use
+    const std::string tools = "\"tools\":[{\"name\":\"f\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}},{\"name\":\"g\"}]";
+    json::Value c1, c2, c3;
+    const bool ok1 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," + tools + ",\"tool_choice\":{\"type\":\"any\",\"disable_parallel_tool_use\":true}}", c1, err);
+    const bool ok2 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," + tools + ",\"tool_choice\":{\"type\":\"tool\",\"name\":\"g\"}}", c2, err);
+    const bool ok3 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]," + tools + ",\"tool_choice\":{\"type\":\"none\"}}", c3, err);
+    const json::Value *t = c1.get_array("tools");
+    const json::Value *f0 = t && t->arr.size() == 2 ? t->arr[0].get_object("function") : nullptr;
+    const json::Value *f1 = t && t->arr.size() == 2 ? t->arr[1].get_object("function") : nullptr;
+    const json::Value *named = c2.get_object("tool_choice");
+    expect(ok1 && ok2 && ok3 && f0 && f0->get_object("parameters") && f0->get_object("parameters")->get_object("properties")->get("a") && f0->get_string("description") &&
+               f1 && f1->get_object("parameters") && c1.get_string("tool_choice") && *c1.get_string("tool_choice") == "required" && c1.get("parallel_tool_calls") &&
+               !c1.get("parallel_tool_calls")->b && named && named->get_object("function") && *named->get_object("function")->get_string("name") == "g" &&
+               c3.get_string("tool_choice") && *c3.get_string("tool_choice") == "none",
+           "server: messages: tools -> function tools (input_schema -> parameters), tool_choice any / tool / none, disable_parallel_tool_use");
+  }
+  {  // thinking and effort
+    json::Value c1, c2, c3, c4;
+    msg::Options q38;
+    q38.efforts = {"off", "low", "medium", "xhigh"};
+    const bool ok1 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048},\"output_config\":{\"effort\":\"high\"}}", c1, err, q38);
+    const bool ok2 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"thinking\":{\"type\":\"disabled\"},\"output_config\":{\"effort\":\"low\"}}", c2, err, q38);
+    const bool ok3 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"thinking\":{\"type\":\"adaptive\"}}", c3, err, q38);
+    const bool ok4 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}", c4, err, q38);
+    expect(ok1 && c1.get("enable_thinking") && c1.get("enable_thinking")->b && c1.get("thinking_token_budget") && c1.get("thinking_token_budget")->num == 2048 &&
+               c1.get_string("reasoning_effort") && *c1.get_string("reasoning_effort") == "xhigh" && ok2 && c2.get("enable_thinking") &&
+               !c2.get("enable_thinking")->b && !c2.get("reasoning_effort") && ok3 && c3.get("enable_thinking")->b && !c3.get("thinking_token_budget") && ok4 &&
+               !c4.get("enable_thinking") && !c4.get("reasoning_effort"),
+           "server: messages: thinking enabled + budget / disabled (no effort) / adaptive / absent (server default), effort mapped to the format's");
+    const std::vector<std::string_view> q4 = {"off", "low", "high", "xhigh"}, q8 = {"off", "low", "medium", "xhigh"}, none;
+    expect(msg::map_effort("medium", q4) == "high" && msg::map_effort("max", q4) == "xhigh" && msg::map_effort("low", q4) == "low" &&
+               msg::map_effort("high", q8) == "xhigh" && msg::map_effort("medium", q8) == "medium" && msg::map_effort("max", q8) == "xhigh" &&
+               msg::map_effort("medium", none) == "high" && msg::map_effort("xhigh", none) == "max" && msg::map_effort("max", none) == "max" &&
+               msg::map_effort("banana", q4) == "banana",
+           "server: messages: output_config.effort -> the nearest effort the format names (a tie to the higher), low / high / max when it names none");
+  }
+  {  // images: user image blocks -> image_url parts; a tool_result's image -> the user turn after the results (images on) or a note
+    const std::string body =
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"image\",\"source\":"
+        "{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}]},{\"type\":\"text\",\"text\":\"look\"}]}]}";
+    json::Value on, off;
+    msg::Options img;
+    img.images = true;
+    const bool ok1 = tr(body, on, err, img);
+    const bool ok2 = tr(body, off, err);
+    const json::Value *m1 = on.get_array("messages"), *m2 = off.get_array("messages");
+    const json::Value *parts = m1 && m1->arr.size() == 2 ? m1->arr[1].get_array("content") : nullptr;
+    const json::Value *iu = parts && parts->arr.size() == 2 ? parts->arr[0].get_object("image_url") : nullptr;
+    expect(ok1 && iu && iu->get_string("url") && *iu->get_string("url") == "data:image/png;base64,AAAA" && parts->arr[1].get_string("text") &&
+               *parts->arr[1].get_string("text") == "look" && m1->arr[0].get_string("content")->find("attached") != std::string::npos && ok2 && m2 &&
+               m2->arr.size() == 2 && m2->arr[0].get_string("content")->find("no image input") != std::string::npos && m2->arr[1].get_string("content") &&
+               *m2->arr[1].get_string("content") == "look",
+           "server: messages: a tool_result image moves into the next user turn (images on) or becomes a note (images off)");
+    json::Value u;
+    const bool ok3 = tr("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"http://x/a.png\"}},"
+                        "{\"type\":\"document\",\"title\":\"T\",\"source\":{\"type\":\"text\",\"media_type\":\"text/plain\",\"data\":\"doc body\"}}]}],"
+                        "\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}}",
+                        u, err, img);
+    const json::Value *um = u.get_array("messages");
+    const json::Value *up = um && um->arr.size() == 1 ? um->arr[0].get_array("content") : nullptr;
+    const json::Value *rf = u.get_object("response_format");
+    expect(ok3 && up && up->arr.size() == 2 && up->arr[0].get_object("image_url") && up->arr[1].get_string("text") && *up->arr[1].get_string("text") == "T\n\ndoc body" &&
+               rf && rf->get_string("type") && *rf->get_string("type") == "json_schema" && rf->get_object("json_schema")->get_object("schema"),
+           "server: messages: image url source, a text document (title + body), output_config.format -> response_format json_schema");
+  }
+  {  // refusals: prefill, Anthropic-defined tools, PDF documents, bad roles, no messages
+    json::Value x;
+    std::string e1, e2, e3, e4, e5;
+    const bool r1 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"{\"}]}", x, e1);
+    const bool r2 = tr("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]}", x, e2);
+    const bool r3 = tr("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"AA\"}}]}]}", x, e3);
+    const bool r4 = tr("{\"messages\":[{\"role\":\"developer\",\"content\":\"x\"}]}", x, e4);
+    const bool r5 = tr("{\"max_tokens\":5}", x, e5);
+    expect(!r1 && e1.find("prefill") != std::string::npos && !r2 && e2.find("web_search_20250305") != std::string::npos && !r3 &&
+               e3.find("PDF") != std::string::npos && !r4 && !r5,
+           "server: messages refuses prefill, Anthropic-defined tools, PDF documents, an unknown role and a missing messages (" + e1 + " | " + e2 +
+               " | " + e3 + " | " + e4 + " | " + e5 + ")");
+  }
+  {  // system messages inside messages (Claude Code sends them): first ones join the system prompt, later ones the user turn as a reminder
+    json::Value sc;
+    const bool ok = tr("{\"system\":\"T\",\"messages\":[{\"role\":\"system\",\"content\":\"S0\"},{\"role\":\"user\",\"content\":\"hi\"},"
+                       "{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"S1\"}]},{\"role\":\"assistant\",\"content\":\"ok\"},"
+                       "{\"role\":\"system\",\"content\":\"S2\"},{\"role\":\"user\",\"content\":\"go\"}]}",
+                       sc, err);
+    const json::Value *m = sc.get_array("messages");
+    auto at = [&](size_t i) { return m && m->arr.size() > i && m->arr[i].get_string("content") ? *m->arr[i].get_string("role") + ":" + *m->arr[i].get_string("content") : std::string("?"); };
+    expect(ok && m && m->arr.size() == 5 && at(0) == "system:T\n\nS0" && at(1) == "user:hi\n\n<system-reminder>\nS1\n</system-reminder>" && at(2) == "assistant:ok" &&
+               at(3) == "user:<system-reminder>\nS2\n</system-reminder>" && at(4) == "user:go",
+           "server: messages: system messages inside messages join the system prompt (first) or the user turn as a reminder (later) (" + json::dump(sc) + ")");
+  }
+  {  // a Claude Code style conversation, translated, renders with every chat format B-Line serves it through
+    json::Value cc;
+    const bool ok = tr(
+        "{\"system\":[{\"type\":\"text\",\"text\":\"You are a coding agent.\"}],\"messages\":["
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>ctx</system-reminder>\"},{\"type\":\"text\",\"text\":\"List files.\"}]},"
+        "{\"role\":\"system\",\"content\":\"ENV-NOTE\"},"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"use ls\",\"signature\":\"s\"},{\"type\":\"text\",\"text\":\"Listing.\"},"
+        "{\"type\":\"tool_use\",\"id\":\"toolu_A\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}},{\"type\":\"tool_use\",\"id\":\"toolu_B\",\"name\":\"Read\",\"input\":{\"path\":\"a.txt\"}}]},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_A\",\"content\":\"a.txt\\nb.txt\"},"
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_B\",\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}],\"is_error\":false}]}],"
+        "\"tools\":[{\"name\":\"Bash\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}},"
+        "{\"name\":\"Read\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}]}",
+        cc, err);
+    std::string q4dir = __FILE__;
+    q4dir = q4dir.substr(0, q4dir.find_last_of('/')) + "/data/qwen4";
+    std::string report;
+    bool all = ok;
+    const std::pair<const char *, std::unique_ptr<text::ChatFormat>> fmts[] = {
+        {"qwen38", text::open_chat_format("qwen38")}, {"qwen4", text::open_chat_format("qwen38", q4dir, "builtin", nullptr)}, {"dsv41", text::open_chat_format("deepseek41")}};
+    for (const auto &[name, f] : fmts) {
+      std::string out, rerr;
+      text::ChatOptions o;
+      const bool r = f && f->render(*cc.get_array("messages"), cc.get_array("tools"), o, out, rerr);
+      bool has = r;
+      for (const char *want : {"You are a coding agent.", "List files.", "ENV-NOTE", "Bash", "a.txt", "hello world"}) has = has && out.find(want) != std::string::npos;
+      has = has && out.find("hello world") > out.find("ENV-NOTE");
+      all = all && has;
+      report += std::string(" ") + name + (has ? ":ok" : ":FAIL(" + rerr + ")");
+    }
+    expect(all, "server: messages: a translated Claude Code conversation (reminders, two tool calls and results, thinking) renders in qwen38, qwen4 and dsv41 (" +
+                    report + ")");
+  }
+  {  // thinking blocks only when asked for
+    auto shows = [](const std::string &b) {
+      json::Value v;
+      json::parse(b, v);
+      return xenithium::server::messages::shows_thinking(v);
+    };
+    expect(!shows("{}") && shows("{\"thinking\":{\"type\":\"adaptive\"}}") && shows("{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":9}}") &&
+               !shows("{\"thinking\":{\"type\":\"disabled\"}}") && shows("{\"enable_thinking\":true}") && !shows("{\"enable_thinking\":false}") &&
+               shows("{\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"}}"),
+           "server: messages: thinking blocks are returned only for a thinking param (not disabled) or B-Line's own thinking fields");
+  }
+  {  // the output pieces
+    const std::string sig = msg::signature("abc");
+    expect(std::string(msg::stop_reason("stop", false, false, false)) == "end_turn" && std::string(msg::stop_reason("tool_calls", true, false, false)) == "tool_use" &&
+               std::string(msg::stop_reason("stop", false, true, false)) == "stop_sequence" && std::string(msg::stop_reason("length", true, false, false)) == "max_tokens" &&
+               std::string(msg::stop_reason("length", false, false, true)) == "model_context_window_exceeded" &&
+               std::string(msg::stop_reason("repetition", false, false, false)) == "end_turn" && sig == msg::signature("abc") && sig != msg::signature("abd") &&
+               std::string(msg::error_type(400)) == "invalid_request_error" && std::string(msg::error_type(401)) == "authentication_error" &&
+               std::string(msg::error_type(404)) == "not_found_error" && std::string(msg::error_type(429)) == "rate_limit_error" &&
+               std::string(msg::error_type(503)) == "overloaded_error" && std::string(msg::error_type(500)) == "api_error",
+           "server: messages: stop reasons, a stable thinking signature, error types by status");
+  }
+}
+
+// An engine that records every request's prompt and sampling parameters.
+struct SpRecEngine final : core::Engine {
+  explicit SpRecEngine(core::StubEngine &s) : stub(s) {}
+  core::StubEngine &stub;
+  std::mutex mu;
+  std::vector<std::pair<std::vector<int32_t>, core::SamplingParams>> got;
+  void start(core::EventSink *sink) override { stub.start(sink); }
+  void stop() override { stub.stop(); }
+  void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      got.push_back({prompt, p});
+    }
+    stub.submit(id, std::move(prompt), p);
+  }
+  void cancel(uint64_t id) override { stub.cancel(id); }
+  core::Stats stats() const override { return stub.stats(); }
+  const core::ModelInfo &model() const override { return stub.model(); }
+  bool ready() const override { return stub.ready(); }
+};
+
+std::string raw_request(int port, const std::string &method, const std::string &path, const std::string &body, const std::string &headers) {
+  const int fd = raw_connect(port);
+  if (fd < 0) return {};
+  raw_send(fd, method + " " + path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" + headers + "Content-Length: " +
+                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+  const std::string resp = raw_read_all(fd);
+  ::close(fd);
+  return resp;
+}
+
+void test_messages(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string script = "Let me think.</think>The answer is 4.";
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode(script);
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.tokens_per_step = 2;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  SpRecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get());
+  const int n_script = static_cast<int>(tok.encode(script).size());
+  const std::string url = r.base + "/v1/messages";
+  auto last = [&] {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    std::pair<std::string, core::SamplingParams> out;
+    if (!rec.got.empty()) {
+      for (int32_t t : rec.got.back().first) tok.decode_piece(t, out.first, false);
+      out.second = rec.got.back().second;
+    }
+    return out;
+  };
+  auto blocks_of = [](const json::Value &v) {
+    std::string types;
+    if (const json::Value *c = v.get_array("content"))
+      for (const auto &b : c->arr) types += (types.empty() ? "" : ",") + (b.get_string("type") ? *b.get_string("type") : std::string("?"));
+    return types;
+  };
+  auto block_str = [](const json::Value &v, size_t i, const char *k) {
+    const json::Value *c = v.get_array("content");
+    const std::string *s = c && c->arr.size() > i ? c->arr[i].get_string(k) : nullptr;
+    return s ? *s : std::string("?");
+  };
+  auto num = [](const json::Value *o, const char *k) { return o && o->get(k) && o->get(k)->is_number() ? static_cast<long long>(o->get(k)->num) : -1LL; };
+  const std::string basic = "{\"model\":\"test-model\",\"system\":\"Be brief.\",\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}],\"max_tokens\":64,\"temperature\":0,"
+                            "\"thinking\":{\"type\":\"adaptive\"}}";
+  long long prompt_n = -1;
+  {  // a text answer with its thinking block
+    int st = 0;
+    const auto v = post(url, basic, &st);
+    const std::string prompt = last().first;
+    const json::Value *u = v.get_object("usage");
+    const std::string *id = v.get_string("id"), *type = v.get_string("type"), *sr = v.get_string("stop_reason");
+    const std::string sig = block_str(v, 0, "signature");
+    prompt_n = num(u, "input_tokens") + num(u, "cache_read_input_tokens");
+    expect(st == 200 && id && id->rfind("msg_", 0) == 0 && type && *type == "message" && v.get_string("role") && *v.get_string("role") == "assistant" &&
+               v.get_string("model") && *v.get_string("model") == "test-model" && blocks_of(v) == "thinking,text" && block_str(v, 0, "thinking") == "Let me think." &&
+               sig.rfind("bline1.", 0) == 0 && block_str(v, 1, "text") == "The answer is 4." && sr && *sr == "end_turn" && v.get("stop_sequence") &&
+               v.get("stop_sequence")->is_null() && num(u, "output_tokens") == n_script + 1 && num(u, "input_tokens") >= 0 && prompt_n > 5 &&
+               num(u, "cache_creation_input_tokens") == 0,
+           "server: /v1/messages: thinking + text blocks, end_turn, usage (" + std::to_string(st) + " " + blocks_of(v) + " " + json::dump(v) + ")");
+    expect(prompt.rfind("<|im_start|>system\n", 0) == 0 && prompt.find("Be brief.<|im_end|>\n<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n") != std::string::npos,
+           "server: /v1/messages: system -> system message, the user turn -> user message (" + prompt + ")");
+  }
+  {  // no thinking param: the model thinks as the server's default says, the reply has no thinking blocks (stream or not)
+    int st = 0;
+    const auto v = post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}],\"max_tokens\":64}", &st);
+    const auto res = xenithium::http::request("POST", url, "{\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}],\"max_tokens\":64,\"stream\":true}", 30);
+    std::string text, starts;
+    for (const auto &[type, e] : sse_events(res.body)) {
+      if (type == "content_block_start" && e.get_object("content_block")) starts += *e.get_object("content_block")->get_string("type") + ",";
+      if (type == "content_block_delta" && e.get_object("delta") && e.get_object("delta")->get_string("text")) text += *e.get_object("delta")->get_string("text");
+    }
+    expect(st == 200 && blocks_of(v) == "text" && block_str(v, 0, "text") == "The answer is 4." && num(v.get_object("usage"), "output_tokens") == n_script + 1 &&
+               last().second.reasoning_open && res.status == 200 && starts == "text," && text == "The answer is 4.",
+           "server: /v1/messages without a thinking param: the server's default thinking runs, no thinking blocks are returned, usage counts them (" +
+               blocks_of(v) + " / " + starts + ")");
+  }
+  {  // count_tokens: the same prompt, nothing generated
+    const size_t n0 = rec.got.size();
+    int st = 0;
+    const auto v = post(r.base + "/v1/messages/count_tokens", basic, &st);
+    expect(st == 200 && num(&v, "input_tokens") == prompt_n && rec.got.size() == n0,
+           "server: /v1/messages/count_tokens answers the prompt's tokens without generating (" + std::to_string(st) + " " + json::dump(v) + " vs " +
+               std::to_string(prompt_n) + ")");
+  }
+  {  // max_tokens reached; a stop sequence; thinking disabled / enabled with a budget
+    int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+    const auto v1 = post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":3}", &s1);
+    const auto v2 = post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":64,\"stop_sequences\":[\"zzz\",\"answer\"],\"thinking\":{\"type\":\"adaptive\"}}", &s2);
+    expect(s1 == 200 && v1.get_string("stop_reason") && *v1.get_string("stop_reason") == "max_tokens" && s2 == 200 && v2.get_string("stop_reason") &&
+               *v2.get_string("stop_reason") == "stop_sequence" && v2.get_string("stop_sequence") && *v2.get_string("stop_sequence") == "answer" &&
+               blocks_of(v2) == "thinking,text" && block_str(v2, 1, "text") == "The ",
+           "server: /v1/messages: max_tokens -> stop_reason max_tokens; a stop sequence -> stop_sequence + the matched string (" + json::dump(v1) + " " + json::dump(v2) + ")");
+    post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":8,\"thinking\":{\"type\":\"disabled\"}}", &s3);
+    const auto off = last();
+    post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":64,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":5}}", &s4);
+    const auto on = last();
+    expect(s3 == 200 && !off.second.reasoning_open && s4 == 200 && on.second.reasoning_open && on.second.thinking_budget == 5,
+           "server: /v1/messages: thinking disabled -> no reasoning block opened; enabled + budget_tokens -> the request's thinking budget (" +
+               std::to_string(s3) + " " + std::to_string(s4) + " " + std::to_string(on.second.thinking_budget) + ")");
+  }
+  {  // max_tokens past the context: shortened to the room left; a prompt with no room: "prompt is too long"
+    int st = 0;
+    post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"2+2?\"}],\"max_tokens\":64000}", &st);
+    const auto big = last();
+    const long long room = 4096 - static_cast<long long>(rec.got.back().first.size());
+    std::string words;
+    for (int i = 0; i < 5000; ++i) words += " word";
+    int s2 = 0, s3 = 0;
+    const std::string long_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"" + words + "\"}],\"max_tokens\":10}";
+    const auto v2 = post(url, long_body, &s2);
+    const auto v3 = post(r.base + "/v1/messages/count_tokens", long_body, &s3);
+    const json::Value *e2 = v2.get_object("error");
+    expect(st == 200 && big.second.max_tokens == room && s2 == 400 && v2.get_string("type") && *v2.get_string("type") == "error" && e2 &&
+               e2->get_string("type") && *e2->get_string("type") == "invalid_request_error" && e2->get_string("message") &&
+               e2->get_string("message")->rfind("prompt is too long: ", 0) == 0 && s3 == 200 && num(&v3, "input_tokens") > 4096,
+           "server: /v1/messages: max_tokens 64000 is shortened to the context room (" + std::to_string(big.second.max_tokens) + " of " + std::to_string(room) +
+               "), a prompt past the context is 'prompt is too long' (400), count_tokens still counts it (" + json::dump(v2) + " " + json::dump(v3) + ")");
+    // a prompt that leaves fewer tokens than the reply: the length stop at the room is model_context_window_exceeded
+    auto body_n = [](int n) {
+      std::string w;
+      for (int i = 0; i < n; ++i) w += " word";
+      return "{\"messages\":[{\"role\":\"user\",\"content\":\"" + w + "\"}],\"max_tokens\":64000}";
+    };
+    auto count = [&](int n) { return num(&static_cast<const json::Value &>(post(r.base + "/v1/messages/count_tokens", body_n(n))), "input_tokens"); };
+    const long long c100 = count(100), c200 = count(200);
+    const long long per = std::max(1LL, (c200 - c100) / 100);
+    int k = 100 + static_cast<int>((4096 - 6 - c100) / per);
+    long long ck = count(k);
+    while (ck > 4096 - 3) ck = count(--k);
+    while (4096 - ck > 6) {
+      const long long nk = count(k + 1);
+      if (nk > 4096 - 3) break;
+      ++k, ck = nk;
+    }
+    int s4 = 0;
+    const auto v4 = post(url, body_n(k), &s4);
+    expect(s4 == 200 && 4096 - ck < n_script && v4.get_string("stop_reason") && *v4.get_string("stop_reason") == "model_context_window_exceeded",
+           "server: /v1/messages: a reply cut at the context's end says model_context_window_exceeded (room " + std::to_string(4096 - ck) + ", " + json::dump(v4) + ")");
+  }
+  {  // a conversation with a tool call, its result (an image in it: a note, this server takes none) and an earlier answer
+    int st = 0;
+    const std::string body =
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Weather in Paris?\"}]},"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"need tool\",\"signature\":\"s\"},"
+        "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"get_weather\",\"input\":{\"city\":\"Paris\"}}]},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":[{\"type\":\"text\",\"text\":\"sunny, 21 C\"},"
+        "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}]}]},"
+        "{\"role\":\"assistant\",\"content\":\"It is sunny.\"},{\"role\":\"user\",\"content\":\"thanks\"}],"
+        "\"tools\":[{\"name\":\"get_weather\",\"description\":\"weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}],"
+        "\"max_tokens\":4}";
+    post(url, body, &st);
+    const std::string prompt = last().first;
+    const bool tools = prompt.find("\"name\": \"get_weather\"") != std::string::npos;
+    const bool call = prompt.find("<function=get_weather>") != std::string::npos && prompt.find("Paris") != std::string::npos;
+    const bool result = prompt.find("<tool_response>\nsunny, 21 C\n\n[image omitted: this server takes no image input]\n</tool_response>") != std::string::npos;
+    const bool order = prompt.find("Weather in Paris?") < prompt.find("<function=get_weather>") && prompt.find("sunny, 21 C") < prompt.find("It is sunny.") &&
+                       prompt.find("It is sunny.") < prompt.find("thanks");
+    int si = 0;
+    const auto vi = post(url, "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"http://127.0.0.1:1/a.png\"}}]}],\"max_tokens\":4}", &si);
+    const json::Value *ei = vi.get_object("error");
+    expect(st == 200 && tools && call && result && order && si == 400 && ei && ei->get_string("message") &&
+               ei->get_string("message")->find("image input is off") != std::string::npos,
+           "server: /v1/messages: tool_use / tool_result blocks and earlier answers render as the chat turns, tools as chat tools; a user image on a "
+           "text-only server is a 400 (" + std::to_string(st) + std::string(tools ? "" : " no-tools") + (call ? "" : " no-call") + (result ? "" : " no-result") +
+               (order ? "" : " order") + " " + std::to_string(si) + ")\n" + prompt);
+  }
+  {  // refusals in the API's error shape
+    int s1 = 0, s2 = 0, s3 = 0;
+    const auto v1 = post(url, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[{\"type\":\"bash_20250124\",\"name\":\"bash\"}]}", &s1);
+    const auto v2 = post(url, "{\"model\":\"claude-nope\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]}", &s2);
+    const auto v3 = post(url, "not json", &s3);
+    const auto g = xenithium::http::request("GET", url, "", 10);
+    const auto b = xenithium::http::request("POST", r.base + "/v1/messages/batches", "{}", 10);
+    auto etype = [](const json::Value &v) {
+      const json::Value *e = v.get_object("error");
+      return v.get_string("type") && *v.get_string("type") == "error" && e && e->get_string("type") ? *e->get_string("type") : std::string("?");
+    };
+    json::Value gv, bv;
+    json::parse(g.body, gv);
+    json::parse(b.body, bv);
+    expect(s1 == 400 && etype(v1) == "invalid_request_error" && s2 == 404 && etype(v2) == "not_found_error" && s3 == 400 && etype(v3) == "invalid_request_error" &&
+               g.status == 405 && etype(gv) == "invalid_request_error" && b.status == 404 && etype(bv) == "not_found_error",
+           "server: /v1/messages refusals use the Anthropic error shape: unsupported tool 400, unknown model 404, bad JSON 400, GET 405, batches 404 (" +
+               std::to_string(s1) + " " + std::to_string(s2) + " " + std::to_string(s3) + " " + std::to_string(g.status) + " " + std::to_string(b.status) + ")");
+  }
+  {  // streaming: the event sequence
+    const auto res = xenithium::http::request("POST", url, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"stream\":true,\"max_tokens\":64,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024}}", 30);
+    const auto ev = sse_events(res.body);
+    std::string seq, thinking, text, sig, final_reason;
+    bool typed = true, indexed = true;
+    long long out_tokens = -1, in_start = -1, in_end = -1;
+    int open_index = -1;
+    for (const auto &[type, v] : ev) {
+      typed = typed && v.get_string("type") && *v.get_string("type") == type;
+      std::string item = type;
+      if (type == "message_start") {
+        const json::Value *m = v.get_object("message");
+        in_start = m ? num(m->get_object("usage"), "input_tokens") : -1;
+      } else if (type == "content_block_start") {
+        const json::Value *cb = v.get_object("content_block");
+        item += "(" + (cb && cb->get_string("type") ? *cb->get_string("type") : std::string("?")) + ")";
+        indexed = indexed && num(&v, "index") == open_index + 1;
+        open_index = static_cast<int>(num(&v, "index"));
+      } else if (type == "content_block_delta") {
+        const json::Value *d = v.get_object("delta");
+        const std::string dt = d && d->get_string("type") ? *d->get_string("type") : "?";
+        indexed = indexed && num(&v, "index") == open_index;
+        if (dt == "thinking_delta") thinking += *d->get_string("thinking");
+        if (dt == "text_delta") text += *d->get_string("text");
+        if (dt == "signature_delta") sig = *d->get_string("signature");
+        item = dt;
+      } else if (type == "content_block_stop") {
+        indexed = indexed && num(&v, "index") == open_index;
+      } else if (type == "message_delta") {
+        const json::Value *d = v.get_object("delta");
+        final_reason = d && d->get_string("stop_reason") ? *d->get_string("stop_reason") : "";
+        out_tokens = num(v.get_object("usage"), "output_tokens");
+        in_end = num(v.get_object("usage"), "input_tokens") + num(v.get_object("usage"), "cache_read_input_tokens");
+      }
+      if (seq.size() > item.size() && seq.compare(seq.size() - item.size() - 1, item.size(), item) == 0 && item.find("_delta") != std::string::npos) continue;
+      seq += item + ",";
+    }
+    const std::string want = "message_start,ping,content_block_start(thinking),thinking_delta,signature_delta,content_block_stop,"
+                             "content_block_start(text),text_delta,content_block_stop,message_delta,message_stop,";
+    expect(res.status == 200 && typed && indexed && seq == want && thinking == "Let me think." && text == "The answer is 4." && sig == xenithium::server::messages::signature("Let me think.") &&
+               final_reason == "end_turn" && out_tokens == n_script + 1 && in_start > 0 && in_end == in_start && res.body.find("[DONE]") == std::string::npos,
+           "server: /v1/messages stream: the API's events in order, indexed blocks, deltas == the answer, usage in message_delta (" + seq + " \"" + thinking +
+               "\" / \"" + text + "\" / " + final_reason + ")");
+  }
+  {  // the API key: Anthropic clients send x-api-key; a wrong key is a 401 in the API's shape
+    core::StubEngine stubk(sc);
+    Running gated;
+    start_server(gated, stubk, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.api_key = "gatekey"; });
+    const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"max_tokens\":4}";
+    const std::string ok = raw_request(gated.srv->port(), "POST", "/v1/messages", body, "x-api-key: gatekey\r\nanthropic-version: 2023-06-01\r\n");
+    const std::string bearer = raw_request(gated.srv->port(), "POST", "/v1/messages", body, "Authorization: Bearer gatekey\r\n");
+    const std::string bad = raw_request(gated.srv->port(), "POST", "/v1/messages", body, "x-api-key: wrong\r\n");
+    const std::string chat_x = raw_request(gated.srv->port(), "POST", "/v1/chat/completions", body, "x-api-key: gatekey\r\n");
+    const std::string chat_bad = raw_request(gated.srv->port(), "POST", "/v1/chat/completions", body, "x-api-key: wrong\r\n");
+    auto st = [](const std::string &resp) {
+      const auto s = statuses(resp);
+      return s.empty() ? -1 : s[0];
+    };
+    expect(st(ok) == 200 && st(bearer) == 200 && st(bad) == 401 && bad.find("authentication_error") != std::string::npos && st(chat_x) == 200 &&
+               st(chat_bad) == 401 && chat_bad.find("Unauthorized") != std::string::npos,
+           "server: x-api-key or Bearer passes the key check; a wrong key is 401 (Anthropic shape on /v1/messages) (" + std::to_string(st(ok)) + " " +
+               std::to_string(st(bearer)) + " " + std::to_string(st(bad)) + " " + std::to_string(st(chat_x)) + " " + std::to_string(st(chat_bad)) + ")");
+  }
+  {  // the server's output cap: max_tokens is shortened to it and a stop there is max_tokens
+    core::StubEngine stubc(sc);
+    Running capped;
+    start_server(capped, stubc, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [](xenithium::server::Config &cfg) { cfg.max_output_tokens = 4; });
+    int st = 0;
+    const auto v = post(capped.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":64000}", &st);
+    expect(st == 200 && v.get_string("stop_reason") && *v.get_string("stop_reason") == "max_tokens" && num(v.get_object("usage"), "output_tokens") == 4,
+           "server: /v1/messages: max_tokens over the server's output cap is shortened to it (stop_reason max_tokens) (" + json::dump(v) + ")");
+  }
+  std::printf("  messages: %d script tokens\n", n_script);
+}
+
+void test_messages_tools(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  const std::string script = "ok</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode(script);
+  sc.script.push_back(tok.token_id("<|im_end|>"));
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.tokens_per_step = 3;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get());
+  const std::string tools = "\"tools\":[{\"name\":\"get_weather\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}]";
+  int st = 0;
+  const auto v = post(r.base + "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}],\"max_tokens\":200,\"thinking\":{\"type\":\"adaptive\"}," + tools + "}", &st);
+  const json::Value *c = v.get_array("content");
+  const json::Value *tu = nullptr;
+  std::string types;
+  if (c)
+    for (const auto &b : c->arr) {
+      types += (types.empty() ? "" : ",") + (b.get_string("type") ? *b.get_string("type") : std::string("?"));
+      if (b.get_string("type") && *b.get_string("type") == "tool_use") tu = &b;
+    }
+  const json::Value *in = tu ? tu->get_object("input") : nullptr;
+  expect(st == 200 && types == "thinking,text,tool_use" && tu->get_string("name") && *tu->get_string("name") == "get_weather" && in && in->get_string("city") &&
+             *in->get_string("city") == "Paris" && tu->get_string("id") && tu->get_string("id")->rfind("toolu_", 0) == 0 && v.get_string("stop_reason") &&
+             *v.get_string("stop_reason") == "tool_use",
+         "server: /v1/messages: a tool call becomes a tool_use block (name, input object, toolu_ id), stop_reason tool_use (" + types + " " + json::dump(v) + ")");
+  const auto res = xenithium::http::request("POST", r.base + "/v1/messages",
+                                            "{\"messages\":[{\"role\":\"user\",\"content\":\"Weather in Paris?\"}],\"max_tokens\":200,\"stream\":true,\"thinking\":{\"type\":\"adaptive\"}," + tools + "}", 30);
+  const auto ev = sse_events(res.body);
+  std::string partial, name, id, reason, starts;
+  for (const auto &[type, e] : ev) {
+    if (type == "content_block_start")
+      if (const json::Value *cb = e.get_object("content_block")) {
+        starts += (cb->get_string("type") ? *cb->get_string("type") : std::string("?")) + ",";
+        if (cb->get_string("name")) name = *cb->get_string("name");
+        if (cb->get_string("id")) id = *cb->get_string("id");
+      }
+    if (type == "content_block_delta")
+      if (const json::Value *d = e.get_object("delta"); d && d->get_string("type") && *d->get_string("type") == "input_json_delta") partial += *d->get_string("partial_json");
+    if (type == "message_delta")
+      if (const json::Value *d = e.get_object("delta"); d && d->get_string("stop_reason")) reason = *d->get_string("stop_reason");
+  }
+  json::Value parsed;
+  const bool pj = json::parse(partial, parsed) && parsed.get_string("city") && *parsed.get_string("city") == "Paris";
+  expect(res.status == 200 && starts == "thinking,text,tool_use," && name == "get_weather" && id.rfind("toolu_", 0) == 0 && pj && reason == "tool_use" && !ev.empty() &&
+             ev.back().first == "message_stop",
+         "server: /v1/messages stream: tool_use block start, input_json_delta pieces that parse to the input, stop_reason tool_use, message_stop (" + starts + " " +
+             partial + " " + reason + ")");
+}
+
 // A checkpoint whose think / tool_call tags are special tokens: the chat split still happens (the detokenizer keeps the parser's
 // markup), a call inside the thinking block is returned when the request has tools and stays reasoning when it has none, and
 // reasoning_effort "off" renders the empty think block and answers in content.
@@ -6997,6 +7531,9 @@ int main() {
   test_images(dir);
   test_responses(dir);
   test_responses_tools(dir);
+  test_messages_translate();
+  test_messages(dir);
+  test_messages_tools(dir);
   test_chat_tool_recovery(dir);
   test_chat_special_markup();
   test_cached_usage(dir);

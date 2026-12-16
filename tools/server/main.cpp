@@ -29,6 +29,7 @@
 
 #include "options.hpp"
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/core/hybrid_engine.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
@@ -145,25 +146,16 @@ class MemWatch {
   std::thread th_;
 };
 
-// EOS ids from generation_config.json (an int or a list), else the tokenizer's <|im_end|> / <|endoftext|>.
+// EOS ids: text::resolve_eos_ids (generation_config.json, else tokenizer_config.json eos_token, else the tokenizer's end tokens). c792: an empty set means every reply runs to max_tokens.
 std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok) {
-  std::vector<int32_t> out;
-  std::ifstream f(dir + "/generation_config.json");
-  if (f) {
-    std::stringstream ss;
-    ss << f.rdbuf();
-    json::Value g;
-    if (json::parse(ss.str(), g) && g.is_object())
-      if (const json::Value *e = g.get("eos_token_id")) {
-        if (e->is_int()) out.push_back(static_cast<int32_t>(e->num));
-        else if (e->is_array())
-          for (const auto &x : e->arr)
-            if (x.is_int()) out.push_back(static_cast<int32_t>(x.num));
-      }
-  }
+  std::string src;
+  auto out = text::resolve_eos_ids(dir, tok, &src);
   if (out.empty())
-    for (const char *t : {"<|im_end|>", "<|endoftext|>"})
-      if (int32_t id = tok.token_id(t); id >= 0) out.push_back(id);
+    std::fprintf(stderr, "server: WARNING no end-of-reply token id found in %s (generation_config.json eos_token_id, tokenizer_config.json eos_token): replies will run to max_tokens\n", dir.c_str());
+  else
+    std::fprintf(stderr, "server: end-of-reply token ids (%s):", src.c_str());
+  for (int32_t t : out) std::fprintf(stderr, " %d", t);
+  if (!out.empty()) std::fprintf(stderr, "\n");
   return out;
 }
 
@@ -347,20 +339,33 @@ int server_main(int argc, char **argv) {
       return 2;
     }
     vocab = backend->vocab();
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
-    if (o.thinking_budget > 0) {
-      const std::string end_note =
-          bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
-      std::fprintf(stderr, "server: thinking budget %d reasoning tokens, then %zu close token(s)%s\n", o.thinking_budget,
-                   bc.thinking_close.size(), end_note.c_str());
+    if (auto remote = backend->make_engine(info, eos)) {  // an engine that is not a StepModel (DeepSeek-V4.1: its engine process over loopback)
+      engine = std::move(remote);
+    } else {
+      core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), tok);
+      if (o.thinking_budget > 0) {
+        const std::string end_note =
+            bc.thinking_end >= 0 ? " (</think> = " + std::to_string(bc.thinking_end) + ")" : " (this tokenizer has no </think> token)";
+        std::fprintf(stderr, "server: thinking budget %d reasoning tokens, then %zu close token(s)%s\n", o.thinking_budget,
+                     bc.thinking_close.size(), end_note.c_str());
+      }
+      if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
+        bc.media_token = mh->image_token();
+        bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
+      }
+      auto be = std::make_unique<core::BatchEngine>(backend->step_model(), bc);
+      backend->start(*be, tok, o.warmup);
+      if (auto fast = backend->make_fast_engine(info, eos)) {  // c810: the step bridge decodes plain; a lone request drafts through the second engine
+        core::HybridEngine::Config hc;
+        hc.engine_thinking_budget = o.thinking_budget > 0;
+        hc.fast_max_prompt = static_cast<size_t>(std::max<int64_t>(0, o.context));  // the context (info.max_model_len is not set yet here: window 3 logged "prompt <= 0"): the engine refuses what does not fit; XEN_DS41_FAST_MAX_PROMPT lowers it
+        if (const char *e = std::getenv("XEN_DS41_FAST_MAX_PROMPT")) hc.fast_max_prompt = static_cast<size_t>(std::max(0L, std::atol(e)));
+        std::fprintf(stderr, "server: hybrid engine: a lone request (prompt <= %zu tokens) drafts through the engine's /v1/generate, concurrent requests use the step bridge\n", hc.fast_max_prompt);
+        engine = std::make_unique<core::HybridEngine>(std::move(be), std::move(fast), hc);
+      } else {
+        engine = std::move(be);
+      }
     }
-    if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
-      bc.media_token = mh->image_token();
-      bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
-    }
-    auto be = std::make_unique<core::BatchEngine>(backend->step_model(), bc);
-    backend->start(*be, tok, o.warmup);
-    engine = std::move(be);
   }
 
   xenithium::server::Config scfg;

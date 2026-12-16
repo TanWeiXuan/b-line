@@ -387,8 +387,10 @@ check("shipped mirrors.json: covers int4, int8, both drafters, and qwen38-model"
 check("shipped mirrors.json: every target's manifest exists, every URL is https, tokens only by env name",
       all(os.path.isfile(os.path.join(REPO, "scripts", "data", t["manifest"])) and all(m["url_template"].startswith("https://") and "{rev}" in m["url_template"] and "{path}" in m["url_template"]
                                                                                        for m in t["mirrors"]) for t in mj["targets"].values()))
-inst = open(os.path.join(REPO, "scripts", "install.sh")).read()
-revs = {t["mirrors"][0]["rev"] for t in mj["targets"].values()}
+inst = open(os.path.join(REPO, "scripts", "install.sh")).read() + open(os.path.join(REPO, "scripts", "install-ds41.sh")).read()   # the DeepSeek targets are pinned in install-ds41.sh
+def placeholder(t):   # a target whose manifest is still the "# PLACEHOLDER" (the DeepSeek quant before it is published): its revision is not pinned yet
+    return open(os.path.join(REPO, "scripts", "data", t["manifest"])).read().startswith("# PLACEHOLDER")
+revs = {t["mirrors"][0]["rev"] for t in mj["targets"].values() if not placeholder(t)}
 check("shipped mirrors.json: the revisions are the ones install.sh pins", all(r in inst for r in revs), revs)
 for tid in mj["targets"]:
     mpath = os.path.join(REPO, "scripts", "data", mj["targets"][tid]["manifest"])

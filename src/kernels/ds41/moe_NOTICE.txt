@@ -1,0 +1,4 @@
+ds41 hc / router / moe kernels (src/kernels/ds41, src/arch/ds41)
+Our port on Xenithium (Niluthon, Apache-2.0). The mHC / Sinkhorn, router (sqrt-softplus gate with correction bias), clamped
+SwiGLU expert and shared-expert formulas are ported by hand from the DeepSeek-V4.1 reference code (model.py, kernel.py;
+Copyright DeepSeek, MIT licence): https://opensource.org/license/mit . No code from Larry-DS / Strata or xe-serve was copied.

@@ -15,7 +15,7 @@
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 CACHE INTERNAL "arch modules under src/arch/")
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()
@@ -28,13 +28,13 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/json_regex.cpp text/jinja.cpp text/chat_registry.cpp
-  text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp
-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
+  text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
+  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 
 add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
-            server/placeholder_literals.cpp server/responses.cpp)  # /v1/responses
+            server/placeholder_literals.cpp server/responses.cpp server/messages.cpp)  # /v1/responses, /v1/messages
 xenithium_host(xenithium_serve)
 target_link_libraries(xenithium_serve PUBLIC xenithium_text Threads::Threads)
 
@@ -44,10 +44,14 @@ target_link_libraries(xenithium_eval PUBLIC xenithium_util)
 
 add_library(xenithium_model STATIC
   model/checkpoint.cpp model/adapter.cpp model/bulk_read.cpp model/row_reader.cpp model/route_counts.cpp model/route_record.cpp model/placement.cpp model/config.cpp model/registry.cpp model/vision.cpp
+  core/remote_gen_engine.cpp  # c681: the bridge to the DeepSeek engine process (host only; the ds41 serving backend builds it, so it lives here, not in xenithium_serve)
+  core/remote_step_model.cpp  # c764: the step bridge (B-Line's BatchEngine drives the DeepSeek engine process slot by slot; host only, same reason)
   model/kv_spill.cpp  # the Tier-2 KV spill store (plain file I/O; include/xenithium/model/kv_spill.hpp)
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)
+# ds41 host sources (device_weights.hpp -> iq_experts.hpp) include the kernels' portable bodies as "ds41/iqk_body.hpp"
+target_include_directories(xenithium_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kernels)
 
 # ---- device libraries ------------------------------------------------------------------------------------------------
 add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)
@@ -59,6 +63,31 @@ add_subdirectory(kernels)
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)
 target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels)
+
+# c220 ds41: DeepSeek-V4.1 device code in ONE library: the kernels (src/kernels/ds41), the forward ops and forward skeleton, the SYCL allocator
+# (src/arch/ds41/{forward*,device_alloc*}). Not linked into xenithium_arch or the server. IEEE fp32 divide and sqrt (the e4m3-scale fp4 round trip
+# divides by a non power of two): the compile flags here and, because AOT picks them at link, INTERFACE link options for the executables that use it.
+# Building it compiles all of that for bmg (AOT, no link of a binary, no device opened).
+add_library(xenithium_ds41 STATIC
+  kernels/ds41/gemv_qkv.cpp kernels/ds41/trunk_dpas.cpp kernels/ds41/hc.cpp kernels/ds41/hc_fused.cpp kernels/ds41/router.cpp kernels/ds41/moe.cpp kernels/ds41/iqk.cpp kernels/ds41/attn_prep.cpp kernels/ds41/attn_index.cpp kernels/ds41/attn_index_fast.cpp kernels/ds41/attn_core.cpp kernels/ds41/attn_core_fast.cpp kernels/ds41/attn_core_dec.cpp kernels/ds41/attn_small_dec.cpp kernels/ds41/attn_core_mla.cpp kernels/ds41/kv_fp4.cpp kernels/ds41/kv_split.cpp kernels/ds41/gemv.cpp kernels/ds41/wo_tile.cpp kernels/ds41/hc_norm_fused.cpp kernels/ds41/head_q8.cpp
+  arch/ds41/forward_ops.cpp arch/ds41/forward.cpp arch/ds41/device_alloc.cpp)
+xenithium_sycl(xenithium_ds41)
+# Global ranges pass INT_MAX (GemmK of wq_b at 1,724 rows is 7.2e9 items; see arch/ds41/launch_sizes.hpp, tests/host/ds41_launch_sizes.cpp): 64-bit id queries,
+# not icpx's default -fsycl-id-queries-range=int. kernels/ds41/id_range_guard.hpp turns a TU built without it into an error.
+# m5 review: icpx device code defaults to fast math (reassociation, fma contraction, reciprocal math, flush denormals). The host golden runs contract-off,
+# strict IEEE; tests/ds41_e2e_build.sh sycl-compile and tools/ds41_m2/build.sh already use these flags, but the CMake library (the one the runner links) did not.
+set(XEN_DS41_FP -fno-fast-math -fp-model=precise -ffp-contract=off -foffload-fp32-prec-div -foffload-fp32-prec-sqrt)
+target_compile_options(xenithium_ds41 PRIVATE ${XEN_DS41_FP} -fsycl-id-queries-range=size_t)
+target_link_options(xenithium_ds41 INTERFACE ${XEN_DS41_FP} -fsycl-id-queries-range=size_t)
+target_include_directories(xenithium_ds41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/kernels ${CMAKE_CURRENT_SOURCE_DIR}/arch/ds41)
+target_link_libraries(xenithium_ds41 PUBLIC xenithium_rt xenithium_model)
+# c681: the XMX prefill kernels of the compact IQ experts (ESIMD, dpas) need 256 GRF: their own shared library linked with -doubleGRF, as xenithium_kernels_xl
+add_library(xenithium_ds41_xl SHARED kernels/ds41/iqk_xmx.cpp kernels/ds41/iq_pf_tp.cpp kernels/ds41/trunk_xmx.cpp)  # c763: + the grouped MoE prefill on the TP4 slices
+target_compile_options(xenithium_ds41_xl PRIVATE ${XENITHIUM_SYCL_FLAGS} ${XEN_DS41_FP} -fsycl-id-queries-range=size_t)
+target_link_options(xenithium_ds41_xl PRIVATE -fsycl -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS} "-fsycl-targets=${XENITHIUM_SYCL_TARGET}"
+                    "-Xsycl-target-backend=${XENITHIUM_SYCL_TARGET}" "-device ${XENITHIUM_SYCL_DEVICE} -options -doubleGRF" ${XEN_DS41_FP})
+target_include_directories(xenithium_ds41_xl PUBLIC ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/kernels)
+target_link_libraries(xenithium_ds41 PUBLIC xenithium_ds41_xl)
 
 add_library(xenithium_gpu_engine STATIC ${XENITHIUM_ARCH_SERVE} serve/backend.cpp serve/registry.cpp)
 xenithium_sycl(xenithium_gpu_engine)

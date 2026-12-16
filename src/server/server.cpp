@@ -36,6 +36,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/server/messages.hpp"
 #include "xenithium/server/placeholder_literals.hpp"
 #include "xenithium/server/responses.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -379,6 +380,9 @@ struct Server::Impl final : core::EventSink {
     // tool_choice named (1) / required (2): the output JSON becomes the tool calls
     int forced = 0;
     std::string forced_name;
+    // c762: tool_choice named (1) / required (2) on a format whose own call markup is the constraint (ChatFormat::dsml_calls,
+    // DeepSeek): the format's parser returns the calls; only the finish reason follows the JSON form ("stop" for a named function)
+    int dsml_forced = 0;
     bool parallel_calls = true;  // parallel_tool_calls: false keeps only the first call
     std::vector<int32_t> prompt_ids;
     std::vector<std::shared_ptr<void>> media;  // the prompt's images, held while the request lives
@@ -386,6 +390,11 @@ struct Server::Impl final : core::EventSink {
     bool responses = false;
     responses::Meta meta;
     responses::Stream rstream;
+    // A /v1/messages request (served as chat, written back as Anthropic content blocks / events)
+    bool messages = false;
+    bool ctx_capped = false;  // max_tokens is the context room the server shortened it to (model_context_window_exceeded)
+    bool show_thinking = false;  // messages::shows_thinking: the reply carries thinking blocks
+    messages::Stream mstream;
     std::string pending_lp;  // streaming: logprob entries not yet attached to an output_text delta
     // The last time a chunk went to the client (a stream's head, a delta): a long silence gets an SSE comment.
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
@@ -407,6 +416,8 @@ struct Server::Impl final : core::EventSink {
     bool thinking = false, tools_on = false, no_tool_parse = false, parallel_calls = true;
     int forced = 0;
     std::string forced_name;
+    int dsml_forced = 0;  // c762
+    bool dsml_lazy = false;  // c791: tool_choice auto on a DSML format: the call block is constrained once its opener is written
     Value tools_val;
     core::SamplingParams sp;
     std::vector<std::string> stops;
@@ -416,6 +427,10 @@ struct Server::Impl final : core::EventSink {
     std::vector<std::shared_ptr<void>> media;  // image leases (MediaHook), moved into the Gen
     bool responses = false;  // POST /v1/responses
     Value resp_request;  // its original request (echoed in the response object)
+    bool messages = false;  // POST /v1/messages (Anthropic): errors in that API's shape
+    bool count_only = false;  // POST /v1/messages/count_tokens: answer the prompt's token count, generate nothing
+    bool ctx_capped = false;  // see Gen::ctx_capped
+    bool show_thinking = false;  // see Gen::show_thinking
   };
 
   Config cfg;
@@ -493,8 +508,10 @@ struct Server::Impl final : core::EventSink {
     std::string err;
   };
   std::unordered_map<std::string, std::shared_future<Compiled>> spec_inflight;
-  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
-    std::string key = (raw ? "c" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
+  // c762: dsml 1 / 2 = `schema` is the request's tools and the output is the format's own call block (compile_dsml_call_constraint:
+  // one or more calls / exactly one; 3 = c791 lazy: free text until the calls opener, for tool_choice auto), 0 = a JSON schema (raw: a guided_choice list)
+  std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err, int dsml = 0) {
+    std::string key = (raw ? "c" : dsml ? "d" + std::to_string(dsml) + "/" : "s") + std::to_string(start_after) + ":" + json::dump(schema);
     std::shared_ptr<const text::ConstraintVocab> v;
     std::promise<Compiled> mine;
     std::shared_future<Compiled> other;
@@ -520,7 +537,8 @@ struct Server::Impl final : core::EventSink {
     }
     Compiled c;
     try {
-      c.spec = text::compile_json_constraint(schema, raw, v, start_after, c.err);
+      c.spec = dsml ? text::compile_dsml_call_constraint(schema, dsml == 2, v, start_after, c.err, dsml == 3)
+                    : text::compile_json_constraint(schema, raw, v, start_after, c.err);
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(spec_mu);
@@ -727,17 +745,20 @@ struct Server::Impl final : core::EventSink {
     }
   }
 
-  void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false) {
+  // anthropic: 1 = POST /v1/messages, 2 = POST /v1/messages/count_tokens
+  void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false, int anthropic = 0) {
     auto p = std::make_unique<Prepared>();
     p->conn = c;
     p->chat = chat;
     p->responses = responses;
+    p->messages = anthropic != 0;
+    p->count_only = anthropic == 2;
     p->ka = req.keep_alive;
     p->body = std::move(req.body);
     if (prep_threads.empty()) {  // prepare_threads 0 (or before run): inline on the loop thread
       p->ok = prepare(*p);
       if (p->ok) commit(c, *p);
-      else send_error(c, p->err, p->ka);
+      else send_prepared_error(c, *p);
       return;
     }
     c->preparing = true;
@@ -757,7 +778,7 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     if (p.ok) commit(c, p);
-    else send_error(c, p.err, p.ka);
+    else send_prepared_error(c, p);
     if (!p.ka && !c->gen) c->close_after_flush = true;
     mark_dirty(c);
     process_input(c);  // a pipelined request may be waiting
@@ -939,7 +960,7 @@ struct Server::Impl final : core::EventSink {
         if (!cfg.api_key.empty() && c->parser.head_complete()) {
           const http::Request& head = c->parser.request();
           if (head.path.rfind("/v1/", 0) == 0 && !authorized(head)) {
-            static const std::string body401 = "{\"error\":\"Unauthorized\"}";
+            const std::string& body401 = unauthorized_body(head.path);
             http::write_head(c->out, 401, "application/json", body401.size(), false, cors());
             c->out += body401;
             mark_dirty(c);
@@ -1047,7 +1068,7 @@ struct Server::Impl final : core::EventSink {
     if (cfg.cors_origin.empty()) return {};
     return "Access-Control-Allow-Origin: " + cfg.cors_origin +
            "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-           "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta\r\n"
+           "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta, X-Api-Key, Anthropic-Version, Anthropic-Beta\r\n"
            "Access-Control-Max-Age: 86400\r\n";
   }
 
@@ -1058,6 +1079,17 @@ struct Server::Impl final : core::EventSink {
   }
 
   void send_error(Conn* c, const ApiError& e, bool keep_alive) { send_json(c, e.status, error_body(e), keep_alive); }
+  // a refused request in its API's shape (Anthropic for /v1/messages)
+  void send_prepared_error(Conn* c, const Prepared& p) {
+    if (p.messages) send_json(c, p.err.status, messages::error_body(p.err.status, p.err.message), p.ka);
+    else send_error(c, p.err, p.ka);
+  }
+  // the 401 body: the Anthropic shape on /v1/messages
+  static const std::string& unauthorized_body(const std::string& path) {
+    static const std::string openai = "{\"error\":\"Unauthorized\"}";
+    static const std::string anthropic = messages::error_body(401, "invalid x-api-key");
+    return path.rfind("/v1/messages", 0) == 0 ? anthropic : openai;
+  }
 
   // ------------------------------------------------------------------ routes
 
@@ -1073,7 +1105,7 @@ struct Server::Impl final : core::EventSink {
       return;
     }
     if (!cfg.api_key.empty() && p.rfind("/v1/", 0) == 0 && !authorized(req)) {
-      static const std::string body401 = "{\"error\":\"Unauthorized\"}";
+      const std::string& body401 = unauthorized_body(p);
       http::write_head(c->out, 401, "application/json", body401.size(), ka, cors());
       c->out += body401;
       mark_dirty(c);
@@ -1091,6 +1123,12 @@ struct Server::Impl final : core::EventSink {
       const std::string id = p.substr(std::strlen("/v1/responses/"));
       return send_error(c, {404, "Response with id '" + id.substr(0, id.find('/')) + "' not found.", "NotFoundError", "response_id"}, ka);
     }
+    if (p == "/v1/messages" || p == "/v1/messages/count_tokens") {  // the Anthropic Messages API over the chat path
+      if (!post) return send_json(c, 405, messages::error_body(405, "Method Not Allowed"), ka, head);
+      return start_generation(c, req, true, false, p == "/v1/messages" ? 1 : 2);
+    }
+    if (p.rfind("/v1/messages/", 0) == 0)  // message batches: nothing is stored
+      return send_json(c, 404, messages::error_body(404, "Not Found: message batches are not supported (nothing is stored)"), ka);
     if (!get && !head) {
       if (p == "/health" || p == "/ping" || p == "/v1/models" || p == "/metrics" || p == "/version" ||
           p.rfind("/v1/models/", 0) == 0)
@@ -1127,14 +1165,19 @@ struct Server::Impl final : core::EventSink {
     send_error(c, {404, "Not Found", "NotFoundError"}, ka);
   }
 
-  // constant-time compare of the Bearer token with the configured key.
+  // constant-time compare of the Bearer token (or the Anthropic clients' x-api-key header) with the configured key.
   bool authorized(const http::Request& req) const {
+    auto same = [](const std::string& h, const std::string& want) {
+      unsigned diff = static_cast<unsigned>(h.size() ^ want.size());
+      for (size_t i = 0; i < want.size(); ++i) diff |= static_cast<unsigned char>(i < h.size() ? h[i] : 0) ^ static_cast<unsigned char>(want[i]);
+      return diff == 0;
+    };
     const std::string* h = req.header("authorization");
-    if (!h) return false;
-    const std::string want = "Bearer " + cfg.api_key;
-    unsigned diff = static_cast<unsigned>(h->size() ^ want.size());
-    for (size_t i = 0; i < want.size(); ++i) diff |= static_cast<unsigned char>(i < h->size() ? (*h)[i] : 0) ^ static_cast<unsigned char>(want[i]);
-    return diff == 0;
+    const std::string* x = req.header("x-api-key");
+    if (!h && !x) return false;
+    const bool bearer = h && same(*h, "Bearer " + cfg.api_key);
+    const bool xkey = x && same(*x, cfg.api_key);
+    return bearer || xkey;
   }
   bool model_ok(const std::string& id) const {
     if (id == engine.model().name) return true;
@@ -1635,6 +1678,16 @@ struct Server::Impl final : core::EventSink {
       p.resp_request = std::move(r);
       r = std::move(chat_req);
     }
+    if (p.messages) {  // the chat request the Anthropic Messages request means
+      Value chat_req;
+      std::string merr, mparam;
+      messages::Options mo;
+      mo.images = cfg.media != nullptr;
+      if (chat_fmt) mo.efforts = chat_fmt->reasoning_efforts();
+      if (!messages::to_chat(r, chat_req, merr, mparam, mo)) return send_error({400, merr, "BadRequestError", mparam});
+      p.show_thinking = messages::shows_thinking(r);
+      r = std::move(chat_req);
+    }
 
     const auto& model = engine.model();
     if (const std::string* m = r.get_string("model"); m && !m->empty() && !model_ok(*m))
@@ -1858,7 +1911,15 @@ struct Server::Impl final : core::EventSink {
       if (!read_bool(r, "parallel_tool_calls", parallel_calls, err)) return send_error(err);
       // tool_choice named / required: the output is guided by the function's parameters schema (named)
       // or an array of {name, parameters} (required)
-      if (tools_on && (choice_mode == "function" || choice_mode == "required")) {
+      if (tools_on && (choice_mode == "function" || choice_mode == "required") && chat_fmt->dsml_calls()) {
+        // c762: the format's own call block is the constraint (compiled below, after the reasoning end is known); the parser
+        // returns the calls as for any tool turn
+        if (constrained)
+          return send_error({400, "tool_choice \"" + choice_mode + "\" cannot be combined with response_format / guided decoding", "BadRequestError", "tool_choice"});
+        p.dsml_forced = choice_mode == "function" ? 1 : 2;
+      } else if (tools_on && choice_mode == "auto" && !constrained && chat_fmt->dsml_calls() && dsml_lazy_on() && !(r.get("xen_dsml_lazy") && r.get("xen_dsml_lazy")->is_bool() && !r.get("xen_dsml_lazy")->b)) {
+        p.dsml_lazy = true;  // c791 (compiled below; a schema the grammar refuses leaves the request unconstrained)
+      } else if (tools_on && (choice_mode == "function" || choice_mode == "required")) {
         if (constrained)
           return send_error({400, "tool_choice \"" + choice_mode + "\" cannot be combined with response_format / guided decoding", "BadRequestError", "tool_choice"});
         auto params_of = [](const Value& t) {
@@ -1936,6 +1997,25 @@ struct Server::Impl final : core::EventSink {
       }
     }
     if (prompt.empty()) return send_error({400, "the prompt is empty", "BadRequestError", "prompt"});
+    if (p.count_only) return true;  // /v1/messages/count_tokens: the prompt is all it asks for
+    if (p.messages) {
+      // Anthropic clients send one max_tokens for every turn (32K, 64K): it is shortened to the context room left and
+      // to the server's output cap instead of the chat path's 400 (a length stop at the room says
+      // model_context_window_exceeded); a prompt with no room left is the API's "prompt is too long", which clients
+      // answer by compacting the conversation.
+      const long long room = static_cast<long long>(model.max_model_len) - static_cast<long long>(prompt.size());
+      if (room < 1)
+        return send_error({400, "prompt is too long: " + std::to_string(prompt.size()) + " tokens > " + std::to_string(model.max_model_len - 1) + " maximum",
+                           "BadRequestError", "messages"});
+      const long long srv = cfg.max_output_tokens > 0 ? static_cast<long long>(cfg.max_output_tokens) : room;
+      const Value* mt = r.get("max_tokens");
+      if (!mt || mt->is_null()) {
+        p.ctx_capped = room <= srv;
+      } else if (mt->is_int() && mt->num > static_cast<double>(std::min(room, srv))) {
+        r.set("max_tokens", Value::integer(std::min(room, srv)));
+        p.ctx_capped = room <= srv;
+      }
+    }
 
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
@@ -1967,6 +2047,14 @@ struct Server::Impl final : core::EventSink {
       sp.constraint = constraint_for(s, raw_choice, chat && thinking ? think_end : -1, cerr);
       if (!sp.constraint)
         return send_error({400, "structured output: " + cerr, "BadRequestError", raw_choice ? "guided_choice" : forced ? "tool_choice" : "response_format"});
+    } else if (p.dsml_lazy) {  // c791: a refusal (a schema the DSML grammar cannot express) = decode freely, as before
+      std::string cerr;
+      sp.constraint = constraint_for(p.tools_val, false, thinking ? think_end : -1, cerr, 3);
+      if (!sp.constraint) std::fprintf(stderr, "server: lazy DSML constraint skipped: %s\n", cerr.c_str());
+    } else if (p.dsml_forced) {  // c762: one call (a named function, parallel_tool_calls false) or one or more, after the reasoning
+      std::string cerr;
+      sp.constraint = constraint_for(p.tools_val, false, thinking ? think_end : -1, cerr, p.dsml_forced == 1 || !p.parallel_calls ? 2 : 1);
+      if (!sp.constraint) return send_error({400, "tool_choice: " + cerr, "BadRequestError", "tool_choice"});
     }
     bool& echo = p.echo;
     bool& token_ids = p.token_ids;
@@ -1986,6 +2074,12 @@ struct Server::Impl final : core::EventSink {
   // The loop thread's part: the queue cap, the Gen, the stream head, submit.
   void commit(Conn* c, Prepared& p) {
     const bool ka = p.ka, chat = p.chat;
+    if (p.count_only) {  // POST /v1/messages/count_tokens
+      std::string body = "{\"input_tokens\":";
+      append_int(body, static_cast<long long>(p.prompt.size()));
+      body += "}";
+      return send_json(c, 200, body, ka);
+    }
     prepare_hist.observe(p.prep_s);
     const int n = p.n;
     const bool stream = p.stream, include_usage = p.include_usage, thinking = p.thinking, tools_on = p.tools_on,
@@ -1999,10 +2093,9 @@ struct Server::Impl final : core::EventSink {
       const long wait_after = static_cast<long>(st.waiting) + st.running + n - st.slots;
       if (st.slots > 0 && wait_after > cfg.max_queue) {
         rejected.fetch_add(1, std::memory_order_relaxed);
-        const std::string body =
-            error_body({429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " +
-                                 std::to_string(cfg.max_queue) + "); retry later.",
-                        "TooManyRequestsError"});
+        const ApiError full{429, "The queue is full (" + std::to_string(st.waiting) + " waiting, limit " + std::to_string(cfg.max_queue) + "); retry later.",
+                            "TooManyRequestsError"};
+        const std::string body = p.messages ? messages::error_body(full.status, full.message) : error_body(full);
         http::write_head(c->out, 429, "application/json", body.size(), ka, cors() + "Retry-After: 1\r\n");
         c->out += body;
         mark_dirty(c);
@@ -2024,6 +2117,7 @@ struct Server::Impl final : core::EventSink {
     g->forced = forced;
     g->tool_parse_log = chat && tools_on && !forced && !no_tool_parse && tool_parse_log_on();
     g->forced_name = p.forced_name;
+    g->dsml_forced = p.dsml_forced;
     g->parallel_calls = parallel_calls;
     if (explicit_prompt_lp >= 0) {
       g->prompt_ids = prompt;
@@ -2055,7 +2149,22 @@ struct Server::Impl final : core::EventSink {
       }
     }
 
-    if (stream && !g->responses) {
+    if (p.messages) {
+      g->messages = true;
+      g->ctx_capped = p.ctx_capped;
+      g->show_thinking = p.show_thinking;
+      g->rid = "msg_" + random_hex(24);
+      if (stream) {  // message_start (+ ping) goes out at once; the blocks follow the engine's events
+        http::write_chunked_head(c->out, 200, "text/event-stream", ka, (cors() + "Cache-Control: no-cache\r\n").c_str());
+        std::string sse;
+        g->mstream.start(g->rid, model.name, static_cast<long long>(prompt.size()), sse);
+        http::write_chunk(c->out, sse);
+        g->last_write = std::chrono::steady_clock::now();
+        mark_dirty(c);
+      }
+    }
+
+    if (stream && !g->responses && !g->messages) {
       std::string& h = g->chunk_head;
       h = "data: {\"id\":";
       json::write_string(g->rid, h);
@@ -2405,7 +2514,21 @@ struct Server::Impl final : core::EventSink {
   // meant a call the parser did not return (tool markup in the text, or an answer that ends on ':' at a stop), with
   // the tail of the raw generated text; and one line when a call was recovered from a malformed form.
   static bool tool_parse_log_on() {
+    static const bool on = util::env_flag("XEN_TOOL_PARSE_LOG") || tool_raw_log_on();
+    return on;
+  }
+  // c791: XEN_TOOL_RAW_LOG=1 logs the raw model text of every reply that has tool-call markup (TOOL_RAW lines on stderr)
+  static bool tool_parse_log_miss_on() {
     static const bool on = util::env_flag("XEN_TOOL_PARSE_LOG");
+    return on;
+  }
+  static bool tool_raw_log_on() {
+    static const bool on = util::env_flag("XEN_TOOL_RAW_LOG");
+    return on;
+  }
+  // c791: XEN_DSML_LAZY=0 switches the lazy tool_choice-auto constraint off (default on)
+  static bool dsml_lazy_on() {
+    static const bool on = !std::getenv("XEN_DSML_LAZY") || std::strcmp(std::getenv("XEN_DSML_LAZY"), "0") != 0;
     return on;
   }
 
@@ -2420,6 +2543,13 @@ struct Server::Impl final : core::EventSink {
   void log_tool_parse_miss(const Gen& g, size_t idx, const Choice& ch) const {
     const std::string& raw = ch.raw;
     const int calls = ch.parser->tool_calls();
+    if (tool_raw_log_on()) {  // every reply of a request with tools (a reply with no call is the interesting one when a call was expected)
+      std::string txt;
+      json::write_string(std::string_view(raw).substr(0, 8000), txt);
+      std::fprintf(stderr, "TOOL_RAW id=%s choice=%zu finish=%s calls=%d tokens=%d raw_bytes=%zu raw=%s\n", g.rid.c_str(), idx, ch.finish, calls,
+                   ch.completion_tokens, raw.size(), txt.c_str());
+    }
+    if (!tool_parse_log_miss_on()) return;
     const char* reason = nullptr;
     if (calls > 0) {
       if (raw.find("<function=") != std::string::npos) return;  // the ordinary form
@@ -2521,6 +2651,25 @@ struct Server::Impl final : core::EventSink {
     const long long reasoning = ch.reasoning.empty() ? 0 : static_cast<long long>(tok.encode(ch.reasoning).size());
     use = responses::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens, reasoning);
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
+  }
+
+  // A finished /v1/messages request's stop_reason (+ the stop string that ended it, when that is the reason) and usage.
+  const char* messages_result(const Gen& g, const std::string*& stop_seq, json::Value& use) const {
+    const Choice& ch = *g.choices[0];
+    const bool seq = ch.stop.stopped() && !ch.stop.matched().empty();
+    const char* reason = messages::stop_reason(ch.finish, !ch.calls.empty(), seq, g.ctx_capped);
+    stop_seq = std::strcmp(reason, "stop_sequence") == 0 ? &ch.stop.matched() : nullptr;
+    use = messages::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens);
+    return reason;
+  }
+  std::string messages_body(const Gen& g) const {
+    const Choice& ch = *g.choices[0];
+    std::vector<messages::Call> calls;
+    for (const auto& k : ch.calls) calls.push_back({k.name, k.arguments});
+    const std::string* stop_seq = nullptr;
+    json::Value use;
+    const char* reason = messages_result(g, stop_seq, use);
+    return messages::message_json(g.rid, engine.model().name, g.show_thinking ? ch.reasoning : std::string(), ch.content, calls, reason, stop_seq, use);
   }
 
   // The engine's event for one choice: build its chunks / accumulate its text.
@@ -2643,7 +2792,7 @@ struct Server::Impl final : core::EventSink {
             break;
         }
       }
-      if (ch.parser && ch.parser->tool_calls() > 0 && std::strcmp(ch.finish, "stop") == 0) ch.finish = "tool_calls";
+      if (ch.parser && ch.parser->tool_calls() > 0 && std::strcmp(ch.finish, "stop") == 0) ch.finish = g.dsml_forced == 1 ? "stop" : "tool_calls";
       if (g.tool_parse_log && ch.parser) {
         log_tool_parse_miss(g, idx, ch);
         ch.raw.clear();
@@ -2664,7 +2813,7 @@ struct Server::Impl final : core::EventSink {
         finishing && !stopped && (ev.finish == core::Finish::error || ev.finish == core::Finish::expired);
 
     Conn* c = g.conn;
-    if (c && g.responses) {  // Responses events / items
+    if (c && (g.responses || g.messages)) {  // Responses events / items, Anthropic content blocks / events
       if (g.stream) {
         std::string sse;
         if (g.top_n >= 0 && ch.lp_content.size() != c0) {
@@ -2676,6 +2825,17 @@ struct Server::Impl final : core::EventSink {
         }
         for (const text::Delta& x : deltas) {
           if (!g.parallel_calls && (x.kind == text::Delta::tool_start || x.kind == text::Delta::tool_args) && x.index > 0) continue;
+          if (g.messages) {
+            switch (x.kind) {
+              case text::Delta::reasoning:
+                if (g.show_thinking) g.mstream.thinking(x.text, sse);
+                break;
+              case text::Delta::content: g.mstream.text(x.text, sse); break;
+              case text::Delta::tool_start: g.mstream.tool_start(x.text, sse); break;
+              case text::Delta::tool_args: g.mstream.tool_args(x.text, sse); break;
+            }
+            continue;
+          }
           switch (x.kind) {
             case text::Delta::reasoning: g.rstream.reasoning(x.text, sse); break;
             case text::Delta::content:
@@ -2762,7 +2922,34 @@ struct Server::Impl final : core::EventSink {
     if (--g.remaining > 0) return;
 
     // Last choice: finish the response.
-    if (c && g.responses) {
+    if (c && g.messages) {
+      const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
+      const int est = g.expired ? 503 : g.err_status != 0 ? g.err_status : 500;
+      const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
+                                         : g.err_status != 0 ? g.err_msg : ev.error.empty() ? std::string("engine error") : ev.error;
+      if (g.stream) {
+        std::string sse;
+        if (err) {
+          g.mstream.error(est, emsg, sse);
+        } else {
+          const std::string* stop_seq = nullptr;
+          json::Value use;
+          const char* reason = messages_result(g, stop_seq, use);
+          g.mstream.finish(reason, stop_seq, use, sse);
+        }
+        http::write_chunk(c->out, sse);
+        http::write_last_chunk(c->out);
+        mark_dirty(c);
+      } else if (err) {
+        const std::string body = messages::error_body(est, emsg);
+        http::write_head(c->out, est, "application/json", body.size(), g.keep_alive, cors() + (est == 503 ? "Retry-After: 1\r\n" : ""));
+        c->out += body;
+        mark_dirty(c);
+      } else {
+        send_json(c, 200, messages_body(g), g.keep_alive);
+      }
+      c->gen = nullptr;
+    } else if (c && g.responses) {
       const bool err = g.expired || std::strcmp(ch.finish, "error") == 0;
       const std::string emsg = g.expired ? "The request waited longer than the queue deadline; retry later."
                                          : g.err_status != 0 ? g.err_msg : ev.error.empty() ? std::string("engine error") : ev.error;

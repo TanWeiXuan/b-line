@@ -1,0 +1,109 @@
+   84.375 GiB n= 15360 I8     layers.N.ffn.experts.N.w1.weight shapes=[(2304, 2560)] ex=layers.0.ffn.experts.0.w1.weight
+   84.375 GiB n= 15360 I8     layers.N.ffn.experts.N.w2.weight shapes=[(5120, 1152)] ex=layers.0.ffn.experts.0.w2.weight
+   84.375 GiB n= 15360 I8     layers.N.ffn.experts.N.w3.weight shapes=[(2304, 2560)] ex=layers.0.ffn.experts.0.w3.weight
+    5.273 GiB n= 15360 F8_E8M0 layers.N.ffn.experts.N.w1.scale shapes=[(2304, 160)] ex=layers.0.ffn.experts.0.w1.scale
+    5.273 GiB n= 15360 F8_E8M0 layers.N.ffn.experts.N.w2.scale shapes=[(5120, 72)] ex=layers.0.ffn.experts.0.w2.scale
+    5.273 GiB n= 15360 F8_E8M0 layers.N.ffn.experts.N.w3.scale shapes=[(2304, 160)] ex=layers.0.ffn.experts.0.w3.scale
+    2.109 GiB n=   384 I8     mtp.N.ffn.experts.N.w1.weight shapes=[(2304, 2560)] ex=mtp.0.ffn.experts.0.w1.weight
+    2.109 GiB n=   384 I8     mtp.N.ffn.experts.N.w2.weight shapes=[(5120, 1152)] ex=mtp.0.ffn.experts.0.w2.weight
+    2.109 GiB n=   384 I8     mtp.N.ffn.experts.N.w3.weight shapes=[(2304, 2560)] ex=mtp.0.ffn.experts.0.w3.weight
+    1.562 GiB n=    40 F8_E4M3 layers.N.attn.wo_b.weight shapes=[(5120, 8192)] ex=layers.0.attn.wo_b.weight
+    1.562 GiB n=    40 F8_E4M3 layers.N.attn.wq_b.weight shapes=[(32768, 1280)] ex=layers.0.attn.wq_b.weight
+    1.250 GiB n=    40 F8_E4M3 layers.N.attn.wo_a.weight shapes=[(8192, 4096)] ex=layers.0.attn.wo_a.weight
+    1.233 GiB n=     1 BF16   embed.weight shapes=[(129280, 5120)] ex=embed.weight
+    1.233 GiB n=     1 BF16   head.weight shapes=[(129280, 5120)] ex=head.weight
+    0.439 GiB n=    40 F8_E4M3 layers.N.ffn.shared_experts.w1.weight shapes=[(2304, 5120)] ex=layers.0.ffn.shared_experts.w1.weight
+    0.439 GiB n=    40 F8_E4M3 layers.N.ffn.shared_experts.w2.weight shapes=[(5120, 2304)] ex=layers.0.ffn.shared_experts.w2.weight
+    0.439 GiB n=    40 F8_E4M3 layers.N.ffn.shared_experts.w3.weight shapes=[(2304, 5120)] ex=layers.0.ffn.shared_experts.w3.weight
+    0.344 GiB n=    32 BF16   vision.blocks.N.mlp.w1.weight shapes=[(5632, 1024)] ex=vision.blocks.0.mlp.w1.weight
+    0.244 GiB n=    40 F8_E4M3 layers.N.attn.wq_a.weight shapes=[(1280, 5120)] ex=layers.0.attn.wq_a.weight
+    0.188 GiB n=    32 BF16   vision.blocks.N.attn.wqkv.weight shapes=[(3072, 1024)] ex=vision.blocks.0.attn.wqkv.weight
+    0.172 GiB n=    32 BF16   vision.blocks.N.mlp.w2.weight shapes=[(1024, 2816)] ex=vision.blocks.0.mlp.w2.weight
+    0.146 GiB n=    40 BF16   layers.N.ffn.gate.weight shapes=[(384, 5120)] ex=layers.0.ffn.gate.weight
+    0.132 GiB n=   384 F8_E8M0 mtp.N.ffn.experts.N.w1.scale shapes=[(2304, 160)] ex=mtp.0.ffn.experts.0.w1.scale
+    0.132 GiB n=   384 F8_E8M0 mtp.N.ffn.experts.N.w2.scale shapes=[(5120, 72)] ex=mtp.0.ffn.experts.0.w2.scale
+    0.132 GiB n=   384 F8_E8M0 mtp.N.ffn.experts.N.w3.scale shapes=[(2304, 160)] ex=mtp.0.ffn.experts.0.w3.scale
+    0.117 GiB n=     3 F8_E4M3 mtp.N.attn.wo_b.weight shapes=[(5120, 8192)] ex=mtp.0.attn.wo_b.weight
+    0.117 GiB n=     3 F8_E4M3 mtp.N.attn.wq_b.weight shapes=[(32768, 1280)] ex=mtp.0.attn.wq_b.weight
+    0.098 GiB n=    40 F8_E4M3 layers.N.attn.wkv.weight shapes=[(512, 5120)] ex=layers.0.attn.wkv.weight
+    0.094 GiB n=     3 F8_E4M3 mtp.N.attn.wo_a.weight shapes=[(8192, 4096)] ex=mtp.0.attn.wo_a.weight
+    0.088 GiB n=     1 BF16   aligner.w1.weight shapes=[(5120, 9216)] ex=aligner.w1.weight
+    0.073 GiB n=    40 F32    layers.N.hc_attn_fn shapes=[(24, 20480)] ex=layers.0.hc_attn_fn
+    0.073 GiB n=    40 F32    layers.N.hc_ffn_fn shapes=[(24, 20480)] ex=layers.0.hc_ffn_fn
+    0.073 GiB n=     1 F8_E4M3 mtp.N.main_proj.weight shapes=[(5120, 15360)] ex=mtp.0.main_proj.weight
+    0.062 GiB n=    32 BF16   vision.blocks.N.attn.wo.weight shapes=[(1024, 1024)] ex=vision.blocks.0.attn.wo.weight
+    0.062 GiB n=     1 BF16   mtp.N.markov_head.embed.weight shapes=[(129280, 256)] ex=mtp.2.markov_head.embed.weight
+    0.062 GiB n=     1 BF16   mtp.N.markov_head.head.weight shapes=[(129280, 256)] ex=mtp.2.markov_head.head.weight
+    0.049 GiB n=     1 BF16   aligner.w2.weight shapes=[(5120, 5120)] ex=aligner.w2.weight
+    0.039 GiB n=     8 F8_E4M3 layers.N.attn.indexer.wq_b.weight shapes=[(4096, 1280)] ex=layers.2.attn.indexer.wq_b.weight
+    0.033 GiB n=     3 F8_E4M3 mtp.N.ffn.shared_experts.w1.weight shapes=[(2304, 5120)] ex=mtp.0.ffn.shared_experts.w1.weight
+    0.033 GiB n=     3 F8_E4M3 mtp.N.ffn.shared_experts.w2.weight shapes=[(5120, 2304)] ex=mtp.0.ffn.shared_experts.w2.weight
+    0.033 GiB n=     3 F8_E4M3 mtp.N.ffn.shared_experts.w3.weight shapes=[(2304, 5120)] ex=mtp.0.ffn.shared_experts.w3.weight
+    0.020 GiB n=     4 BF16   layers.N.attn.compressor.wkv.weight shapes=[(512, 5120)] ex=layers.2.attn.compressor.wkv.weight
+    0.018 GiB n=     3 F8_E4M3 mtp.N.attn.wq_a.weight shapes=[(1280, 5120)] ex=mtp.0.attn.wq_a.weight
+    0.015 GiB n=     3 BF16   layers.N.attn.compressor.wgate.weight shapes=[(512, 5120)] ex=layers.2.attn.compressor.wgate.weight
+    0.007 GiB n=     3 F8_E4M3 mtp.N.attn.wkv.weight shapes=[(512, 5120)] ex=mtp.0.attn.wkv.weight
+    0.005 GiB n=     3 F32    mtp.N.hc_attn_fn shapes=[(24, 20480)] ex=mtp.0.hc_attn_fn
+    0.005 GiB n=     3 F32    mtp.N.hc_ffn_fn shapes=[(24, 20480)] ex=mtp.0.hc_ffn_fn
+    0.004 GiB n=     3 BF16   mtp.N.ffn.gate.weight shapes=[(128, 5120)] ex=mtp.0.ffn.gate.weight
+    0.002 GiB n=     8 BF16   layers.N.attn.indexer.weights_proj.weight shapes=[(32, 5120)] ex=layers.2.attn.indexer.weights_proj.weight
+    0.002 GiB n=    40 F8_E8M0 layers.N.attn.wo_b.scale shapes=[(160, 256)] ex=layers.0.attn.wo_b.scale
+    0.002 GiB n=    40 F8_E8M0 layers.N.attn.wq_b.scale shapes=[(1024, 40)] ex=layers.0.attn.wq_b.scale
+    0.001 GiB n=    40 F8_E8M0 layers.N.attn.wo_a.scale shapes=[(256, 128)] ex=layers.0.attn.wo_a.scale
+    0.001 GiB n=     1 BF16   vision.patch_embed.proj.weight shapes=[(1024, 588)] ex=vision.patch_embed.proj.weight
+    0.000 GiB n=     4 BF16   layers.N.attn.indexer.wk.weight shapes=[(128, 512)] ex=layers.2.attn.indexer.wk.weight
+    0.000 GiB n=    40 F8_E8M0 layers.N.ffn.shared_experts.w1.scale shapes=[(72, 160)] ex=layers.0.ffn.shared_experts.w1.scale
+    0.000 GiB n=    40 F8_E8M0 layers.N.ffn.shared_experts.w2.scale shapes=[(160, 72)] ex=layers.0.ffn.shared_experts.w2.scale
+    0.000 GiB n=    40 F8_E8M0 layers.N.ffn.shared_experts.w3.scale shapes=[(72, 160)] ex=layers.0.ffn.shared_experts.w3.scale
+    0.000 GiB n=    40 BF16   layers.N.attn_norm.weight shapes=[(5120,)] ex=layers.0.attn_norm.weight
+    0.000 GiB n=    40 BF16   layers.N.ffn_norm.weight shapes=[(5120,)] ex=layers.0.ffn_norm.weight
+    0.000 GiB n=    40 F8_E8M0 layers.N.attn.wq_a.scale shapes=[(40, 160)] ex=layers.0.attn.wq_a.scale
+    0.000 GiB n=    32 BF16   vision.blocks.N.attn.wqkv.bias shapes=[(3072,)] ex=vision.blocks.0.attn.wqkv.bias
+    0.000 GiB n=     3 F8_E8M0 mtp.N.attn.wo_b.scale shapes=[(160, 256)] ex=mtp.0.attn.wo_b.scale
+    0.000 GiB n=     3 F8_E8M0 mtp.N.attn.wq_b.scale shapes=[(1024, 40)] ex=mtp.0.attn.wq_b.scale
+    0.000 GiB n=    40 BF16   layers.N.attn.q_norm.weight shapes=[(1280,)] ex=layers.0.attn.q_norm.weight
+    0.000 GiB n=    40 F8_E8M0 layers.N.attn.wkv.scale shapes=[(16, 160)] ex=layers.0.attn.wkv.scale
+    0.000 GiB n=     3 F8_E8M0 mtp.N.attn.wo_a.scale shapes=[(256, 128)] ex=mtp.0.attn.wo_a.scale
+    0.000 GiB n=     1 F8_E8M0 mtp.N.main_proj.scale shapes=[(160, 480)] ex=mtp.0.main_proj.scale
+    0.000 GiB n=    32 BF16   vision.blocks.N.attn.wo.bias shapes=[(1024,)] ex=vision.blocks.0.attn.wo.bias
+    0.000 GiB n=    32 BF16   vision.blocks.N.norm1.weight shapes=[(1024,)] ex=vision.blocks.0.norm1.weight
+    0.000 GiB n=    32 BF16   vision.blocks.N.norm2.weight shapes=[(1024,)] ex=vision.blocks.0.norm2.weight
+    0.000 GiB n=    40 F32    layers.N.ffn.gate.bias shapes=[(384,)] ex=layers.0.ffn.gate.bias
+    0.000 GiB n=    40 F32    layers.N.ffn.gate.bias_vl shapes=[(384,)] ex=layers.0.ffn.gate.bias_vl
+    0.000 GiB n=    40 BF16   layers.N.attn.kv_norm.weight shapes=[(512,)] ex=layers.0.attn.kv_norm.weight
+    0.000 GiB n=     8 F8_E8M0 layers.N.attn.indexer.wq_b.scale shapes=[(128, 40)] ex=layers.2.attn.indexer.wq_b.scale
+    0.000 GiB n=     3 F8_E8M0 mtp.N.ffn.shared_experts.w1.scale shapes=[(72, 160)] ex=mtp.0.ffn.shared_experts.w1.scale
+    0.000 GiB n=     3 F8_E8M0 mtp.N.ffn.shared_experts.w2.scale shapes=[(160, 72)] ex=mtp.0.ffn.shared_experts.w2.scale
+    0.000 GiB n=     3 F8_E8M0 mtp.N.ffn.shared_experts.w3.scale shapes=[(72, 160)] ex=mtp.0.ffn.shared_experts.w3.scale
+    0.000 GiB n=     3 BF16   mtp.N.attn_norm.weight shapes=[(5120,)] ex=mtp.0.attn_norm.weight
+    0.000 GiB n=     3 BF16   mtp.N.ffn_norm.weight shapes=[(5120,)] ex=mtp.0.ffn_norm.weight
+    0.000 GiB n=     3 F8_E8M0 mtp.N.attn.wq_a.scale shapes=[(40, 160)] ex=mtp.0.attn.wq_a.scale
+    0.000 GiB n=     1 BF16   mtp.N.confidence_head.proj.weight shapes=[(1, 5376)] ex=mtp.2.confidence_head.proj.weight
+    0.000 GiB n=     1 BF16   aligner.w1.bias shapes=[(5120,)] ex=aligner.w1.bias
+    0.000 GiB n=     1 BF16   aligner.w2.bias shapes=[(5120,)] ex=aligner.w2.bias
+    0.000 GiB n=     1 BF16   image_end shapes=[(5120,)] ex=image_end
+    0.000 GiB n=     1 BF16   image_newline shapes=[(5120,)] ex=image_newline
+    0.000 GiB n=     1 BF16   image_start shapes=[(5120,)] ex=image_start
+    0.000 GiB n=    40 F32    layers.N.attn.attn_sink shapes=[(64,)] ex=layers.0.attn.attn_sink
+    0.000 GiB n=     1 BF16   norm.weight shapes=[(5120,)] ex=norm.weight
+    0.000 GiB n=     1 BF16   mtp.N.main_norm.weight shapes=[(5120,)] ex=mtp.0.main_norm.weight
+    0.000 GiB n=     1 BF16   mtp.N.norm.weight shapes=[(5120,)] ex=mtp.2.norm.weight
+    0.000 GiB n=     3 BF16   mtp.N.attn.q_norm.weight shapes=[(1280,)] ex=mtp.0.attn.q_norm.weight
+    0.000 GiB n=     3 F8_E8M0 mtp.N.attn.wkv.scale shapes=[(16, 160)] ex=mtp.0.attn.wkv.scale
+    0.000 GiB n=     4 BF16   layers.N.attn.compressor.norm.weight shapes=[(512,)] ex=layers.2.attn.compressor.norm.weight
+    0.000 GiB n=    40 F32    layers.N.hc_attn_base shapes=[(24,)] ex=layers.0.hc_attn_base
+    0.000 GiB n=    40 F32    layers.N.hc_ffn_base shapes=[(24,)] ex=layers.0.hc_ffn_base
+    0.000 GiB n=     3 BF16   mtp.N.attn.kv_norm.weight shapes=[(512,)] ex=mtp.0.attn.kv_norm.weight
+    0.000 GiB n=     1 BF16   vision.norm.weight shapes=[(1024,)] ex=vision.norm.weight
+    0.000 GiB n=     1 BF16   vision.patch_embed.proj.bias shapes=[(1024,)] ex=vision.patch_embed.proj.bias
+    0.000 GiB n=     3 F32    mtp.N.ffn.gate.bias shapes=[(128,)] ex=mtp.0.ffn.gate.bias
+    0.000 GiB n=     3 F32    mtp.N.ffn.gate.bias_vl shapes=[(128,)] ex=mtp.0.ffn.gate.bias_vl
+    0.000 GiB n=     4 BF16   layers.N.attn.indexer.k_norm.weight shapes=[(128,)] ex=layers.2.attn.indexer.k_norm.weight
+    0.000 GiB n=     3 F32    mtp.N.attn.attn_sink shapes=[(64,)] ex=mtp.0.attn.attn_sink
+    0.000 GiB n=    40 F32    layers.N.hc_attn_scale shapes=[(3,)] ex=layers.0.hc_attn_scale
+    0.000 GiB n=    40 F32    layers.N.hc_ffn_scale shapes=[(3,)] ex=layers.0.hc_ffn_scale
+    0.000 GiB n=     3 F32    mtp.N.hc_attn_base shapes=[(24,)] ex=mtp.0.hc_attn_base
+    0.000 GiB n=     3 F32    mtp.N.hc_ffn_base shapes=[(24,)] ex=mtp.0.hc_ffn_base
+    0.000 GiB n=     3 F32    mtp.N.hc_attn_scale shapes=[(3,)] ex=mtp.0.hc_attn_scale
+    0.000 GiB n=     3 F32    mtp.N.hc_ffn_scale shapes=[(3,)] ex=mtp.0.hc_ffn_scale
+TOTAL GiB 286.11435253173113

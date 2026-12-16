@@ -1,0 +1,21 @@
+== 1. indexer top-k ties (pL, layer 2, fq1)
+rows with more than 512 reachable positions: 699; rows with a tie at the cut: 574; rows where reference set != lowest-index-wins set: 539; differing positions total: 995
+== 2. rope float32 table (reference) vs float64
+layer 0: positions 0..2047: max |float32 table - float64 table| = 7.25e-05
+   pos 16384: worst angle error float32 vs float64 over the 32 pairs = 0.000171 rad
+   pos 131072: worst angle error float32 vs float64 over the 32 pairs = 0.00137 rad
+   pos 1000000: worst angle error float32 vs float64 over the 32 pairs = 0.0218 rad
+layer 2: positions 0..2047: max |float32 table - float64 table| = 1.05e-04
+   pos 16384: worst angle error float32 vs float64 over the 32 pairs = 0.000377 rad
+   pos 131072: worst angle error float32 vs float64 over the 32 pairs = 0.00302 rad
+   pos 1000000: worst angle error float32 vs float64 over the 32 pairs = 0.0406 rad
+== 3. fake quant off vs on (relative L2)
+pL layers.0.attn/out: 0.04524
+pL layers.0/out_h: 0.02817
+pL layers.2.attn/out: 0.06421
+pL layers.2/out_h: 0.04861
+pL final/norm: 0.07441
+pL final/logits: 0.05841
+p0 final/logits rel L2 0.09828, same argmax at every position: False
+p1 final/logits rel L2 0.09221, same argmax at every position: False
+p4 final/logits rel L2 0.08076, same argmax at every position: False

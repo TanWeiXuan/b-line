@@ -40,6 +40,7 @@ REPO = os.path.dirname(HERE)
 LIB_PATH = os.path.join(HERE, "bline_models_lib.py")
 CATALOG_PATH = os.path.join(HERE, "data", "models-catalog.json")
 INSTALL_SH = os.path.join(HERE, "install.sh")
+INSTALL_DS41_SH = os.path.join(HERE, "install-ds41.sh")
 DOWNLOAD_SH = os.path.join(HERE, "download-model.sh")
 START_SERVER = "scripts/start-server.sh"            # printed for the user to run, never run from here
 ID_RE = re.compile(r"^[a-z0-9-]+$")                 # a catalog id, the shape bline-ctl.sh passes as <id>
@@ -49,6 +50,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 BADGES = {"fits": "fits", "fits-slower": "fits (slower)", "needs-disk": "needs disk", "does-not-fit": "does not fit"}
 PREFIX = {"ok": "  ok    ", "warn": "  warn  ", "info": "        ", "plan": "  + ", "stop": "  STOP  "}
 GROUPS = (("bline_install_sh", "B-Line installer models (scripts/install.sh builds and serves them)"),
+          ("ds41_iq", "DeepSeek (scripts/install-ds41.sh: our compact quant + DeepSeek's Engram tables, 4 cards)"),
           ("upstream_download", "Upstream Xenithium checkpoints (scripts/download-model.sh fetches them)"))
 
 
@@ -322,7 +324,7 @@ def cmd_info(args, lib, catalog, entries):
     argv, _script = plan_for(entry, argparse.Namespace(yes=False, dry_run=False, no_serve=False,
                                                       models_dir=args.models_dir, model_dir=[]))
     say("info", "  runs: %s" % " ".join(shlex.quote(a) for a in argv))
-    if group_of(entry) == "upstream_download":
+    if group_of(entry) in ("upstream_download", "ds41_iq"):
         say("info", "  then: XEN_MODEL_ENV=%s %s" % (entry.get("preset"), START_SERVER))
     return 0
 
@@ -361,13 +363,13 @@ def forwarded(args):
 def plan_for(entry, args):
     """The command line `install` would run for this entry, and the script it is. Everything in it comes from the
     catalog and is checked here, so a bad catalog entry stops before anything is executed."""
-    if group_of(entry) == "bline_install_sh":
-        argv = shell_of(INSTALL_SH)
+    if group_of(entry) in ("bline_install_sh", "ds41_iq"):
+        argv = shell_of(INSTALL_DS41_SH if group_of(entry) == "ds41_iq" else INSTALL_SH)
         for piece in entry.get("install_args") or []:
             if not isinstance(piece, str) or not piece or any(c in piece for c in "\x00\n"):
                 die("the catalog's install_args for %s are not plain arguments" % entry.get("id"))
             argv.append(piece)
-        return argv + forwarded(args), INSTALL_SH
+        return argv + forwarded(args), (INSTALL_DS41_SH if group_of(entry) == "ds41_iq" else INSTALL_SH)
     repo = entry.get("repo")
     folder = entry.get("local_dir_name") or (repo or "").rsplit("/", 1)[-1]
     if not isinstance(repo, str) or not REPO_RE.match(repo):
@@ -440,6 +442,8 @@ def cmd_install(args, lib, catalog, entries):
         say("plan", "start it with: XEN_MODEL_ENV=%s %s" % (entry.get("preset"), START_SERVER))
     else:
         say("ok", "%s finished%s" % (os.path.basename(script), " (dry run: it changed nothing)" if args.dry_run else ""))
+        if group_of(entry) == "ds41_iq" and not args.dry_run:
+            say("plan", "start it with: XEN_MODEL_ENV=%s %s" % (entry.get("preset"), START_SERVER))
     return 0
 
 

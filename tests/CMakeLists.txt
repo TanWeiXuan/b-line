@@ -63,6 +63,7 @@ xenithium_test(wsl-host TIMEOUT 120 LIBS xenithium_serve)  # WSL2 mode (docs/wsl
 target_sources(xenithium-test-wsl-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)  # the gate drives the server's own command line (server_cli::parse)
 xenithium_test(transport-host LIBS xenithium_util)  # inter-card transport policy (XEN_P2P_MODE, XEN_SPIN_BACKOFF) and Linux sysfs PCIe switch/root-port topology detection (fake sysfs trees)
 xenithium_test(rows128-host LIBS xenithium_serve)  # qwen38 TP4 128-row decode steps: row/segment/wire bounds, 4-word MoE mask packing, exact per-card VRAM accounting, --step-rows / XEN_STEP_ROWS CLI+env parse, tiering
+xenithium_test(decode-profile-host LIBS xenithium_util)  # XEN_DEC_PROFILE server output for one, two and four cards
 xenithium_test(conf-rows-host LIBS xenithium_util)  # rows by the drafts' confidence at 9-16 streams on 32 rows (XEN_CONF_ROWS_WIDE) and the logit(q) bins (XEN_CONF_LOGIT_BINS): bins math, layout tables and the pick vs a host replay simulator's policy (golden), row-budget invariants, the default path == the old loop
 target_sources(xenithium-test-rows128-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(q38-wins-host LIBS xenithium_serve xenithium_model)  # q38-wins: TP4 bf16 wire math, decode_tuning parsers/policies, DFlash2 int4 plan, CLI/env defaults unchanged, start-server.sh dry-run validation

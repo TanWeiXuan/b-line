@@ -1,6 +1,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cstdlib>
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/decode_profile.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
 
 #include <algorithm>
@@ -2943,21 +2944,10 @@ void Model::dec_finish() {
   for (int c = 0; c < nc_; ++c)
     for (int p = 0; p < StepProfile::kParts; ++p) dp_.launches[c][p] = dec_pend_.launches[c][p];
   if (dp_.steps >= 512) {  // a server prints its totals every 512 replayed steps (the probe resets per pass, before this)
-    const DecProfile d = dec_profile();
-    std::string line = "decode stamps (512 replayed steps, ms per step, card 0 / 1):";
-    char b[96];
-    for (int p = 0; p < StepProfile::kParts; ++p) {
-      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", StepProfile::name(p), d.ms[0][p] / d.steps, d.ms[1][p] / d.steps);
-      line += b;
-    }
-    std::snprintf(b, sizeof b, " span %.3f / %.3f", d.span[0] / d.steps, d.span[1] / d.steps);
-    std::fprintf(stderr, "%s%s\n", line.c_str(), b);
-    line = "decode stamps, QSA stages (ms per step, card 0 / 1):";
-    for (int st = 0; st < static_cast<int>(k::QsaStage::kCount); ++st) {
-      std::snprintf(b, sizeof b, " %s %.3f / %.3f;", k::qsa_stage_name(static_cast<k::QsaStage>(st)), d.qsa[0][st] / d.steps, d.qsa[1][st] / d.steps);
-      line += b;
-    }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    static_assert(std::size(kDecMoeNames) == kMoeStamped + 1);
+    const auto qsa_name = [](int i) { return k::qsa_stage_name(static_cast<k::QsaStage>(i)); };
+    const std::string report = format_decode_stamps(dp_, nc_, StepProfile::name, qsa_name);
+    std::fputs(report.c_str(), stderr);
     dec_profile_reset();
   }
 }

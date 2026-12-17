@@ -1221,7 +1221,9 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Output: a small numerics change towards the trained model."},
       {"XEN_DEC_PROFILE",
-       "qwen38 diagnostic: GPU clock stamps around every module of the generation step. The log gets one line of times per module every 512 steps.\n"
+       "qwen38 diagnostic: GPU clock stamps around every module of the generation step. Every 512 replayed steps the server reports per-step module, MoE and QSA timings in milliseconds "
+       "for each active card in index order. The MoE stages cover the router, routing, experts (gate/up and down together) and combine with all-reduce. Stage times are included "
+       "in the module totals.\n"
        "\n"
        "Takes: - decode speed. Never use it to measure speed."},
       {"XEN_DRAFT_GRAPHS",

@@ -1,5 +1,6 @@
 // c764: see include/xenithium/core/remote_step_model.hpp. Host only (sockets + JSON); the ds41 serving backend builds it.
 // Copyright 2026 nxtlvltech. Unofficial DeepSeek-V4.1 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+#include <algorithm>
 #include "xenithium/core/remote_step_model.hpp"
 
 #include <arpa/inet.h>
@@ -96,6 +97,8 @@ RemoteStepModel::RemoteStepModel(RemoteStepConfig cfg) : cfg_(std::move(cfg)) {
   vocab_ = int_field(v, "vocab");
   max_rows_ = static_cast<int>(int_field(v, "max_rows"));
   prefill_chunk_ = static_cast<int>(int_field(v, "prefill_chunk"));
+  if (const J::Value *sc = v.get("snap_capacity"); sc && sc->is_number()) snap_capacity_ = std::max(0, static_cast<int>(sc->num));  // c809: absent = an engine without a prefix cache
+  if (const J::Value *sa = v.get("snap_align"); sa && sa->is_number() && sa->num >= 1) snap_align_ = static_cast<int>(sa->num);
   if (slots_ < 1 || capacity_ < 2 || vocab_ < 2 || max_rows_ < 1 || max_rows_ > slots_ || prefill_chunk_ < 1)
     throw std::runtime_error("ds41 step bridge: /v1/sm/info out of range: " + body);
 }
@@ -145,7 +148,7 @@ void RemoteStepModel::begin(int slot) {
 
 void RemoteStepModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   (void)next;  // no drafter on this bridge
-  if (n < 1 || n > prefill_chunk_) throw std::invalid_argument("ds41 step bridge: prefill takes 1 .. prefill_chunk tokens");
+  if (n < 1 || n > prefill_chunk_) throw std::invalid_argument("ds41 step bridge: prefill takes 1 .. prefill_chunk tokens (n " + std::to_string(n) + ", chunk " + std::to_string(prefill_chunk_) + ")");
   pf_pick_ = -1;
   const std::string body = post("/v1/sm/prefill", "{\"slot\":" + std::to_string(slot) + ",\"ids\":" + ids_json(tokens, static_cast<size_t>(n)) + "}");
   J::Value v;
@@ -181,6 +184,18 @@ void RemoteStepModel::step(const std::vector<int> &slots, const int32_t *tokens)
   ++steps_;
   step_rows_ += static_cast<int64_t>(slots.size());
 }
+
+int RemoteStepModel::snap_save(int slot) {
+  const std::string body = post("/v1/sm/snap_save", "{\"slot\":" + std::to_string(slot) + "}");
+  J::Value v;
+  if (!J::parse(body, v) || !v.is_object()) throw std::runtime_error("ds41 step bridge: snap_save answer is not JSON");
+  const J::Value *p = v.get("id");
+  if (!p || !p->is_number()) throw std::runtime_error("ds41 step bridge: snap_save answer has no id");
+  return static_cast<int>(p->num);
+}
+void RemoteStepModel::snap_restore(int slot, int id) { post("/v1/sm/snap_restore", "{\"slot\":" + std::to_string(slot) + ",\"id\":" + std::to_string(id) + "}"); pf_pick_ = -1; }
+void RemoteStepModel::snap_fork(int dst, int src, int id) { post("/v1/sm/snap_fork", "{\"dst\":" + std::to_string(dst) + ",\"src\":" + std::to_string(src) + ",\"id\":" + std::to_string(id) + "}"); }
+void RemoteStepModel::snap_free(int id) { post("/v1/sm/snap_free", "{\"id\":" + std::to_string(id) + "}"); }
 
 void RemoteStepModel::picks(int rows, int32_t *out) {
   if (rows < 1 || rows > static_cast<int>(picks_.size())) throw std::logic_error("ds41 step bridge: picks for more rows than the last step");

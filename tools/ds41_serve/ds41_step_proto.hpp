@@ -12,6 +12,11 @@
 //   POST /v1/sm/step    {"slots":[...],"ids":[...]} -> {"ok":true,"picks":[...],"nonfinite":[...]}  one decode row per slot (R = slots),
 //                                                    rows in the request's order; the logits [R][V] are kept for /v1/sm/logits
 //   POST /v1/sm/prefill_logits                    -> application/octet-stream, V float32 (the last prefill's last row)
+//   c809 prefix cache (only when "snap_capacity" > 0 in /v1/sm/info; "snap_align" = the call alignment, 64):
+//   POST /v1/sm/snap_save    {"slot":s}           -> {"ok":true,"id":k}   the slot's small state (window rings + compressor carry) at its position, right after a prefill call; k = -1: the store is full
+//   POST /v1/sm/snap_restore {"slot":s,"id":k}    -> {"ok":true}          the slot back at the snapshot's position (its pool rows below that position are intact: the same slot, no write below it since)
+//   POST /v1/sm/snap_fork    {"dst":d,"src":s,"id":k} -> {"ok":true}      slot d gets slot s's pool rows below the snapshot's position and the snapshot's state
+//   POST /v1/sm/snap_free    {"id":k}             -> {"ok":true}
 //   POST /v1/sm/logits  {"rows":r}                -> application/octet-stream, r x V float32 (the first r rows of the last step)
 // Errors: {"ok":false,"error":"..."} with status 400 (bad request) or 500 (the engine threw); a failed call clears the kept rows.
 // Greedy pick = c673::sample_next_token's temperature-0 rule: the FIRST index of the largest finite logit (non-finite values skipped).
@@ -42,6 +47,13 @@ struct StepEngine {
   virtual void prefill(int slot, const int32_t *ids, int n, std::vector<float> &last) = 0;
   // one decode row per slot (token ids[r] on slots[r]); logits [R][vocab] -> out
   virtual void step(const std::vector<int> &slots, const std::vector<int32_t> &ids, std::vector<float> &out) = 0;
+  // c809 prefix cache (defaults: none)
+  virtual int snap_capacity() const { return 0; }
+  virtual int snap_align() const { return 64; }
+  virtual int snap_save(int slot) { (void)slot; return -1; }
+  virtual void snap_restore(int slot, int id) { (void)slot, (void)id; }
+  virtual void snap_fork(int dst, int src, int id) { (void)dst, (void)src, (void)id; }
+  virtual void snap_free(int id) { (void)id; }
 };
 
 // The greedy rule of c673::sample_next_token(temperature 0): first index of the largest finite value.
@@ -85,6 +97,8 @@ class StepServer {
         v.set("vocab", J::Value::integer(e_.vocab()));
         v.set("max_rows", J::Value::integer(e_.max_rows()));
         v.set("prefill_chunk", J::Value::integer(e_.prefill_chunk()));
+        v.set("snap_capacity", J::Value::integer(e_.snap_capacity()));  // c809
+        v.set("snap_align", J::Value::integer(e_.snap_align()));
         out = J::dump(v);
         return true;
       }
@@ -142,6 +156,34 @@ class StepServer {
         v.set("picks", std::move(picks));
         v.set("nonfinite", std::move(nfs));
         out = J::dump(v);
+        return true;
+      }
+      if (path == "/v1/sm/snap_save") {  // c809
+        int s = 0;
+        if (e_.snap_capacity() < 1) return fail(400, "snap_save: this engine has no prefix cache", status, out);
+        if (!slot_of(in, "slot", s)) return fail(400, "snap_save: slot outside 0 .. slots - 1", status, out);
+        const int id = e_.snap_save(s);
+        out = "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
+        return true;
+      }
+      if (path == "/v1/sm/snap_restore" || path == "/v1/sm/snap_fork" || path == "/v1/sm/snap_free") {  // c809
+        if (e_.snap_capacity() < 1) return fail(400, "snap: this engine has no prefix cache", status, out);
+        const auto *idv = in.get("id");
+        if (!idv || !idv->is_number() || idv->num < 0 || idv->num >= e_.snap_capacity() || idv->num != std::floor(idv->num)) return fail(400, "snap: id outside 0 .. snap_capacity - 1", status, out);
+        const int id = static_cast<int>(idv->num);
+        clear();
+        if (path == "/v1/sm/snap_free") {
+          e_.snap_free(id);
+        } else if (path == "/v1/sm/snap_restore") {
+          int s = 0;
+          if (!slot_of(in, "slot", s)) return fail(400, "snap_restore: slot outside 0 .. slots - 1", status, out);
+          e_.snap_restore(s, id);
+        } else {
+          int d = 0, s = 0;
+          if (!slot_of(in, "dst", d) || !slot_of(in, "src", s) || d == s) return fail(400, "snap_fork: dst and src must be two slots", status, out);
+          e_.snap_fork(d, s, id);
+        }
+        out = "{\"ok\":true}";
         return true;
       }
       if (path == "/v1/sm/prefill_logits") {

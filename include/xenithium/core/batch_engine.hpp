@@ -577,6 +577,7 @@ class BatchEngine final : public Engine {
   Stats stats() const override;
   const ModelInfo &model() const override { return cfg_.model; }
   bool ready() const override { return ready_bits_.load(std::memory_order_acquire) == 0; }
+  void drop_slot_cache(int slot) override;  // c809: runs on the loop thread; returns when the slot's cache is gone (a running slot is left alone)
   // Hold ready() false (/health -> 503) across backend startup phases outside warm_up() itself (e.g. bound-bucket
   // graph recording or auto KV-pool sizing).
   void set_warmup_pending(bool pending) {
@@ -853,6 +854,9 @@ class BatchEngine final : public Engine {
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  std::vector<int> drops_;  // c809: slots whose cache another engine overwrites (drop_slot_cache)
+  uint64_t drop_req_ = 0, drop_done_ = 0;
+  std::condition_variable drop_cv_;
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;

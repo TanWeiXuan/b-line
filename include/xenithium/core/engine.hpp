@@ -267,6 +267,9 @@ class Engine {
   virtual const ModelInfo& model() const = 0;
   // Ready to serve traffic (default true; BatchEngine returns false until startup prefix-cache pinning completes).
   virtual bool ready() const { return true; }
+  // c809: another engine is about to overwrite the model's sequence state of `slot` (HybridEngine: the drafting engine's session lives on slot 0): forget this engine's cached prefix of
+  // that slot (parked live state and snapshots) before returning. Default: nothing cached.
+  virtual void drop_slot_cache(int /*slot*/) {}
 };
 
 }  // namespace xenithium::core

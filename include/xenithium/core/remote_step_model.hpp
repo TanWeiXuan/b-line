@@ -38,6 +38,14 @@ class RemoteStepModel final : public StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  // c809 prefix cache: snapshots live in the engine process (small sequence state + position; pool rows are append-only), B-Line's BatchEngine does the matching.
+  int snap_capacity() const override { return snap_capacity_; }
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  int snap_align() const override { return snap_capacity_ > 0 ? snap_align_ : 1; }
+  bool prefix_strict() const override { return false; }  // no drafter on this bridge
 
   // counters for logs / tests
   int64_t calls() const { return calls_; }
@@ -48,7 +56,7 @@ class RemoteStepModel final : public StepModel {
   // POST path with a JSON body; returns the response body (status 200) or throws with the engine's error text.
   std::string post(const std::string &path, const std::string &body, std::string *ctype = nullptr);
   RemoteStepConfig cfg_;
-  int slots_ = 0, max_rows_ = 0, prefill_chunk_ = 0;
+  int slots_ = 0, max_rows_ = 0, prefill_chunk_ = 0, snap_capacity_ = 0, snap_align_ = 64;
   int64_t capacity_ = 0, vocab_ = 0;
   int32_t pf_pick_ = -1;
   std::vector<int32_t> picks_;

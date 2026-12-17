@@ -238,6 +238,7 @@ void BatchEngine::stop() {
     stop_ = true;
   }
   cv_.notify_all();
+  drop_cv_.notify_all();
   if (thread_.joinable()) thread_.join();
 }
 
@@ -251,6 +252,16 @@ void BatchEngine::submit(uint64_t id, std::vector<int32_t> prompt, const Samplin
     submits_.push_back({id, std::move(prompt), params, clock::now()});
   }
   cv_.notify_one();
+}
+
+void BatchEngine::drop_slot_cache(int slot) {
+  if (!pc_on_ || slot < 0 || slot >= static_cast<int>(pc_.size())) return;
+  std::unique_lock<std::mutex> lk(mu_);
+  if (stop_ || !thread_.joinable()) return;
+  drops_.push_back(slot);
+  const uint64_t my = ++drop_req_;
+  cv_.notify_all();
+  drop_cv_.wait(lk, [&] { return stop_ || drop_done_ >= my; });
 }
 
 void BatchEngine::cancel(uint64_t id) {
@@ -2367,6 +2378,7 @@ void BatchEngine::loop() {
   }
   std::vector<Submit> submits;
   std::vector<uint64_t> cancels;
+  std::vector<int> drops;
   log_at_ = clock::now();
   while (true) {
     {
@@ -2382,11 +2394,11 @@ void BatchEngine::loop() {
           do {
             n = m_.idle_work(kIdleBudget);
             std::lock_guard<std::mutex> l2(mu_);
-            if (stop_ || !submits_.empty() || !cancels_.empty()) break;
+            if (stop_ || !submits_.empty() || !cancels_.empty() || !drops_.empty()) break;
           } while (n > 0);
           const double w = lend_park_wait_s();
           lk.lock();
-          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty(); };
+          auto wake = [&] { return stop_ || !submits_.empty() || !cancels_.empty() || !drops_.empty(); };
           if (w < 0) {
             cv_.wait(lk, wake);
             more = false;
@@ -2398,6 +2410,18 @@ void BatchEngine::loop() {
       if (stop_) return;
       submits.swap(submits_);
       cancels.swap(cancels_);
+      drops.swap(drops_);
+    }
+    if (!drops.empty()) {  // c809: another engine overwrites these slots' sequences: their parked state and snapshots go (a busy slot is not touched: the caller only asks while nothing runs)
+      for (int s : drops)
+        if (!busy(s)) pc_evict(s);
+      pc_stats();
+      drops.clear();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        drop_done_ = drop_req_;
+      }
+      drop_cv_.notify_all();
     }
     events_.clear();
     for (auto &s : submits) waiting_.push_back(std::move(s));

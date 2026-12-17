@@ -81,6 +81,13 @@ class SeqState {
   float *st_kv(int src_layer) const;        // [ratio][512]
   float *st_score(int src_layer) const;
   int64_t pos = 0;  // tokens already consumed
+  // c809 prefix cache: the small per-sequence state (the window rings of this stage's layers + the compressor carry of its kv sources) is all that is not an append-only pool row.
+  // save_small / load_small move it to / from a host blob (the queue is waited); with the pool rows below `pos` untouched, load_small puts the sequence back at a position it once had.
+  // copy_pool_rows copies the pool / index-key rows of positions [0, upto) from another sequence (a fork); the host-KV tier is copied too.
+  int64_t small_bytes() const;
+  void save_small(sycl::queue &q, uint8_t *host) const;
+  void load_small(sycl::queue &q, const uint8_t *host);
+  void copy_pool_rows(sycl::queue &q, const SeqState &src, int64_t upto);
   int64_t bytes() const { return arena_.total(); }            // card bytes
   int64_t host_bytes() const { return host_ ? harena_.total() : 0; }  // c790: pinned host bytes
   // c555: the undo record of the last continuation (verify) call: the window slots it overwrote, the compressor rows of its ratio > 1
@@ -96,11 +103,14 @@ class SeqState {
   int64_t stash_row0(int ratio) const { return (max_ctx_ + 63) / 64 * (64 / ratio) + 1; }
   uint16_t *tree_save(int src_layer) const;
   static constexpr int64_t kTreeSaveBytes = static_cast<int64_t>(kMaxVerify) * (512 + 128) * 2 + 2 * 2 * 512 * 4;
+  // c819: the nvfp4 / host-KV form of the same scratch: [kMaxVerify][256] kv codes, [kMaxVerify][32] kv scales, [kMaxVerify][64] index codes, [kMaxVerify][4] index scales, then the same ratio-2 state floats
+  static constexpr int64_t kTreeSaveBytesFp4 = static_cast<int64_t>(kMaxVerify) * (256 + 32 + 64 + 4) + 2 * 2 * 512 * 4;
 
  private:
   Arena arena_, harena_;
   bool fp4_ = false, host_ = false;
   int64_t max_ctx_ = 0;
+  std::vector<int> ring_layers_, srcs_, src_ratio_;  // c809
 };
 
 // c542: the step profiler. With one set (Forward::set_profile), run_stage() and layer() drain the queue at every phase boundary and add the
@@ -489,7 +499,7 @@ class Forward {
   std::vector<uint32_t> tree_host_;          // the host source of tree_dev_ (lives until the call's wait)
   int64_t *tree_tasks_dev_ = nullptr;        // copy tasks (dst, src, words)
   int32_t *tree_streams_dev_ = nullptr;      // stream s = tasks [so[s], so[s + 1])
-  static constexpr int kTreeMaxTasks = 8192, kTreeMaxStreams = 2048;
+  static constexpr int kTreeMaxTasks = 16384, kTreeMaxStreams = 2048;
   std::vector<int64_t> tree_tasks_;          // host side (lives until the next call's wait, like c749_tasks_)
   std::vector<int32_t> tree_streams_;
   std::vector<int64_t> tree_acc_tasks_;      // rollback_tree's lists (separate: its upload is not waited on)

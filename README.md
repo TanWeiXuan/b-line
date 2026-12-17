@@ -417,6 +417,7 @@ Dense attention scales quadratically with context length by reading the entire K
 | **Qwen3.8-27B (Uncensored Baked)** | `qwen35` | 2 / 1 | [`Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked`](https://huggingface.co/Launch80/Swift-1.5-Qwen3.8-27B-Uncensored-Int4-baked) | `qwen38-27b-dflash2-int4-gptq` or `dflash2` *(DSpine requires bf16 head)* |
 | **Recursive Flint INT4** | `flint` | 2 / 1 | [`RecursiveSI/flint-int4`](https://huggingface.co/RecursiveSI/flint-int4) | `flint-dflash2` |
 | **Nanbeige4.3-33B** | `llama` | 2 / 1 | [`Nanbeige/Nanbeige4.3-33B-INT4`](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) | *None* |
+| **DeepSeek-V4.1-Flash-1214** *(compact quant, 4 x B70)* | `deepseek41` | 4 | our quant [`nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ`](https://huggingface.co/nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ) *(download it, then install from that folder)* + DeepSeek-AI's Engram files from [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (linked from your folder or downloaded for you) | DeepSeek's own DSpark (MTP) layers, in the engine's API |
 
 <details>
 <summary><b>🔍 Architectural Capabilities & Recommendations</b></summary>
@@ -426,6 +427,7 @@ Dense attention scales quadratically with context length by reading the entire K
 - **Qwen3.8-27B** *(Dense Gated DeltaNet hybrid)*: Dual drafters support (DSpine b16 for 1–8 streams + internal MTP layer kicking in at $\ge 9$ streams via `XEN_DRAFTER_MTP_FROM=9`). W4A8 prefill GEMM and page-selected sparse attention.
 - **Recursive Flint INT4** *(MoE, 256 experts top-6, sliding-window + full attention with sinks)*: High-throughput INT4 prefill, DFlash 2, full 262K context on a single card.
 - **Nanbeige4.3-33B** *(Dense Llama architecture)*: Multi-row prefill, prefix cache.
+- **DeepSeek-V4.1-Flash-1214** *(MoE, 256 routed experts per layer, mHC, Engram, compressed + indexed attention; DeepSeek-AI, MIT)*: our compact quant puts every expert in the cards of a 4 x Arc Pro B70 box (all 4 cards on one PCIe root complex, each working on every layer), DeepSeek's Engram tables (190 GiB) are read from RAM (about 206 GiB RAM in all); parallel tool calls through the OpenAI API and `/ui`. One request at a time, 8192-token context in this release; measured speeds, copied from our test logs, are in [docs/deepseek.md](docs/deepseek.md).
 
 > *Note on Weights & Licenses:* Checkpoints and drafters are licensed separately by their respective upstream creators. Refer to [docs/models.md](docs/models.md) for downloading instructions.
 
@@ -549,6 +551,7 @@ Xenithium serves as an immediate drop-in replacement for OpenAI API clients.
 | `/v1/chat/completions` | `POST` | Multi-turn chat, SSE streaming, reasoning output (`reasoning`), tool calling |
 | `/v1/completions` | `POST` | Raw text completions |
 | `/v1/responses` | `POST` | Stateless structured responses, instructions, and function execution |
+| `/v1/messages`, `/v1/messages/count_tokens` | `POST` | Anthropic Messages API (stateless): text, images, tool use, streaming, thinking blocks; `x-api-key` or Bearer key |
 | `/v1/models` | `GET` | List currently loaded active model |
 | `/health`, `/version`, `/metrics` | `GET` | Readiness check (`503` while startup prefix-cache pinning / warm-up runs, `200` once ready), build commit hash, real-time Level Zero metrics |
 

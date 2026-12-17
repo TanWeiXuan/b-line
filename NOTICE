@@ -85,3 +85,50 @@ Qwen3.8-Flash-Next. The model is Qwen's. The public W4A16 checkpoint the install
 model. Speculative decoding for it uses the DFlash 2 drafter by Inco AI (incoai/Qwen3.8-Flash-Next-DFlash2, Apache-2.0). Neither is
 shipped or re-hosted in this repository: the installer downloads them from Hugging Face to your disk and checks the files against
 pinned sha256 lists. B-Line's own int4 checkpoint (nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4) is a separate download.
+
+DeepSeek-V4.1-Flash port (src/arch/deepseek41, tools/ds41, docs/ds41, tests/host/ds41_*) - DeepSeek, MIT licence.
+The deepseek41 architecture module is our port on Xenithium (Niluthon, Apache-2.0) of the model definition and inference formulas in DeepSeek-V4.1-Flash
+reference code (model.py, kernel.py, engram.py, dsv41_encoding.py), written by hand from that code; the numerical ops are re-implemented, no file is copied. The
+DeepSeek weights and reference code are licensed MIT and carry the notice below, which must stay with any copy of this port that includes those formulas,
+converted weights or golden data derived from the reference. The top-k tie rule follows PyTorch (BSD-3-Clause) CPU topk semantics. Nothing here is endorsed by DeepSeek.
+
+    MIT License
+    
+    Copyright (c) 2023 DeepSeek
+    
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+    
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+    
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+ggml / llama.cpp (block formats and lookup grids of the compact DeepSeek quant: src/kernels/ds41/iq_tables.hpp, iqk_body.hpp) - MIT licence.
+The IQ1_XS, IQ2_XXS, IQ1_S and IQ1_M block layouts and the lookup grids in iq_tables.hpp are those of ggml / llama.cpp (Copyright (c) 2023-2026 The ggml authors; IQ1_XS as in the
+unsloth b12631 fork), used under the MIT licence below; the kernels around them are our own port on Xenithium.
+
+    MIT License
+
+    Copyright (c) 2023-2026 The ggml authors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software
+    without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+    persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies
+    or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+    WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Ideas credited, no code copied (DeepSeek quant and engine): Unsloth (importance-aware mixed-precision quantization); Project Maya, PR #1723 (no licence; the layout "all experts in the
+cards, Engram tables in RAM", sequential error feedback while fitting, lean IQ kernel shapes).
+

@@ -168,8 +168,8 @@ check("docs/connect.md documents OpenAI endpoint, key file, and model IDs",
       and "qwen4-35b-a3b" in connect)
 for tool in ("Codex CLI", "OpenCode", "Cline", "Continue", "Open WebUI", "Aider", "Claude Code", "Python"):
     check("docs/connect.md covers %s" % tool, tool in connect)
-check("docs/connect.md honestly notes Claude Code needs an Anthropic-to-OpenAI proxy",
-      "/v1/messages" in connect and "proxy" in connect.lower())
+check("docs/connect.md shows Claude Code on B-Line's own /v1/messages (the proxy only for 1.0.x)",
+      "/v1/messages" in connect and "ANTHROPIC_BASE_URL" in connect and "1.0.x" in connect and "proxy" in connect.lower())
 check("docs/connect.md keeps keys out of URLs and logs",
       "URLs" in connect and "logs" in connect and "Authorization: Bearer" in connect)
 

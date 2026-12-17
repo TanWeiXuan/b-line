@@ -18,6 +18,33 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## 1.1.0 (unreleased)
+
+DeepSeek-V4.1-Flash-1214 is built in: our compact quant on 4 Arc Pro B70 cards (every expert in VRAM, DeepSeek's Engram tables in RAM), installed with
+`scripts/bline-ctl.sh models install deepseek41-flash-1214-iq`, started with `XEN_MODEL_ENV=deepseek41-flash-1214-iq scripts/start-server.sh`, served through the same OpenAI API,
+`/ui` chat and agent as every other model, with parallel tool calls. See `docs/deepseek.md`. Nothing changes for the other models.
+
+- `src/arch/ds41`, `src/arch/deepseek41`, `src/kernels/ds41`, `tools/ds41_*`, `docs/ds41`: the DeepSeek-V4.1 engine tree (loader, 4-stage pipeline, CPU experts, Engram, indexer, fused hc, grouped MoE,
+  the compact IQ expert kernels behind `XEN_DS41_IQ_LIB`), brought over from the ds41 line; device code is default off or env-switched.
+- `tools/ds41_serve`: the engine process (`xenithium-ds41-1214-iq` for the compact quant, `xenithium-ds41-1214` for DeepSeek's own fp4 experts); CMake targets of the same names.
+- `RemoteGenEngine` (`src/core/remote_gen_engine.cpp`) + `Backend::make_engine`: B-Line's server fronts the engine process over loopback (`XEN_DS41_ENGINE`).
+- Tokenizer: loads DeepSeek's `tokenizer.json` (empty-Sequence normalizer, BOS / EOS / PAD in both vocab and added tokens, its own third Split pattern); ids equal the Hugging Face tokenizer's.
+- Chat format `dsv41`: control tokens only are spans of their own (as DeepSeek's `tokenize_prompt`); goldens from the 1214 encoder; parallel-call parser stress.
+- Installer and model menu: catalog entry `deepseek41-flash-1214-iq` (needs 4 cards on one PCIe root complex, 206 GiB RAM, about 328 GiB disk; said before anything is changed), `scripts/install-ds41.sh`,
+  `scripts/start-ds41.sh`. Our quant is placed from a local folder (`--quant-from`, after you download it from `nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ`) by `scripts/ds41-place.py`; DeepSeek's Engram files are linked from
+  your folder or fetched by sha256 from DeepSeek-AI's repository (never re-hosted). The launcher picks 4 cards on one root complex and refuses direct exchange across root
+  complexes (`XEN_DS41_P2P=host` by hand only). The preset carries the measured engine switch set (TP4 trunk, 4-way experts, peer exchange, lean memory, Q8 head, DSpark k=3).
+- `scripts/ds41-smoke.sh` / `ds41-smoke.py`: the installer's last step: starts engine + server, checks answers, streaming, a tool call, determinism and that drafting gives
+  exactly the plain tokens, then stops both. `scripts/ds41-release-doc.py`: the speed and settings tables of `docs/deepseek.md`, copied only from our test logs.
+- Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `src/server/messages.cpp`): stateless, over the chat path like
+  `/v1/responses`, so Anthropic-API coding tools (Claude Code, the `anthropic` SDKs) can use the served model with no proxy: text, images, tool use
+  (`tool_use` / `tool_result` blocks, `tool_choice` auto / any / tool / none), streaming events, thinking blocks (`thinking` enabled with a budget /
+  adaptive / disabled, `output_config.effort` mapped to the model's efforts). The key check also takes the `x-api-key` header. `max_tokens` past the
+  context room or the server's output cap is shortened to it (a stop at the context's end says `model_context_window_exceeded`); a prompt with no room
+  left is the API's "prompt is too long". Not served: prefill (a final assistant message), Anthropic-defined tools (web search, bash, text editor,
+  computer use), PDF documents, MCP connectors, message batches.
+- Host gates: 56 in 1.0.0, 81 now (the DeepSeek ones: tokenizer and chat prompt ids against the reference, parallel tool calls end to end, the bridge, the installer and launcher); what still has to run on cards is listed in `docs/deepseek-card-checks.md`.
+
 ## 1.0.0 (13 Dec 2026, Eastern)
 
 B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). B-Line 1.0.0 folds in the unreleased rc11

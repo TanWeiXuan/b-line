@@ -96,6 +96,16 @@ target_compile_definitions(xenithium-test-qwen4-host PRIVATE XENITHIUM_SOURCE_DI
 xenithium_test(qwen4-segments-host LIBS xenithium_model xenithium_serve xenithium_text)
 target_compile_definitions(xenithium-test-qwen4-segments-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
+# c220 (xen-ds41-m1): DeepSeek-V4.1-Flash arch module, host only: config / roles / tensor plan / byte layout / registry / validate on sparse
+# headers (set DS41_REAL_DIR for the real src-1017 headers), and the CPU reference ops vs tests/data/ds41/golden.txt (gen_golden.py)
+xenithium_test(ds41-config SOURCE host/ds41_config.cpp LIBS xenithium_model)
+target_compile_definitions(xenithium-test-ds41-config PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(ds41-ref SOURCE host/ds41_ref.cpp LIBS xenithium_model)
+target_compile_definitions(xenithium-test-ds41-ref PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# xen-ds41-m2-fixes: rope float32, torch top-k tie order, Engram int64 guard, vs real torch output (tests/data/ds41/gen_torch_golden.py)
+xenithium_test(ds41-fixes SOURCE host/ds41_fixes.cpp LIBS xenithium_model)
+target_compile_definitions(xenithium-test-ds41-fixes PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
 # ---- gpu ---------------------------------------------------------------------------------------------------------------
 xenithium_test(l0 GPU TIMEOUT 120 LIBS xenithium_rt)
 xenithium_test(kernels GPU LIBS xenithium_kernels)
@@ -129,3 +139,137 @@ target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="$
 xenithium_test(vision-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text)  # the 27B's M-RoPE (decode == prefill after images, snapshots)
 target_compile_definitions(xenithium-test-vision-model PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(autoround GPU LIBS xenithium_quant_gpu xenithium_quant)
+
+# c220 m2-loader: the ds41 loader (converted format -> buffers, host dequant, sha256): hand-built matrices, a synthetic directory with every refusal,
+# and (when the converted layers 0 / 2 + head are on this machine, DS41_LOADER_DIRS) the real data against tests/data/ds41/loader_golden.tsv
+xenithium_test(ds41-loader SOURCE host/ds41_loader.cpp TIMEOUT 900 LIBS xenithium_model)
+target_compile_definitions(xenithium-test-ds41-loader PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# c220 m3-runtime: the ds41 kernels' host emulation tests, now built here (they were standalone scripts, src/arch/ds41/*_check.sh / attn_build.sh):
+# hc / router / moe run the kernels' portable bodies against the M1 host refs, attn runs the attention CPU path against the refs. Host only.
+foreach(t hc router moe attn)
+  xenithium_test(ds41-${t} SOURCE ../src/arch/ds41/${t}_test.cpp LIBS xenithium_model)
+  target_include_directories(xenithium-test-ds41-${t} PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src)
+  target_compile_options(xenithium-test-ds41-${t} PRIVATE -ffp-contract=off -Wno-overriding-option)
+endforeach()
+# M4 attn-slm: the 64-key core tile re-tiled to two 32-key sub-tiles (SLM 84 -> 52 KiB), bitwise against the old phases (host only)
+xenithium_test(ds41-attn-slm-bits SOURCE ds41_attn_slm_bits.cpp)
+target_include_directories(xenithium-test-ds41-attn-slm-bits PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(xenithium-test-ds41-attn-slm-bits PRIVATE -ffp-contract=off -Wno-overriding-option)
+# the ds41 runtime: VRAM plan, allocator helpers, expert re-pack into the kernels' tile layout, upload of the converted layers on HostAllocator under a byte budget
+xenithium_test(ds41-runtime SOURCE ../src/arch/ds41/runtime_test.cpp TIMEOUT 900 LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-runtime PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_compile_definitions(xenithium-test-ds41-runtime PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# c220 m7: the 3-stage x 2-card pipeline (expert pool + hot cache, stage hand-off, KV per stage, --plan numbers) and its host emulation of a 6-layer model vs the single-stage path, bit for bit
+xenithium_test(ds41-pipeline SOURCE ../src/arch/ds41/pipeline_test.cpp TIMEOUT 900 LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-pipeline PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_compile_options(xenithium-test-ds41-pipeline PRIVATE -ffp-contract=off -Wno-overriding-option)
+target_compile_definitions(xenithium-test-ds41-pipeline PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# c220 m5 id-range: the global range of every ds41 launch for the design shapes (1M contexts, 8 slots, 64K-row chunks) against INT_MAX
+# (icpx's default -fsycl-id-queries-range=int) and the Level Zero group limit; the sources and build flags match the model. Host only.
+xenithium_test(ds41-head-q8-layout SOURCE host/ds41_head_q8_layout.cpp LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-head-q8-layout PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
+# c793 XEN_DS41_PF_SKIP: the prompt-chunk layer skipping never leaves a read row depending on an uncomputed one (host only).
+xenithium_test(ds41-pf-skip SOURCE host/ds41_pf_skip.cpp)
+target_include_directories(xenithium-test-ds41-pf-skip PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+xenithium_test(ds41-launch-sizes SOURCE host/ds41_launch_sizes.cpp LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-launch-sizes PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
+target_compile_definitions(xenithium-test-ds41-launch-sizes PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# c220 m7 attn: contraction guard. icpx turned -ffp-contract=off back on through -fp-model=precise (device code then used the hardware mad in the attention
+# phases); src/arch/ds41/attn_fp.hpp pins it off with a pragma. Built with the effective device flag (-ffp-contract=on); compares the phase functions bit by bit
+# with a volatile-product reference. tests/ds41_attn_contract_build.sh also builds the canary (contraction on) that must differ. Host only.
+xenithium_test(ds41-attn-contract SOURCE ds41_attn_contract.cpp)
+target_include_directories(xenithium-test-ds41-attn-contract PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(xenithium-test-ds41-attn-contract PRIVATE -ffp-contract=on -fno-fast-math -march=native -Wno-overriding-option)
+
+# c220 m7 comp-proj: the compressor projections stay fp32 for ratio > 1 (device GEMM order vs exact; policy). Host only.
+xenithium_test(ds41-comp-proj SOURCE ds41_comp_proj.cpp)
+target_include_directories(xenithium-test-ds41-comp-proj PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(xenithium-test-ds41-comp-proj PRIVATE -ffp-contract=off -Wno-overriding-option)
+
+# =====================================================================================================================
+# job 45-ds41-host-layers / sub-7 — ctest integration for the ds41 gates. Registers the m8-local gates (sub-3 engram,
+# sub-4 candidate indexer, sub-5 mtp, sub-6 chunked prefill) from the sources that are in the tree, and puts the
+# `ds41` label on every ds41 gate beside the host/gpu label xenithium_test() gives it: `ctest -L ds41` and
+# `ctest -R ds41` then select the same set, and scripts/test.sh still runs -L host and -L gpu exactly as before.
+# New gates belong ABOVE this include; xenithium_test() labels them wherever they are.
+include(${CMAKE_CURRENT_SOURCE_DIR}/ds41_ctest.cmake)
+
+# c360 ds41-ready: DeepSeek-V4.1 chat format (template + DSML parser) against DeepSeek's own encoder (tests/data/ds41/gen_chat_golden.py), and the Engram flow
+# compact IQ experts: dequantisation / row dots vs the ggml library (vectors made on the fly, SKIPs without the library) and the expert upload gate (synthetic files)
+xenithium_test(ds41-iq-host SOURCE ds41_iq_host_test.cpp)
+# c694: decode step graph host rules (env switch, width buckets, dynamic group math)
+xenithium_test(ds41-step-graph SOURCE ds41_step_graph_test.cpp)
+target_include_directories(xenithium-test-ds41-step-graph PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(xenithium-test-ds41-iq-host PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels)
+target_compile_options(xenithium-test-ds41-iq-host PRIVATE -ffp-contract=off -fno-fast-math)
+target_compile_definitions(xenithium-test-ds41-iq-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(ds41-iq-experts SOURCE ds41_iq_experts_test.cpp LIBS xenithium_model)
+# c686 EP4: the host half of the all-cards MoE runner (tools/ds41_m3/ep4_runner.hpp): slice geometry, the peer-exchange rule, and bit identity of
+# the IQ row slices + host exchange gathers against a one-card reference (the engine's portable IQ row dot). No SYCL.
+xenithium_test(ds41-ep4 SOURCE ds41_ep4_test.cpp)
+target_include_directories(xenithium-test-ds41-ep4 PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools/ds41_m3)
+target_compile_options(xenithium-test-ds41-ep4 PRIVATE -ffp-contract=off -fno-fast-math)
+# c706 EP4 device-side exchange: the flag protocol and the daemon of tools/ds41_m3/ep4_devx.hpp against simulated cards (no SYCL).
+xenithium_test(ds41-ep4-devx SOURCE ds41_ep4_devx_test.cpp)
+target_include_directories(xenithium-test-ds41-ep4-devx PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools/ds41_m3)
+# c693 TP4 dense trunk: host slice geometry, transport/topology rule, row-sliced GEMV/router/shared/hc bit identity. No SYCL.
+xenithium_test(ds41-tp4 SOURCE ds41_tp4_test.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-ds41-tp4 PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium-test-ds41-tp4 PRIVATE -ffp-contract=off -fno-fast-math)
+# c721: host model of the peer collectives' flag + double-buffer protocol (threads, no SYCL), and the 4-way rank rule
+xenithium_test(ds41-c726-mailbox SOURCE ds41_c726_mailbox_test.cpp)
+target_include_directories(xenithium-test-ds41-c726-mailbox PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium-test-ds41-c726-mailbox PRIVATE -ffp-contract=off -fno-fast-math)
+# c765: no multi-item ESIMD kernel under src/arch/ds41 or tools/ds41_serve launched over a plain sycl::range (DPC++ range rounding broke the exchange kernels). Reads the sources; no SYCL.
+xenithium_test(ds41-c765-no-rounded-esimd SOURCE ds41_c765_no_rounded_esimd_test.cpp)
+xenithium_test(ds41-tp4-peer-model SOURCE ds41_tp4_peer_model_test.cpp)
+target_include_directories(xenithium-test-ds41-tp4-peer-model PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(xenithium-test-ds41-iq-experts PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(xenithium-test-ds41-iq-experts PRIVATE -ffp-contract=off)
+# the bridge to the DeepSeek engine process (tools/ds41_serve): requests, streaming, cancel, errors over a fake engine on loopback
+xenithium_test(remote-gen-engine TIMEOUT 120 LIBS xenithium_model Threads::Threads)
+# the deepseek41 serving adapter: option refusals, --plan numbers, and (c681) the bridge backend behind XEN_DS41_ENGINE
+xenithium_test(ds41-serve-skeleton SOURCE ds41_serve_skeleton.cpp LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-serve-skeleton PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+target_compile_definitions(xenithium-test-ds41-serve-skeleton PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# DeepSeek through B-Line's server, host only: real tokenizer + dsv41 chat format + RemoteGenEngine + a fake engine process (SKIPs without the 1214 tokenizer.json)
+xenithium_test(ds41-bridge-e2e SOURCE test_ds41_bridge_e2e.cpp TIMEOUT 300 LIBS xenithium_serve xenithium_model Threads::Threads)
+target_compile_definitions(xenithium-test-ds41-bridge-e2e PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# the DeepSeek engine process's pure-host core (request parsing, sampling, stop rules, report shapes; tools/ds41_serve)
+xenithium_test(ds41-serve-core SOURCE ../tools/ds41_serve/ds41_1214_selftest.cpp)
+target_include_directories(xenithium-test-ds41-serve-core PRIVATE ${PROJECT_SOURCE_DIR}/tools/ds41_serve)
+# c762: the DSML call constraint (tool_choice required / named for DeepSeek) on the real 1214 tokenizer (SKIPs without it)
+# c792: end-of-reply ids of a model folder (the DeepSeek-1214 replies-run-to-length blocker), real 1214 tokenizer (SKIPs without it)
+xenithium_test(eos-resolve SOURCE test_eos_resolve.cpp LIBS xenithium_text)
+xenithium_test(graph-policy SOURCE test_graph_policy.cpp)
+xenithium_test(dsml-constraint SOURCE test_dsml_constraint.cpp TIMEOUT 300 LIBS xenithium_text)
+# c762: the DeepSeek engine process's constrained pick (tools/ds41_serve/ds41_constrain.hpp), host only
+xenithium_test(ds41-constrain-pick SOURCE test_ds41_constrain_pick.cpp LIBS xenithium_util)
+xenithium_test(ds41-chat-dsv41 SOURCE test_chat_dsv41.cpp LIBS xenithium_text)
+target_compile_definitions(xenithium-test-ds41-chat-dsv41 PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+# c733 / c738: one-card identity gate + microbenchmark of the decode attention kernels (bf16 pool only in this tree) (GPU label)
+xenithium_test(ds41-attn-dec-bench GPU SOURCE ds41_attn_dec_bench.cpp LIBS xenithium_ds41)
+target_compile_options(xenithium-test-ds41-attn-dec-bench PRIVATE -ffp-contract=off -fno-fast-math)
+# c749: rollback plan (ring + compressor restore), spec_decode / spec_accept arithmetic + stop handling, greedy-pick merge tie rule. No SYCL.
+xenithium_test(ds41-spec-host SOURCE ds41_spec_host.cpp)
+target_include_directories(xenithium-test-ds41-spec-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
+# c764: the step bridge (B-Line BatchEngine -> RemoteStepModel -> /v1/sm/* -> StepServer) over a toy engine, loopback only
+xenithium_test(ds41-step-bridge-host SOURCE ds41_step_bridge_host.cpp)
+xenithium_test(ds41-gumbel-host SOURCE ds41_gumbel_host.cpp)  # c810: the cards' Gumbel-max pick keeps the target's distribution under chains / trees
+target_include_directories(xenithium-test-ds41-gumbel-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
+xenithium_test(hybrid-engine-host SOURCE hybrid_engine_host.cpp)  # c810: HybridEngine routing
+xenithium_test(ds41-tree-host SOURCE ds41_tree_host.cpp)  # c774: draft trees (layout, walk, best-first, trunk bookkeeping sim, Engram path ids, spec loop)
+target_include_directories(xenithium-test-ds41-tree-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
+# c749: fused rollback kernel vs plain copies, real row sizes, one card
+xenithium_test(ds41-rollback-card GPU TIMEOUT 300 SOURCE ds41_rollback_card.cpp)
+target_include_directories(xenithium-test-ds41-rollback-card PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+# c749: head pick kernel vs the host argmax rule, one card
+xenithium_test(ds41-headpick-card GPU TIMEOUT 300 SOURCE ds41_headpick_card.cpp)
+target_include_directories(xenithium-test-ds41-headpick-card PRIVATE ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+# c754: one-card accuracy gate + timing of the DPAS split-K MLA decode attention (attn_core_mla) vs attn_core_dec (GPU label)
+xenithium_test(ds41-attn-mla-bench GPU SOURCE ds41_attn_mla_bench.cpp LIBS xenithium_ds41)
+target_compile_options(xenithium-test-ds41-attn-mla-bench PRIVATE -ffp-contract=off -fno-fast-math)

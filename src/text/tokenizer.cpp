@@ -5,6 +5,7 @@
 #include "xenithium/text/tokenizer.hpp"
 
 #include <algorithm>
+#include <set>
 #include <array>
 #include <cstdio>
 #include <fstream>
@@ -269,13 +270,64 @@ size_t match_flint(const char32_t *c, size_t hi, size_t i) {
   return k - 1;
 }
 
-// Piece ends of the Flint pre-tokenizer over c[0, n), in order.
-void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends) {
+// ---- DeepSeek-V4.1's pre-tokenizer: the same three Splits as Flint's, but its third pattern is (c681, from the checkpoint's tokenizer.json)
+//   [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ' ?[\p{P}\p{S}]+[\r\n]*' | \s*[\r\n]+ | \s+(?!\S) | \s+
+// tokenizer.json stores the CR / LF of the class and of the newline runs as real characters (JSON \r \n); the second spelling is the escaped text, as Flint's file has it
+constexpr std::string_view kDsv41Words =
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kDsv41WordsEscaped =
+    R"([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+// End of kDsv41Words' match at c[i] inside the piece [i, hi), or 0 when nothing matches there (alternatives in order, leftmost-first).
+size_t match_dsv41(const char32_t *c, size_t hi, size_t i) {
+  auto ascii_punct = [](char32_t x) { return (x >= 33 && x <= 47) || (x >= 58 && x <= 64) || (x >= 91 && x <= 96) || (x >= 123 && x <= 126); };
+  auto ascii_alpha = [](char32_t x) { return (x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z'); };
+  auto lm = [&](size_t k) { return k < hi && (uni::is_letter(c[k]) || uni::is_mark(c[k])); };
+  const char32_t x = c[i];
+  // [ASCII punctuation][A-Za-z]+
+  if (ascii_punct(x) && i + 1 < hi && ascii_alpha(c[i + 1])) {
+    size_t e = i + 1;
+    while (e < hi && ascii_alpha(c[e])) ++e;
+    return e;
+  }
+  // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+: the optional lead first, then without it
+  if (!is_nl(x) && !uni::is_letter(x) && !uni::is_punct_symbol(x) && lm(i + 1)) {
+    size_t e = i + 1;
+    while (lm(e)) ++e;
+    return e;
+  }
+  if (lm(i)) {
+    size_t e = i;
+    while (lm(e)) ++e;
+    return e;
+  }
+  // ' ?[\p{P}\p{S}]+[\r\n]*'
+  {
+    size_t j = hi + 1;
+    if (x == U' ' && i + 1 < hi && uni::is_punct_symbol(c[i + 1])) j = i + 1;
+    else if (uni::is_punct_symbol(x)) j = i;
+    if (j <= hi) {
+      while (j < hi && uni::is_punct_symbol(c[j])) ++j;
+      while (j < hi && is_nl(c[j])) ++j;
+      return j;
+    }
+  }
+  if (!uni::is_space(x)) return 0;
+  size_t k = i;
+  while (k < hi && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == hi || k - 1 == i) return k;
+  return k - 1;
+}
+
+// Piece ends of the Flint / DeepSeek-V4.1 pre-tokenizer (digits, CJK runs, words: `match` is the third Split) over c[0, n), in order.
+void flint_pieces(const char32_t *c, size_t n, std::vector<size_t> &ends, size_t (*match)(const char32_t *, size_t, size_t) = match_flint) {
   // Split 3 over one piece [lo, hi): matches, and the gaps between them as pieces of their own.
   auto words = [&](size_t lo, size_t hi) {
     size_t gap = lo;
     for (size_t i = lo; i < hi;) {
-      const size_t e = match_flint(c, hi, i);
+      const size_t e = match(c, hi, i);
       if (!e) {
         ++i;
         continue;
@@ -383,6 +435,7 @@ struct Tokenizer::Impl {
   bool split_marks = false;  // the pre-tokenizer is kSplitPatternLM
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
+  bool dsv41 = false;  // ... or DeepSeek-V4.1's (same, with match_dsv41 as its third Split)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
   // becomes its UTF-8 bytes' <0xXX> tokens; decoding maps U+2581 back to ' ', joins each run of byte tokens (a run that is
@@ -444,7 +497,8 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   if (trunc && !trunc->is_null()) return fail("truncation is not supported");
   // normalizer: NFC or none
   const json::Value *norm = root.get("normalizer");
-  if (!norm || norm->is_null()) nfc = false;
+  const json::Value *norms = norm && is_type(norm, "Sequence") ? norm->get_array("normalizers") : nullptr;
+  if (!norm || norm->is_null() || (norms && norms->arr.empty())) nfc = false;  // none; DeepSeek-V4.1's is an empty Sequence (c681)
   else if (!is_type(norm, "NFC")) return fail("normalizer: only NFC is supported");
   // pre_tokenizer: Metaspace (SentencePiece-style) or Sequence[Split(<the pattern>, Isolated), ByteLevel(no prefix space,
   // no regex)]
@@ -460,8 +514,9 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   };
   if (seq->arr.size() == 4) {  // Flint: digits, CJK runs, cased words, then ByteLevel
     const std::string *r0 = split_rx(seq->arr[0]), *r1 = split_rx(seq->arr[1]), *r2 = split_rx(seq->arr[2]);
-    if (!r0 || !r1 || !r2 || *r0 != kFlintDigits || *r1 != kFlintCjk || *r2 != kFlintWords) return fail("pre_tokenizer: split pattern sequence not implemented");
+    if (!r0 || !r1 || !r2 || *r0 != kFlintDigits || *r1 != kFlintCjk || (*r2 != kFlintWords && *r2 != kDsv41Words && *r2 != kDsv41WordsEscaped)) return fail("pre_tokenizer: split pattern sequence not implemented");
     flint = true;
+    dsv41 = *r2 == kDsv41Words || *r2 == kDsv41WordsEscaped;
   }
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
@@ -507,12 +562,24 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   by_bytes.reserve(vocab->obj.size() * 2);
   std::vector<std::pair<int32_t, std::string>> entries;
   entries.reserve(vocab->obj.size());
+  // DeepSeek's tokenizer.json lists its first three special tokens (BOS, EOS, PAD) in the vocab as well as in added_tokens; their text is not byte-level
+  // (c681), so such an entry is the added token's, loaded below, and only its id counts here
+  std::set<std::string_view> added_text;
+  if (const json::Value *at0 = root.get_array("added_tokens"))
+    for (const json::Value &t : at0->arr)
+      if (const std::string *c = t.get_string("content")) added_text.insert(*c);
   for (const json::Member &m : vocab->obj) {
     if (!m.second.is_int()) return fail("vocab: non-integer id");
     long long id = std::stoll(m.second.str);
     if (id < 0 || id > (1 << 30)) return fail("vocab: id out of range");
     std::string b;
-    if (!blv.unmap(m.first, b)) return fail("vocab: entry outside the byte-level alphabet: " + m.first);
+    if (!blv.unmap(m.first, b)) {
+      if (added_text.count(m.first)) {
+        n_ids = std::max(n_ids, static_cast<int32_t>(id) + 1);
+        continue;
+      }
+      return fail("vocab: entry outside the byte-level alphabet: " + m.first);
+    }
     if (!by_bytes.emplace(b, static_cast<int32_t>(id)).second) return fail("vocab: duplicate entry");
     n_ids = std::max(n_ids, static_cast<int32_t>(id) + 1);
     entries.emplace_back(static_cast<int32_t>(id), std::move(b));
@@ -834,7 +901,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
   std::string piece;
   if (flint) {
     std::vector<size_t> ends;
-    flint_pieces(cps.data(), cps.size(), ends);
+    flint_pieces(cps.data(), cps.size(), ends, dsv41 ? match_dsv41 : match_flint);
     size_t i = 0;
     for (size_t j : ends) {
       if (ascii) {
@@ -1092,7 +1159,10 @@ bool StopMatcher::feed(std::string_view piece, std::string &out) {
   // The earliest match wins (every stop string is searched; with streaming that is the one that
   // completes first, except when two complete within one piece).
   size_t best = std::string::npos;
-  for (const std::string &s : stops_) best = std::min(best, held_.find(s));
+  for (const std::string &s : stops_) {
+    const size_t at = held_.find(s);
+    if (at < best) best = at, matched_ = s;
+  }
   if (best != std::string::npos) {
     out.append(held_, 0, best);
     held_.clear();
@@ -1118,6 +1188,60 @@ bool StopMatcher::feed(std::string_view piece, std::string &out) {
 void StopMatcher::flush(std::string &out) {
   if (!stopped_) out.append(held_);
   held_.clear();
+}
+
+namespace {
+bool read_whole(const std::string &path, std::string &out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  std::stringstream ss;
+  ss << f.rdbuf();
+  out = ss.str();
+  return true;
+}
+}  // namespace
+
+std::vector<int32_t> resolve_eos_ids(const std::string &dir, const Tokenizer &tok, std::string *source) {
+  std::vector<int32_t> out;
+  auto add = [&](int32_t id) {
+    if (id >= 0 && std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+  };
+  std::string text;
+  if (read_whole(dir + "/generation_config.json", text)) {
+    json::Value g;
+    if (json::parse(text, g) && g.is_object())
+      if (const json::Value *e = g.get("eos_token_id")) {
+        if (e->is_int()) add(static_cast<int32_t>(e->num));
+        else if (e->is_array())
+          for (const auto &x : e->arr)
+            if (x.is_int()) add(static_cast<int32_t>(x.num));
+      }
+    if (!out.empty()) {
+      if (source) *source = "generation_config.json";
+      return out;
+    }
+  }
+  if (read_whole(dir + "/tokenizer_config.json", text)) {
+    json::Value c;
+    if (json::parse(text, c) && c.is_object())
+      if (const json::Value *e = c.get("eos_token")) {
+        if (e->is_string()) add(tok.token_id(e->str));
+        else if (e->is_object())
+          if (const std::string *n = e->get_string("content")) add(tok.token_id(*n));
+      }
+    if (!out.empty()) {
+      if (source) *source = "tokenizer_config.json eos_token";
+      return out;
+    }
+  }
+  for (const char *t : {"<|im_end|>", "<|endoftext|>", "<｜end▁of▁sentence｜>"})
+    if (const int32_t id = tok.token_id(t); id >= 0) {
+      add(id);
+      if (source) *source = "tokenizer token names";
+    }
+  if (!out.empty()) return out;
+  if (source) *source = "none";
+  return out;
 }
 
 }  // namespace xenithium:text

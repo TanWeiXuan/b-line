@@ -1,0 +1,6 @@
+ds41 loader (src/arch/ds41, include/xenithium/arch/ds41, tests/host/ds41_loader.cpp)
+
+This is our port of DeepSeek-V4.1-Flash on Xenithium. Xenithium is Niluthon's engine (Apache-2.0); this code is Apache-2.0 too.
+The DeepSeek-V4.1 weights, checkpoint format and the number-format conventions it uses (fp8 e4m3 / e8m0 block scales, mxfp4 / e2m1
+nibble order) are DeepSeek's, released under the MIT licence (Copyright (c) DeepSeek).
+No code was copied from Larry-DS, xe-serve or any other third-party engine. SHA-256 is written from FIPS 180-4.

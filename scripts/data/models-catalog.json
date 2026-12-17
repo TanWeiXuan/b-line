@@ -420,6 +420,63 @@
         {"file": "README.md", "text": "full 262K context on a single card"},
         {"file": "README.md", "text": "~6.5 GiB (Qwen 27B), ~8.8 GiB (Nanbeige), ~10.5 GiB (Flint)"}
       ]
+    },
+    {
+      "id": "deepseek41-flash-1214-iq",
+      "name": "DeepSeek-V4.1-Flash-1214 (4 x B70, compact quant)",
+      "family": "DeepSeek-V4.1-Flash",
+      "variant": "1214, our compact quant (experts 1.5 bit, every expert in VRAM), every card on every layer, DSpark drafter; DeepSeek's own Engram tables in RAM",
+      "tier": "bline",
+      "arch": "deepseek41",
+      "preset": "deepseek41-flash-1214-iq",
+      "local_dir_name": "deepseek41-flash-1214-iq",
+      "repo": "nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ",
+      "drafter_repo": null,
+      "drafter_local_name": "deepseek41-flash-1214-mtp",
+      "manifest": "deepseek41-flash-1214-iq.sha256",
+      "download_gib": 190,
+      "download_gib_approx": true,
+      "disk_need_gib": 328,
+      "cards_supported": [
+        4
+      ],
+      "cards_recommended": 4,
+      "multi_copy_supported": false,
+      "min_vram_per_card_gib": 32,
+      "min_vram_per_card_gib_by_tp": {
+        "4": 32
+      },
+      "ram_gib_by_tp": {
+        "4": 206
+      },
+      "measured": false,
+      "measured_speeds": {
+        "note": "Needs exactly 4 cards on one PCIe root complex (the installer and the launcher check it and refuse direct exchange across root complexes), about 206 GiB of RAM and about 328 GiB of disk. Download our quant first (hf download nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ), then scripts/install-ds41.sh --quant-from DIR. 8 users at once, up to 1,048,576 tokens each (KV cache nvfp4 plus pinned host RAM: plan on 230 GiB of RAM or more for 8 full 1M contexts). Speeds: docs/deepseek.md (generated from our test logs).",
+        "source": "docs/deepseek.md (block ds41:speed) and docs/ds41/measured.json"
+      },
+      "size_source": "~190 GiB to download: only DeepSeek's two Engram shards (2 x 95 GiB, DeepSeek-AI's own repository, revision-pinned, scripts/data/deepseek41-flash-1214-engram.sha256), and none when you have them (--engram-from). Our quant (about 113 GiB with DeepSeek's MTP layers) is NOT downloaded by the installer: get it with hf download, then scripts/install-ds41.sh --quant-from DIR; its size is measured on the uploaded files; the ~190 GiB Engram download is a rounded ESTIMATE of the two shards. The engine folder made from it adds about 10 GiB (9.5 measured). Disk 328 GiB = quant + engine folder + Engram + 15 GiB of room, when all sit on one disk.",
+      "ram_source": "scripts/start-ds41.sh and models/presets/deepseek41-flash-1214-iq.env (XEN_DS41_RAM_GIB=206): the Engram tables, 190 GiB (2 x 95 GiB, docs/ds41/FIT.md), are read in place and kept in RAM by the page cache, plus 16 GiB for the engine's own working set. The 16 GiB is an assumption until a card check measures it. A low-RAM mode (Engram on NVMe) is not in this release.",
+      "vram_source": "Four cards of 32 GB (Arc Pro B70 / B65) on one PCIe root complex: every card holds a quarter of every layer (TP4 trunk + 4-way experts) and the engine plans 31.2 GiB per card (XEN_DS41_CARD_GIB) for the quant, the cache and the work space; a 24 GB or smaller card cannot hold it.",
+      "license_note": "DeepSeek-V4.1-Flash-1214 is DeepSeek-AI's (MIT). The compact quant files are a derivative of DeepSeek-AI's MIT weights and are MIT too (their notice kept); B-Line's code is Apache-2.0; the Engram shards are DeepSeek-AI's own files, placed from your folder or downloaded from their repository onto your disk, never re-hosted by us. Credit: DeepSeek-AI; B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0); ideas credited in docs/deepseek.md.",
+      "install_mode": "ds41_iq",
+      "install_args": [],
+      "install_cmd": "scripts/bline-ctl.sh models install deepseek41-flash-1214-iq",
+      "launch_cmd": "XEN_MODEL_ENV=deepseek41-flash-1214-iq scripts/start-server.sh",
+      "note": "Needs exactly 4 cards (pipeline of 4 stages), about 206 GiB of RAM and about 300 GiB of disk. One request runs at a time through the pipeline; the others wait. Context 2047 tokens and a 2048-token prompt in this release (what the engine proves today). The repository name above is a placeholder until the quant is published.",
+      "verbatim_cites": [
+        {
+          "file": "models/presets/deepseek41-flash-1214-iq.env",
+          "text": "XEN_MODEL=$HOME/models/deepseek41-flash-1214-iq"
+        },
+        {
+          "file": "models/presets/deepseek41-flash-1214-iq.env",
+          "text": "XEN_DS41_RAM_GIB=206"
+        },
+        {
+          "file": "models/presets/deepseek41-flash-1214-iq.env",
+          "text": "XEN_CONTEXT=1048576"
+        }
+      ]
     }
   ]
 }

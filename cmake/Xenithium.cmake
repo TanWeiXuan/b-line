@@ -66,7 +66,13 @@ function(xenithium_test name)
   target_link_libraries(${target} PRIVATE ${T_LIBS})
   # from the repository root, as scripts/test.sh always ran them (tests read tests/data/... relative to it)
   add_test(NAME ${name} COMMAND ${target} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  set_tests_properties(${name} PROPERTIES LABELS ${label} TIMEOUT ${T_TIMEOUT})
+  # job 45 sub-7: the DeepSeek-V4.1-Flash gates also carry `ds41`, next to their host/gpu label, so
+  # `ctest -L ds41` selects the family. Appended, never replaced: scripts/test.sh still gates on -L host / -L gpu.
+  set(labels ${label})
+  if(name MATCHES "^ds41")
+    list(APPEND labels ds41)
+  endif()
+  set_tests_properties(${name} PROPERTIES LABELS "${labels}" TIMEOUT ${T_TIMEOUT})
 endfunction()
 
 # Per-arch source lists (src/arch/<id>/sources.cmake): xenithium_arch_sources(HOST ... DEVICE ... SERVE ...).

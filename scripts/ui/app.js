@@ -836,7 +836,7 @@
   function groupOf(entry) {
     var mode = entry && entry.install_mode;
     if (mode === "upstream_download") { return "xenithium"; }
-    if (mode === "bline_install_sh") { return "bline"; }
+    if (mode === "bline_install_sh" || mode === "ds41_iq") { return "bline"; }
     return (entry && entry.tier) === "bline" ? "bline" : "xenithium";
   }
   function passFilter(entry) {

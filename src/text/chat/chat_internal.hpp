@@ -95,6 +95,8 @@ bool render_template_flint(const std::vector<Message> &msgs, const std::vector<V
 // Qwen4 (template_qwen4.cpp): msgs normalised with the developer role kept (the template renders it as system).
 bool render_template_qwen4(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out,
                            std::string &err);
+// DeepSeek-V4.1 (template_dsv41.cpp): text only. The tools of a request are rendered into the system turn; tool_choice "none" is handled by the caller (no tools).
+bool render_template_dsv41(const std::vector<Message> &msgs, const std::vector<Value> *tools, const text::ChatOptions &opt, std::string &out, std::string &err);
 const Value *qwen4_effort_alias(const Value *effort, Value &store);
 // The alias above, then enable_thinking=false wins: any other effort becomes off.
 const Value *qwen4_effort_for(const text::ChatOptions &opt, Value &store);
@@ -209,5 +211,8 @@ bool find_json_name(std::string_view s, std::string &name);
 std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false);
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
+
+// DeepSeek-V4.1 reasoning + DSML tool calls (parser_dsv41.cpp). raw_content: tool_choice "none" (calls dropped, nothing returned).
+std::unique_ptr<text::OutputParser> make_dsv41_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false);
 
 }  // namespace xenithium:text:chat:detail

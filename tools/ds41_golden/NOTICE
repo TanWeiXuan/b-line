@@ -1,0 +1,11 @@
+ds41_golden: golden-tensor generator for the DeepSeek-V4.1-Flash port on Xenithium.
+
+Xenithium is Niluthon's engine (Apache-2.0). This directory is part of OUR port on top of it; the
+Xenithium licence and credit are in the repository root (LICENSE, NOTICE).
+
+vendor/deepseek_ref/{model.py, engram.py, dsv41_encoding.py} are DeepSeek's reference inference code for
+DeepSeek-V4.1-Flash, unmodified, MIT licence, Copyright (c) 2023 DeepSeek (see vendor/deepseek_ref/LICENSE-DeepSeek).
+The model weights read by this tool are DeepSeek's (MIT) and are never copied into the repository.
+
+shim/*.py are written by us. shim/kernel.py re-implements the behaviour of DeepSeek's tilelang kernels in plain
+PyTorch for CPU. Nothing in this directory is copied from Larry-DS / Strata or xe-serve.

@@ -135,12 +135,20 @@ class StopMatcher {
   bool feed(std::string_view piece, std::string &out);
   void flush(std::string &out);  // the held-back tail (no match came)
   bool stopped() const { return stopped_; }
+  // The stop string that matched (empty until one did): the first listed of those found at the earliest position.
+  const std::string &matched() const { return matched_; }
 
  private:
   std::vector<std::string> stops_;
   std::string held_;
+  std::string matched_;
   bool stopped_ = false;
   size_t max_len_ = 0;
 };
+
+// c792: the ids that end a reply, for a model folder. Order: generation_config.json eos_token_id (int or list), else tokenizer_config.json
+// eos_token (string or {"content"}), else the first of <|im_end|>, <|endoftext|>, <｜end▁of▁sentence｜> the tokenizer has. A folder with none of
+// these used to give an EMPTY set and the model ran on to max_tokens (DeepSeek-1214 release blocker, c769 S2b). `source` (optional) says which rule hit.
+std::vector<int32_t> resolve_eos_ids(const std::string &model_dir, const Tokenizer &tok, std::string *source = nullptr);
 
 }  // namespace xenithium:text

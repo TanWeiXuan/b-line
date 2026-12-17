@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "xenithium/arch/ds41/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #include "xenithium/arch/qwen38/serve.hpp"
 #include "xenithium/serve/backend.hpp"
@@ -13,6 +14,7 @@ const std::vector<BackendEntry> &backend_registry() {
   static const std::vector<BackendEntry> entries = {
       arch::qwen38::serve_entry(),
       arch::qwen35::serve_entry(),  // also the llama and flint archs
+      arch::ds41::serve_entry(),    // c360: deepseek41, a skeleton: --plan and the option checks work, open() lists what is missing
   };
   return entries;
 }

@@ -40,6 +40,9 @@ class ConstraintSpec {
  public:
   virtual ~ConstraintSpec() = default;
   virtual std::unique_ptr<TokenConstraint> start() const = 0;
+  // c762: how an engine in another process compiles the same constraint (JSON text: the grammar's source, start_after, the
+  // vocabulary's size / EOS ids / fingerprint; text::WireConstraints reads it). Empty = this spec cannot leave the process.
+  virtual std::string wire() const { return {}; }
 };
 
 struct SamplingParams {

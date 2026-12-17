@@ -3,8 +3,9 @@
 <sub>Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see [LICENSE](../LICENSE), [NOTICE](../NOTICE)).</sub>
 
 B-Line exposes a standard OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, and
-`/v1/models`) with streaming, tool calling, reasoning output, and optional vision input (`XEN_VISION=1`). Any
-OpenAI-compatible coding agent, editor plugin, or chat UI can talk to it directly.
+`/v1/models`) with streaming, tool calling, reasoning output, and optional vision input (`XEN_VISION=1`), plus the
+Anthropic Messages API (`/v1/messages`). Any OpenAI- or Anthropic-compatible coding agent, editor plugin, or chat UI
+can talk to it directly.
 
 ## The three values every client needs
 
@@ -182,11 +183,26 @@ OPENAI_API_KEY="$(cat ~/.local/share/bline/api-key)" \
 
 ## Claude Code
 
-Claude Code speaks the Anthropic Messages API (`/v1/messages`), whereas B-Line serves the OpenAI API
-(`/v1/chat/completions` and `/v1/responses`) only. To use Claude Code with B-Line, run a local OpenAI-to-Anthropic
-translation proxy (such as LiteLLM or `claude-code-router`) pointed at `http://127.0.0.1:8000/v1` with the key from
-`~/.local/share/bline/api-key`, then set `ANTHROPIC_BASE_URL` to that local proxy. If you want zero extra proxy, use
-Codex CLI, OpenCode, Cline, Continue, or Aider above.
+Claude Code speaks the Anthropic Messages API (`/v1/messages`), which B-Line serves directly (since 1.1; stateless,
+over the same chat path as `/v1/chat/completions`), so no proxy is needed. Point it at the server root (not `/v1`) and
+name the served model for every model slot Claude Code uses:
+
+```bash
+ANTHROPIC_BASE_URL="http://127.0.0.1:8000" \
+ANTHROPIC_AUTH_TOKEN="$(cat ~/.local/share/bline/api-key)" \
+ANTHROPIC_MODEL="qwen4-35b-a3b" \
+ANTHROPIC_DEFAULT_HAIKU_MODEL="qwen4-35b-a3b" \
+ANTHROPIC_DEFAULT_SONNET_MODEL="qwen4-35b-a3b" \
+ANTHROPIC_DEFAULT_OPUS_MODEL="qwen4-35b-a3b" \
+  claude
+```
+
+The key goes in `ANTHROPIC_AUTH_TOKEN` (sent as `Authorization: Bearer`) or `ANTHROPIC_API_KEY` (sent as `x-api-key`);
+B-Line accepts both. Thinking blocks, tool use, streaming and `/v1/messages/count_tokens` work; Claude Code's web search
+uses an Anthropic-hosted tool and is refused (400). Clients' fixed `max_tokens` is shortened to the context room left;
+a conversation past the context gets the API's "prompt is too long", which Claude Code answers by compacting. Older
+B-Line versions (1.0.x) have no `/v1/messages`: there, use a local Anthropic-to-OpenAI translation proxy (such as
+LiteLLM) pointed at `http://127.0.0.1:8000/v1`, or Codex CLI, OpenCode, Cline, Continue, or Aider above.
 
 ## Python (`openai` SDK) and `curl`
 

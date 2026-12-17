@@ -1,0 +1,214 @@
+// c764: the step bridge between B-Line's own scheduler (core::BatchEngine, the Qwen slot scheduler) and the DeepSeek engine process.
+// B-Line's server holds a core::RemoteStepModel (include/xenithium/core/remote_step_model.hpp); every StepModel call it makes is one
+// loopback HTTP request to the engine process, which answers it from a StepEngine (the real one: the TP4 server's slots, prefill chunk
+// and run_multi_tp4 decode step; the host test: a toy model). Host-only header (no SYCL): the protocol, the greedy pick rule and the
+// request routing live here so the host gate tests exactly what the engine runs.
+//
+// Protocol (loopback only; JSON in; JSON or raw little-endian float32 out):
+//   POST /v1/sm/info                              -> {"ok":true,"slots":S,"capacity":C,"vocab":V,"max_rows":R,"prefill_chunk":P}
+//   POST /v1/sm/begin   {"slot":s}                -> {"ok":true}                      a fresh sequence on the slot (position 0)
+//   POST /v1/sm/prefill {"slot":s,"ids":[...]}    -> {"ok":true,"pick":t,"nonfinite":k}  n = 1..P prompt tokens after what the slot holds;
+//                                                    the pick is the greedy id of the LAST row; its logits are kept for prefill_logits
+//   POST /v1/sm/step    {"slots":[...],"ids":[...]} -> {"ok":true,"picks":[...],"nonfinite":[...]}  one decode row per slot (R = slots),
+//                                                    rows in the request's order; the logits [R][V] are kept for /v1/sm/logits
+//   POST /v1/sm/prefill_logits                    -> application/octet-stream, V float32 (the last prefill's last row)
+//   POST /v1/sm/logits  {"rows":r}                -> application/octet-stream, r x V float32 (the first r rows of the last step)
+// Errors: {"ok":false,"error":"..."} with status 400 (bad request) or 500 (the engine threw); a failed call clears the kept rows.
+// Greedy pick = c673::sample_next_token's temperature-0 rule: the FIRST index of the largest finite logit (non-finite values skipped).
+// Copyright 2026 nxtlvltech. Unofficial DeepSeek-V4.1 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "xenithium/util/json.hpp"
+
+namespace c764 {
+
+struct StepEngine {
+  virtual ~StepEngine() = default;
+  virtual int slots() const = 0;
+  virtual int64_t capacity() const = 0;   // tokens per slot (prompt + output)
+  virtual int64_t vocab() const = 0;
+  virtual int max_rows() const = 0;       // decode rows (sequences) per step
+  virtual int prefill_chunk() const = 0;  // most prompt tokens per prefill call
+  virtual int64_t position(int slot) const = 0;  // tokens the slot holds
+  virtual void begin(int slot) = 0;
+  // n prompt tokens on the slot after what it holds; the logits row of the last of them -> last (vocab floats)
+  virtual void prefill(int slot, const int32_t *ids, int n, std::vector<float> &last) = 0;
+  // one decode row per slot (token ids[r] on slots[r]); logits [R][vocab] -> out
+  virtual void step(const std::vector<int> &slots, const std::vector<int32_t> &ids, std::vector<float> &out) = 0;
+};
+
+// The greedy rule of c673::sample_next_token(temperature 0): first index of the largest finite value.
+inline int32_t greedy_pick(const float *row, size_t V, int &nonfinite) {
+  nonfinite = 0;
+  float best = -INFINITY;
+  int32_t arg = 0;
+  for (size_t i = 0; i < V; ++i) {
+    const float v = row[i];
+    if (!std::isfinite(v)) {
+      ++nonfinite;
+      continue;
+    }
+    if (v > best) best = v, arg = static_cast<int32_t>(i);
+  }
+  return arg;
+}
+
+class StepServer {
+ public:
+  explicit StepServer(StepEngine &e) : e_(e) {}
+  static bool is_route(const std::string &path) { return path.rfind("/v1/sm/", 0) == 0; }
+  // Answers one request on a /v1/sm/ path. Returns false for other paths (the caller routes them). status / content type / body out.
+  bool handle(const std::string &method, const std::string &path, const std::string &body, int &status, std::string &ctype, std::string &out) {
+    namespace J = xenithium::json;
+    if (!is_route(path)) return false;
+    ctype = "application/json";
+    status = 200;
+    if (method != "POST") return fail(405, "POST only", status, out);
+    J::Value in = J::Value::object();
+    if (!body.empty()) {
+      std::string jerr;
+      if (!J::parse(body, in, &jerr) || !in.is_object()) return fail(400, "invalid json", status, out);
+    }
+    try {
+      if (path == "/v1/sm/info") {
+        J::Value v = J::Value::object();
+        v.set("ok", J::Value::boolean(true));
+        v.set("slots", J::Value::integer(e_.slots()));
+        v.set("capacity", J::Value::integer(e_.capacity()));
+        v.set("vocab", J::Value::integer(e_.vocab()));
+        v.set("max_rows", J::Value::integer(e_.max_rows()));
+        v.set("prefill_chunk", J::Value::integer(e_.prefill_chunk()));
+        out = J::dump(v);
+        return true;
+      }
+      if (path == "/v1/sm/begin") {
+        int s = 0;
+        if (!slot_of(in, "slot", s)) return fail(400, "begin: slot outside 0 .. slots - 1", status, out);
+        clear();
+        e_.begin(s);
+        out = "{\"ok\":true}";
+        return true;
+      }
+      if (path == "/v1/sm/prefill") {
+        int s = 0;
+        if (!slot_of(in, "slot", s)) return fail(400, "prefill: slot outside 0 .. slots - 1", status, out);
+        std::vector<int32_t> ids;
+        if (!ids_of(in, "ids", ids) || ids.empty() || static_cast<int>(ids.size()) > e_.prefill_chunk())
+          return fail(400, "prefill: ids must be 1 .. prefill_chunk token ids inside the vocab", status, out);
+        if (e_.position(s) + static_cast<int64_t>(ids.size()) > e_.capacity()) return fail(400, "prefill: the slot's capacity would be passed", status, out);
+        clear();
+        e_.prefill(s, ids.data(), static_cast<int>(ids.size()), pf_);
+        if (static_cast<int64_t>(pf_.size()) != e_.vocab()) throw std::runtime_error("prefill: the engine returned " + std::to_string(pf_.size()) + " logits, not vocab");
+        int nf = 0;
+        const int32_t t = greedy_pick(pf_.data(), pf_.size(), nf);
+        J::Value v = J::Value::object();
+        v.set("ok", J::Value::boolean(true));
+        v.set("pick", J::Value::integer(t));
+        v.set("nonfinite", J::Value::integer(nf));
+        out = J::dump(v);
+        return true;
+      }
+      if (path == "/v1/sm/step") {
+        std::vector<int32_t> sl32, ids;
+        if (!ids_of(in, "slots", sl32, e_.slots()) || !ids_of(in, "ids", ids) || sl32.empty() || sl32.size() != ids.size() || static_cast<int>(sl32.size()) > e_.max_rows())
+          return fail(400, "step: slots and ids must be 1 .. max_rows matching entries", status, out);
+        std::vector<int> sl(sl32.begin(), sl32.end());
+        for (size_t i = 0; i < sl.size(); ++i) {
+          for (size_t j = 0; j < i; ++j)
+            if (sl[j] == sl[i]) return fail(400, "step: a slot twice", status, out);
+          if (e_.position(sl[i]) < 1) return fail(400, "step: slot " + std::to_string(sl[i]) + " holds no prompt", status, out);
+          if (e_.position(sl[i]) + 1 > e_.capacity()) return fail(400, "step: slot " + std::to_string(sl[i]) + " is full", status, out);
+        }
+        clear();
+        e_.step(sl, ids, st_);
+        const size_t V = static_cast<size_t>(e_.vocab());
+        if (st_.size() != sl.size() * V) throw std::runtime_error("step: the engine returned " + std::to_string(st_.size()) + " logits, not rows x vocab");
+        rows_ = static_cast<int>(sl.size());
+        J::Value picks = J::Value::array(), nfs = J::Value::array();
+        for (int r = 0; r < rows_; ++r) {
+          int nf = 0;
+          picks.push(J::Value::integer(greedy_pick(st_.data() + static_cast<size_t>(r) * V, V, nf)));
+          nfs.push(J::Value::integer(nf));
+        }
+        J::Value v = J::Value::object();
+        v.set("ok", J::Value::boolean(true));
+        v.set("picks", std::move(picks));
+        v.set("nonfinite", std::move(nfs));
+        out = J::dump(v);
+        return true;
+      }
+      if (path == "/v1/sm/prefill_logits") {
+        if (pf_.empty()) return fail(400, "prefill_logits: no prefill result kept", status, out);
+        ctype = "application/octet-stream";
+        out.assign(reinterpret_cast<const char *>(pf_.data()), pf_.size() * 4);
+        return true;
+      }
+      if (path == "/v1/sm/logits") {
+        int64_t r = rows_;
+        if (const J::Value *rv = in.get("rows")) {
+          if (!rv->is_number()) return fail(400, "logits: rows must be a number", status, out);
+          r = static_cast<int64_t>(rv->num);
+        }
+        if (rows_ < 1 || r < 1 || r > rows_) return fail(400, "logits: rows outside 1 .. the last step's rows", status, out);
+        ctype = "application/octet-stream";
+        out.assign(reinterpret_cast<const char *>(st_.data()), static_cast<size_t>(r) * static_cast<size_t>(e_.vocab()) * 4);
+        return true;
+      }
+      return fail(404, "unknown step-bridge route", status, out);
+    } catch (const std::exception &ex) {
+      clear();
+      return fail(500, ex.what(), status, out);
+    }
+  }
+
+ private:
+  StepEngine &e_;
+  std::vector<float> pf_, st_;
+  int rows_ = 0;
+  void clear() {
+    pf_.clear();
+    st_.clear();
+    rows_ = 0;
+  }
+  static bool fail(int code, const std::string &why, int &status, std::string &out) {
+    namespace J = xenithium::json;
+    status = code;
+    J::Value v = J::Value::object();
+    v.set("ok", J::Value::boolean(false));
+    v.set("error", J::Value::string(why));
+    out = J::dump(v);
+    return true;
+  }
+  bool slot_of(const xenithium::json::Value &in, const char *key, int &s) const {
+    const auto *v = in.get(key);
+    if (!v || !v->is_number()) return false;
+    const double d = v->num;
+    if (d != std::floor(d) || d < 0 || d >= e_.slots()) return false;
+    s = static_cast<int>(d);
+    return true;
+  }
+  // an array of integers in [0, limit) (limit 0 = the vocab)
+  bool ids_of(const xenithium::json::Value &in, const char *key, std::vector<int32_t> &out, int64_t limit = 0) const {
+    const auto *a = in.get_array(key);
+    if (!a) return false;
+    const int64_t lim = limit > 0 ? limit : e_.vocab();
+    out.clear();
+    out.reserve(a->arr.size());
+    for (const auto &x : a->arr) {
+      if (!x.is_number()) return false;
+      const double d = x.num;
+      if (d != std::floor(d) || d < 0 || d >= static_cast<double>(lim)) return false;
+      out.push_back(static_cast<int32_t>(d));
+    }
+    return true;
+  }
+};
+
+}  // namespace c764

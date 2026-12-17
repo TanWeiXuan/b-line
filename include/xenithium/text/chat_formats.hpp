@@ -19,7 +19,8 @@ namespace xenithium::text {
 // calls <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>, reasoning on by default).
 // qwen4: Qwen4-35B-A3B's (qwen4_moe: tokenizer-compat/chat_template.jinja; compact <think></think>, tool turns, efforts
 // xhigh / high / low / off with high the default) with the qwen3 output parser (the same XML tool calls).
-enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4 };
+// dsv41: DeepSeek-V4.1-Flash (arch deepseek41): <｜User｜> / <｜Assistant｜> turns, numeric reasoning effort, DSML tool calls (c360).
+enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4, dsv41 };
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen38);
 
 // A format whose prompts come from a Jinja template (text/jinja.hpp) over the normalised conversation (the request

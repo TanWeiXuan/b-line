@@ -96,6 +96,46 @@
           "opt_in": true
         }
       ]
+    },
+    "deepseek41-flash-1214-iq": {
+      "manifest": "deepseek41-flash-1214-iq.sha256",
+      "sums_file": "SHA256SUMS",
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ/resolve/{rev}/{path}",
+          "rev": "main",
+          "auth_env": "HF_TOKEN",
+          "placeholder": false
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/nxtlvltech/DeepSeek-V4.1-Flash-1214-B-Line-IQ/resolve/{rev}/{path}",
+          "rev": "main",
+          "auth_env": null,
+          "opt_in": true,
+          "placeholder": false
+        }
+      ]
+    },
+    "deepseek41-flash-1214-engram": {
+      "manifest": "deepseek41-flash-1214-engram.sha256",
+      "sums_file": null,
+      "mirrors": [
+        {
+          "name": "huggingface",
+          "url_template": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/{rev}/{path}",
+          "rev": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+          "auth_env": "HF_TOKEN"
+        },
+        {
+          "name": "hf-mirror",
+          "url_template": "https://hf-mirror.com/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/{rev}/{path}",
+          "rev": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+          "auth_env": null,
+          "opt_in": true
+        }
+      ]
     }
   }
 }

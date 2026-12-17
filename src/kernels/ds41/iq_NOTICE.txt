@@ -1,0 +1,3 @@
+ds41 compact-expert (IQ) kernels: block formats and lookup grids are ggml / llama.cpp (MIT, unslothai b12631 fork incl. IQ1_XS). Kernel shape ideas
+(lean IQ kernels, dp4a int8 dots, plain per-row kernel for small windows) credit Maya (PR #1723, no licence: ideas only, no code used).
+Our port on Xenithium (Niluthon, Apache-2.0).

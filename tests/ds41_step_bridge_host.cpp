@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -101,6 +102,53 @@ class ToyEngine final : public c764::StepEngine {
   std::vector<bool> begun_;
   int64_t prefills_ = 0, steps_ = 0, rows_ = 0;
   int max_step_rows_ = 0;
+};
+
+// c809: the toy with a prefix-cache store (a snapshot = the slot's history up to its position; a real engine keeps its small state there). Counts the prompt tokens it was asked to prefill.
+class ToySnapEngine final : public c764::StepEngine {
+ public:
+  explicit ToySnapEngine(int cap) : inner_(), cap_(cap), snaps_(static_cast<size_t>(cap)), used_(static_cast<size_t>(cap), false) {}
+  int slots() const override { return inner_.slots(); }
+  int64_t capacity() const override { return inner_.capacity(); }
+  int64_t vocab() const override { return inner_.vocab(); }
+  int max_rows() const override { return inner_.max_rows(); }
+  int prefill_chunk() const override { return inner_.prefill_chunk(); }
+  int64_t position(int s) const override { return inner_.position(s); }
+  void begin(int s) override { inner_.begin(s); }
+  void prefill(int s, const int32_t *ids, int n, std::vector<float> &last) override { prefilled_ += n; inner_.prefill(s, ids, n, last); }
+  void step(const std::vector<int> &sl, const std::vector<int32_t> &ids, std::vector<float> &out) override { inner_.step(sl, ids, out); }
+  int snap_capacity() const override { return cap_; }
+  int snap_align() const override { return 16; }
+  int snap_save(int s) override {
+    for (int i = 0; i < cap_; ++i)
+      if (!used_[static_cast<size_t>(i)]) {
+        used_[static_cast<size_t>(i)] = true;
+        snaps_[static_cast<size_t>(i)] = inner_.hist_.at(static_cast<size_t>(s));
+        ++saves_;
+        return i;
+      }
+    return -1;
+  }
+  void snap_restore(int s, int id) override {
+    auto &h = inner_.hist_.at(static_cast<size_t>(s));
+    const auto &sn = snaps_.at(static_cast<size_t>(id));
+    if (h.size() < sn.size() || !std::equal(sn.begin(), sn.end(), h.begin())) throw std::runtime_error("toy: restore onto a slot that does not hold the snapshot's tokens");
+    h.resize(sn.size());
+    ++restores_;
+  }
+  void snap_fork(int d, int s, int id) override {
+    const auto &sn = snaps_.at(static_cast<size_t>(id));
+    inner_.hist_.at(static_cast<size_t>(d)) = sn;
+    inner_.begun_.at(static_cast<size_t>(d)) = true;
+    (void)s;
+    ++forks_;
+  }
+  void snap_free(int id) override { used_.at(static_cast<size_t>(id)) = false; }
+  ToyEngine inner_;
+  int cap_;
+  std::vector<std::vector<int32_t>> snaps_;
+  std::vector<bool> used_;
+  int64_t prefilled_ = 0, saves_ = 0, restores_ = 0, forks_ = 0;
 };
 
 // One loopback HTTP listener in front of a StepServer (one connection at a time, as the engine process serves it).
@@ -383,11 +431,47 @@ void test_scheduler() {
   expect(greedy_ok == greedy_n, "the greedy requests equal the toy's own greedy continuation (" + std::to_string(greedy_ok) + "/" + std::to_string(greedy_n) + ")");
 }
 
+// c809: B-Line's prefix cache over the bridge: turn 2 = turn 1 + its answer + a new user part. The tokens of turn 2 equal a cold run of turn 2 (the toy's logits depend on the whole history,
+// so a wrong restore / fork would change them) and the engine prefilled only the new part (+ the unaligned tail).
+void test_prefix() {
+  const auto p1 = prompt_of(96, 4);
+  ToySnapEngine eng(8);
+  c764::StepServer sv(eng);
+  Listener ls(sv);
+  core::RemoteStepConfig rc;
+  rc.port = ls.port();
+  core::RemoteStepModel m(rc);
+  expect(m.snap_capacity() == 8 && m.snap_align() == 16, "info: snap_capacity and snap_align reach the client");
+  core::BatchConfig bc = cfg();
+  bc.prefix_min_tokens = 32;  // the toy's slots hold 400 tokens: the production minimums (256 / 1024) are scaled down
+  bc.prefix_mark_min = 16;
+  core::BatchEngine e(m, bc);
+  Collect sink;
+  e.start(&sink);
+  e.submit(1, p1, params(0, 20));
+  const bool d1 = sink.wait_all({1});
+  std::vector<int32_t> p2 = p1;
+  const auto a1 = sink.by[1].toks;
+  p2.insert(p2.end(), a1.begin(), a1.end());
+  const auto extra = prompt_of(40, 11);
+  p2.insert(p2.end(), extra.begin(), extra.end());
+  const int64_t before = eng.prefilled_;
+  e.submit(2, p2, params(0, 20));
+  const bool d2 = sink.wait_all({2});
+  const int64_t turn2_rows = eng.prefilled_ - before;
+  e.stop();
+  expect(d1 && d2, "both turns finished");
+  expect(sink.by[2].toks == toy_greedy(p2, 20), "turn 2 tokens equal the toy's greedy continuation of the whole conversation");
+  expect(eng.saves_ > 0 && (eng.restores_ + eng.forks_) > 0, "snapshots were saved (" + std::to_string(eng.saves_) + ") and turn 2 continued from one (restores " + std::to_string(eng.restores_) + ", forks " + std::to_string(eng.forks_) + ")");
+  expect(turn2_rows < static_cast<int64_t>(p2.size()) - 64, "turn 2 prefilled " + std::to_string(turn2_rows) + " of " + std::to_string(p2.size()) + " prompt tokens");
+}
+
 }  // namespace
 
 int main() {
   test_protocol();
   test_scheduler();
+  test_prefix();
   std::printf("ds41 step bridge gate: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;
 }

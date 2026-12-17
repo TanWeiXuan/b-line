@@ -157,7 +157,7 @@ SeqState::SeqState(DeviceAllocator &a, const d::Config &c, const std::vector<int
   for (int l : srcs) {
     {
       const int ratio = c.compress_ratios.at(static_cast<size_t>(l));
-      const int64_t rows = (max_ctx + 63) / 64 * (64 / ratio) + 1 + (fp4_ ? 0 : kMaxVerify);  // whole 64-token pages; c774: + the draft-tree stash rows (stash_row0; trees need the bf16 pools)
+      const int64_t rows = (max_ctx + 63) / 64 * (64 / ratio) + 1 + kMaxVerify;  // whole 64-token pages; c774: + the draft-tree stash rows (stash_row0); c819: also in the nvfp4 / host-KV form
       if (fp4_) {  // c715: nvfp4 rows, 356 B instead of 1280 B
         // c790 XEN_DS41_KV_HOST: the kv rows (720 of the 890 B per token) live in pinned host memory the kernels read over PCIe; the 170 B of index keys stay on the card
         auto &kp = host_kv ? hpieces : pieces;
@@ -165,6 +165,7 @@ SeqState::SeqState(DeviceAllocator &a, const d::Config &c, const std::vector<int
         kp.push_back({src_key("pools", l), rows * kvfp4::kKvScaleB});
         pieces.push_back({src_key("idxq", l), rows * kvfp4::kIdxCodeB});
         pieces.push_back({src_key("idxs", l), rows * kvfp4::kIdxScaleB});
+        pieces.push_back({src_key("tsave", l), kTreeSaveBytesFp4});  // c819
       } else {
         pieces.push_back({src_key("pool", l), rows * A::kD * 2});
         pieces.push_back({src_key("idxk", l), rows * A::kIdxDim * 2});
@@ -177,6 +178,63 @@ SeqState::SeqState(DeviceAllocator &a, const d::Config &c, const std::vector<int
   arena_ = Arena(a, pieces);
   if (host_kv) harena_ = Arena(*host_kv, hpieces);
   host_ = host_kv != nullptr;
+  ring_layers_ = layers;  // c809
+  srcs_ = srcs;
+  for (int l : srcs) src_ratio_.push_back(c.compress_ratios.at(static_cast<size_t>(l)));
+}
+// c809: the small state = rings + compressor carry (ratio x 512 f32 kv and score per kv source)
+int64_t SeqState::small_bytes() const {
+  int64_t b = 0;
+  for (size_t i = 0; i < ring_layers_.size(); ++i) b += static_cast<int64_t>(A::kWindow) * A::kD * 2;
+  for (int r : src_ratio_) b += 2 * static_cast<int64_t>(r) * A::kD * 4;
+  return b;
+}
+void SeqState::save_small(sycl::queue &q, uint8_t *host) const {
+  for (int l : ring_layers_) {
+    const size_t n = static_cast<size_t>(A::kWindow) * A::kD * 2;
+    q.memcpy(host, ring(l), n);
+    host += n;
+  }
+  for (size_t i = 0; i < srcs_.size(); ++i) {
+    const size_t n = static_cast<size_t>(src_ratio_[i]) * A::kD * 4;
+    q.memcpy(host, st_kv(srcs_[i]), n);
+    host += n;
+    q.memcpy(host, st_score(srcs_[i]), n);
+    host += n;
+  }
+  q.wait();
+}
+void SeqState::load_small(sycl::queue &q, const uint8_t *host) {
+  for (int l : ring_layers_) {
+    const size_t n = static_cast<size_t>(A::kWindow) * A::kD * 2;
+    q.memcpy(ring(l), host, n);
+    host += n;
+  }
+  for (size_t i = 0; i < srcs_.size(); ++i) {
+    const size_t n = static_cast<size_t>(src_ratio_[i]) * A::kD * 4;
+    q.memcpy(st_kv(srcs_[i]), host, n);
+    host += n;
+    q.memcpy(st_score(srcs_[i]), host, n);
+    host += n;
+  }
+  q.wait();
+}
+void SeqState::copy_pool_rows(sycl::queue &q, const SeqState &src, int64_t upto) {
+  if (src.fp4_ != fp4_ || src.srcs_ != srcs_) throw std::invalid_argument("SeqState::copy_pool_rows: the sequences differ in layout");
+  for (size_t i = 0; i < srcs_.size(); ++i) {
+    const int l = srcs_[i];
+    const int64_t rows = std::min<int64_t>(upto / src_ratio_[i] + 2, (max_ctx_ + 63) / 64 * (64 / src_ratio_[i]));  // complete groups + the one in flight (its rows are rewritten by the next call)
+    if (fp4_) {
+      q.memcpy(pool_q(l), src.pool_q(l), static_cast<size_t>(rows * kvfp4::kKvCodeB));
+      q.memcpy(pool_s(l), src.pool_s(l), static_cast<size_t>(rows * kvfp4::kKvScaleB));
+      q.memcpy(idx_q(l), src.idx_q(l), static_cast<size_t>(rows * kvfp4::kIdxCodeB));
+      q.memcpy(idx_s(l), src.idx_s(l), static_cast<size_t>(rows * kvfp4::kIdxScaleB));
+    } else {
+      q.memcpy(pool(l), src.pool(l), static_cast<size_t>(rows * A::kD * 2));
+      q.memcpy(idx_keys(l), src.idx_keys(l), static_cast<size_t>(rows * A::kIdxDim * 2));
+    }
+  }
+  q.wait();
 }
 void SeqState::reset(sycl::queue &q) {
   q.memset(arena_.base(), 0, static_cast<size_t>(arena_.total()));
@@ -1837,8 +1895,11 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
           cb.n = tl.m;
           cb.kv = ckv + static_cast<int64_t>(tl.r0) * A::kD;
           cb.score = role.has_gate ? csc + static_cast<int64_t>(tl.r0) * A::kD : nullptr;
+          const int64_t cjb = A::comp_first_group(cb);
+          if (su.fp4()) cb.pool = s_.as<uint16_t>("kvq_stage") - cjb * A::kD;  // c819: nvfp4 pools: the tile's rows go to the staging buffer (row g = group cjb + g), then the encode kernel writes the pool codes (the stash copy streams read those)
           kd::attn_compress(q_, cb);
           const int gb = A::comp_groups(cb);
+          if (su.fp4() && gb > 0) kd::attn_kv_fp4_encode(q_, s_.as<uint16_t>("kvq_stage"), gb, true, su.pool_q(L) + cjb * kvfp4::kKvCodeB, su.pool_s(L) + cjb * kvfp4::kKvScaleB);
           if (role.index_keys && gb > 0) {
             A::IdxKeyArgs ib;
             ib.groups = gb;
@@ -1849,9 +1910,10 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
             ib.knorm = a.idx_k_norm;
             ib.eps = eps;
             ib.inv = inv;
-            ib.fq_fp4 = fq;
-            ib.index_k = st.idx_keys(L);
+            ib.fq_fp4 = fq && !su.fp4();
+            ib.index_k = su.fp4() ? s_.as<uint16_t>("idxq_stage") - ib.j0 * A::kIdxDim : st.idx_keys(L);
             kd::attn_idx_key(q_, ib);
+            if (su.fp4()) kd::attn_kv_fp4_encode(q_, s_.as<uint16_t>("idxq_stage"), gb, false, su.idx_q(L) + ib.j0 * kvfp4::kIdxCodeB, su.idx_s(L) + ib.j0 * kvfp4::kIdxScaleB);  // c819
           }
           tree_run_stream(tree_stream(L, static_cast<int>(tt), 1));
         }
@@ -3351,11 +3413,58 @@ void Forward::tree_run_stream(int s) {
   run_copy_streams(q_, tree_tasks_dev_, tree_streams_dev_, s, 1);
 }
 
+namespace {
+// c819: the pool / index-key rows of a draft-tree call in either KV form. bf16 pools: one row = kD (512) / kIdxDim (128) bf16 values; nvfp4 pools (also the pinned-host rows):
+// kv = 256 B codes + 32 B scales, index key = 64 B codes + 4 B scales (kv_fp4.hpp); every copy of a row is the pair of copies. "save" = the tree's scratch (SeqState::tree_save).
+struct TreeRows {
+  bool f4 = false;
+  uint16_t *pool = nullptr, *keys = nullptr, *sv = nullptr, *svk = nullptr;                      // bf16
+  uint8_t *poolq = nullptr, *pools = nullptr, *idxq = nullptr, *idxs = nullptr;                  // nvfp4 rows
+  uint8_t *svq = nullptr, *svs8 = nullptr, *svkq = nullptr, *svks = nullptr;                      // nvfp4 scratch
+  float *state = nullptr;                                                                         // [2][512] kv, [2][512] score (ratio-2 compressor state scratch)
+  template <class T>
+  void copy_pool(T &&task, bool dsave, int64_t dr, bool ssave, int64_t sr) const {
+    if (!f4) {
+      const int64_t kD = A::kD;
+      task((dsave ? sv : pool) + dr * kD, (ssave ? sv : pool) + sr * kD, kD * 2);
+    } else {
+      task((dsave ? svq : poolq) + dr * kvfp4::kKvCodeB, (ssave ? svq : poolq) + sr * kvfp4::kKvCodeB, kvfp4::kKvCodeB);
+      task((dsave ? svs8 : pools) + dr * kvfp4::kKvScaleB, (ssave ? svs8 : pools) + sr * kvfp4::kKvScaleB, kvfp4::kKvScaleB);
+    }
+  }
+  template <class T>
+  void copy_key(T &&task, bool dsave, int64_t dr, bool ssave, int64_t sr) const {
+    if (!f4) {
+      const int64_t kI = A::kIdxDim;
+      task((dsave ? svk : keys) + dr * kI, (ssave ? svk : keys) + sr * kI, kI * 2);
+    } else {
+      task((dsave ? svkq : idxq) + dr * kvfp4::kIdxCodeB, (ssave ? svkq : idxq) + sr * kvfp4::kIdxCodeB, kvfp4::kIdxCodeB);
+      task((dsave ? svks : idxs) + dr * kvfp4::kIdxScaleB, (ssave ? svks : idxs) + sr * kvfp4::kIdxScaleB, kvfp4::kIdxScaleB);
+    }
+  }
+};
+TreeRows tree_rows(SeqState &st, int L) {
+  TreeRows R;
+  R.f4 = st.fp4();
+  uint16_t *base = st.tree_save(L);
+  const int64_t kV = SeqState::kMaxVerify;
+  if (!R.f4) {
+    R.pool = st.pool(L), R.keys = st.idx_keys(L), R.sv = base, R.svk = base + kV * A::kD;
+    R.state = reinterpret_cast<float *>(R.svk + kV * A::kIdxDim);
+  } else {
+    R.poolq = st.pool_q(L), R.pools = st.pool_s(L), R.idxq = st.idx_q(L), R.idxs = st.idx_s(L);
+    uint8_t *b = reinterpret_cast<uint8_t *>(base);
+    R.svq = b, R.svs8 = R.svq + kV * kvfp4::kKvCodeB, R.svkq = R.svs8 + kV * kvfp4::kKvScaleB, R.svks = R.svkq + kV * kvfp4::kIdxCodeB;
+    R.state = reinterpret_cast<float *>(R.svks + kV * kvfp4::kIdxScaleB);
+  }
+  return R;
+}
+}  // namespace
+
 void Forward::tree_prepare(SeqState &st, int64_t pos0) {
   const TreeLayout &t = tree_lay_;
   const int n = t.n;
   tree_pos0_ = pos0;
-  if (st.fp4()) fail("draft trees need the bf16 pools (XEN_DS41_KV_FP4 off)");  // c796
   if (step_graph_submit_) fail("draft trees do not run in the step graph");  // c796
   // tables: ancestor masks, depths, and per ratio (1, 2) every row's (logical group -> stash row) pairs for the selected-id remap
   tree_host_.assign(static_cast<size_t>(2 * TreeLayout::kMaxRows + 2 * kTreeRemap), 0u);
@@ -3395,22 +3504,22 @@ void Forward::tree_prepare(SeqState &st, int64_t pos0) {
     tree_streams_.push_back(nt);
     tree_stream_of_[(static_cast<size_t>(L) * TreeLayout::kMaxRows + static_cast<size_t>(tile)) * 4 + static_cast<size_t>(phase)] = static_cast<int>(tree_streams_.size()) - 2;
   };
-  const int64_t kD = A::kD, kI = A::kIdxDim;
+  const int64_t kD = A::kD;
   for (int L : layers_) {
     const d::LayerRole &r = roles.at(static_cast<size_t>(L));
     if (r.ratio <= 0) continue;
     if (r.kv_owner) {
-      uint16_t *pool = st.pool(L), *keys = st.idx_keys(L), *sv = st.tree_save(L);
-      uint16_t *svk = sv + static_cast<int64_t>(SeqState::kMaxVerify) * kD;
-      float *svs = reinterpret_cast<float *>(svk + static_cast<int64_t>(SeqState::kMaxVerify) * kI);  // [2][512] kv then [2][512] score
+      const TreeRows R = tree_rows(st, L);
+      float *svs = R.state;  // [2][512] kv then [2][512] score
       const int64_t s0 = st.stash_row0(r.ratio);
+      auto T = [&](void *d, const void *s, int64_t b) { tree_task(tree_tasks_, d, s, b); };
       for (size_t ti = 1; ti < t.tiles.size(); ++ti) {
         const TreeLayout::Tile &tl = t.tiles[ti];
         for (int a = tl.r0; a < tl.r0 + tl.m; ++a) {
           const int64_t g = tree_group_of(t, pos0, a, r.ratio);
           if (g < 0) continue;
-          tree_task(tree_tasks_, sv + a * kD, pool + g * kD, kD * 2);
-          if (r.index_keys) tree_task(tree_tasks_, svk + a * kI, keys + g * kI, kI * 2);
+          R.copy_pool(T, true, a, false, g);
+          if (r.index_keys) R.copy_key(T, true, a, false, g);
         }
         if (r.ratio == 2) {
           tree_task(tree_tasks_, svs, st.st_kv(L), 2 * kD * 4);
@@ -3425,10 +3534,10 @@ void Forward::tree_prepare(SeqState &st, int64_t pos0) {
         for (int a = tl.r0; a < tl.r0 + tl.m; ++a) {
           const int64_t g = tree_group_of(t, pos0, a, r.ratio);
           if (g < 0) continue;
-          tree_task(tree_tasks_, pool + (s0 + a) * kD, pool + g * kD, kD * 2);
-          if (r.index_keys) tree_task(tree_tasks_, keys + (s0 + a) * kI, keys + g * kI, kI * 2);
-          tree_task(tree_tasks_, pool + g * kD, sv + a * kD, kD * 2);
-          if (r.index_keys) tree_task(tree_tasks_, keys + g * kI, svk + a * kI, kI * 2);
+          R.copy_pool(T, false, s0 + a, false, g);
+          if (r.index_keys) R.copy_key(T, false, s0 + a, false, g);
+          R.copy_pool(T, false, g, true, a);
+          if (r.index_keys) R.copy_key(T, false, g, true, a);
         }
         if (r.ratio == 2) {
           tree_task(tree_tasks_, st.st_kv(L), svs, 2 * kD * 4);
@@ -3439,18 +3548,18 @@ void Forward::tree_prepare(SeqState &st, int64_t pos0) {
     }
     if (r.index_source && tp4_rank_ == 0) {
       const int src = r.kv_from;
-      uint16_t *keys = st.idx_keys(src);
-      uint16_t *svk = st.tree_save(src) + static_cast<int64_t>(SeqState::kMaxVerify) * kD;
+      const TreeRows R = tree_rows(st, src);
       const int64_t s0 = st.stash_row0(r.ratio);
+      auto T = [&](void *d, const void *s, int64_t b) { tree_task(tree_tasks_, d, s, b); };
       for (size_t ti = 1; ti < t.tiles.size(); ++ti) {
         const TreeLayout::Tile &tl = t.tiles[ti];
         const std::vector<StashUse> u = tree_stash_uses(t, pos0, tl.r0 + tl.m - 1, r.ratio);
         for (const StashUse &x : u) {
-          tree_task(tree_tasks_, svk + x.row * kI, keys + x.group * kI, kI * 2);
-          tree_task(tree_tasks_, keys + x.group * kI, keys + (s0 + x.row) * kI, kI * 2);
+          R.copy_key(T, true, x.row, false, x.group);
+          R.copy_key(T, false, x.group, false, s0 + x.row);
         }
         close(L, static_cast<int>(ti), 2);
-        for (const StashUse &x : u) tree_task(tree_tasks_, keys + x.group * kI, svk + x.row * kI, kI * 2);
+        for (const StashUse &x : u) R.copy_key(T, false, x.group, true, x.row);
         close(L, static_cast<int>(ti), 3);
       }
     }
@@ -3477,7 +3586,7 @@ void Forward::rollback_tree(SeqState &st, const int *path, int keep) {
     const int nt = static_cast<int>(tk.size() / 3);
     if (nt != so.back()) so.push_back(nt);
   };
-  const int64_t kD = A::kD, kI = A::kIdxDim;
+  const int64_t kD = A::kD;
   for (int L : layers_) {
     const d::LayerRole &r = roles.at(static_cast<size_t>(L));
     const bool owner = r.kv_owner && r.ratio > 0;
@@ -3488,8 +3597,8 @@ void Forward::rollback_tree(SeqState &st, const int *path, int keep) {
         case TreeCopy::kRsave: tree_task(tk, st.ring(L) + u.dst * kD, st.ring_save(L) + u.src * kD, kD * 2); break;
         case TreeCopy::kStKv: tree_task(tk, st.st_kv(L) + u.dst * kD, st.comp_save(L) + u.src * kD, kD * 4); break;
         case TreeCopy::kStSc: tree_task(tk, st.st_score(L) + u.dst * kD, st.comp_save(L) + (SeqState::kMaxVerify + u.src) * kD, kD * 4); break;
-        case TreeCopy::kPool: tree_task(tk, st.pool(L) + u.dst * kD, st.pool(L) + u.src * kD, kD * 2); break;
-        case TreeCopy::kKeys: tree_task(tk, st.idx_keys(L) + u.dst * kI, st.idx_keys(L) + u.src * kI, kI * 2); break;
+        case TreeCopy::kPool: { const TreeRows R = tree_rows(st, L); R.copy_pool([&](void *d, const void *s, int64_t b) { tree_task(tk, d, s, b); }, false, u.dst, false, u.src); break; }
+        case TreeCopy::kKeys: { const TreeRows R = tree_rows(st, L); R.copy_key([&](void *d, const void *s, int64_t b) { tree_task(tk, d, s, b); }, false, u.dst, false, u.src); break; }
       }
     }
     close();

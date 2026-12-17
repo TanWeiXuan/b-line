@@ -282,6 +282,7 @@ struct GenReq {
   std::vector<int32_t> stop_ids = {1};
   bool profile = false;
   bool iq_prefill_off = false;  // c681: this request reads its prompt with the per-row kernels instead of the XMX kernel (the tolerance check compares the two)
+  int prefix_reuse = -1;  // c809: -1 = the server default (XEN_DS41_PREFIX_REUSE=1), 0 = off, 1 = on for this request (TP4 single path): a prompt that extends the session's KV exactly reads only its new tokens
   int prefill_chunk = 0;  // c681: rows per prefill call for THIS request (0 = the server's max_rows); the chunk-identity check compares 0 with a small value
   bool mtp = false;  // c742: speculative decode with the DSpark drafter for this request (needs --mtp-k N at the server)
   int mtp_k = 0;     // c742: drafts per pass for this request (1 .. the server's --mtp-k; 0 = the server's)
@@ -302,6 +303,7 @@ struct GenReq {
   std::vector<int32_t> tree_ref;  // c774 oracle: the plain greedy output of this prompt; the tree's matching path is verified as a chain (exact tree acceptance)
   int last_rows = 0;       // c781 (TP4 prompt read only): return the top-K of the logits of the LAST last_rows (<= 8) rows of the prompt read (teacher-forced next-token distributions at those positions), in rows_top
   int last_chunk = 0;      // c781 (TP4 prompt read only): the LAST chunk has exactly this many rows (>= last_rows, <= 16), so those rows run the decode-sized kernels (c747 DPAS switches) with the earlier rows read in normal chunks
+  std::string tap_all;     // c809: non-empty = append every tap (all layers, ops; XEN_DS41_FINE_TAPS=1 for per-op) of the TP4 prompt read, chunk after chunk, to <XEN_DS41_ALL_TAPDIR>/<tap_all>/<tap>.bin (+ ORDER.txt); XEN_DS41_ALL_TAP_FILTER = comma list of substrings
   std::string tap_gate;    // c781 (TP4 prompt read only): non-empty = write every layer's routed top-k expert ids [rows][topk] i32 of the whole prompt read to <XEN_DS41_GATE_TAPDIR>/<tap_gate>/<layer tap name>.bin
   std::function<void(int32_t)> emit;  // c681: streamed requests get each token as it is picked (NDJSON, see /v1/generate "stream")
 };
@@ -332,6 +334,7 @@ struct GenOut {
   std::vector<c673::TopEntry> top5_first;
   std::vector<std::vector<c673::TopEntry>> rows_top;  // c781: top-K of each of the last last_rows rows (request field last_rows), oldest row first
   int nonfinite = 0;
+  int64_t cached_tokens = 0;  // c809: prompt tokens whose KV was reused from the previous request (prefix reuse); 0 = a fresh read
   std::string finish_reason = "length";
   int prompt_tokens = 0;
   double prefill_s = 0.0;
@@ -450,6 +453,7 @@ J::Value gen_out_to_json(const GenOut &o) {
   v.set("nonfinite", J::Value::integer(o.nonfinite));
   v.set("finish_reason", J::Value::string(o.finish_reason));
   v.set("prompt_tokens", J::Value::integer(o.prompt_tokens));
+  v.set("cached_tokens", J::Value::integer(o.cached_tokens));  // c809
   v.set("prefill_s", J::Value::real(o.prefill_s));
   v.set("prefill_tok_s", J::Value::real(o.prefill_s > 0.0 ? o.prompt_tokens / o.prefill_s : 0.0));
   const int dec_n = o.output_ids.size() > 1 ? static_cast<int>(o.output_ids.size()) - 1 : 0;
@@ -533,7 +537,7 @@ static bool g_mtp_server = false;  // c810: set once the server knows it runs --
 static bool spec_default_env() { const char *e = std::getenv("XEN_DS41_SPEC_DEFAULT"); return g_mtp_server && !(e && *e && std::string(e) == "0"); }
 static bool gumbel_env() { const char *e = std::getenv("XEN_DS41_GUMBEL"); return !(e && *e && std::string(e) == "0"); }  // c810
 static bool tree_auto_env() { const char *e = std::getenv("XEN_DS41_TREE_AUTO"); return !(e && *e && std::string(e) == "0"); }
-static bool tree_auto_blocked() { return env_on("XEN_DS41_GRAPH") || env_on("XEN_DS41_KV_FP4") || env_on("XEN_DS41_KV_HOST"); }
+static bool tree_auto_blocked() { return env_on("XEN_DS41_GRAPH"); }  // c819: nvfp4 / host KV rows have a tree verify now (Forward::tree_prepare, TreeRows)
 static int64_t g_force_vocab = 0;  // c777: vocab size for the force_ids range check (set once the model config is known)
 bool parse_gen_req(const J::Value &obj, GenReq &out, std::string &err, int64_t max_ctx, int max_rows) {
   if (!obj.is_object()) {
@@ -565,6 +569,7 @@ bool parse_gen_req(const J::Value &obj, GenReq &out, std::string &err, int64_t m
   if (const J::Value *tk = obj.get("top_k"); tk && tk->is_number()) out.top_k = std::max(0, static_cast<int>(tk->num));  // c810
   if (const J::Value *sd = obj.get("seed"); sd && sd->is_number()) out.seed = static_cast<uint64_t>(sd->num);
   if (const J::Value *ip = obj.get("iq_prefill"); ip && ip->is_bool()) out.iq_prefill_off = !ip->b;
+  if (const J::Value *pr = obj.get("prefix_reuse"); pr && pr->is_bool()) out.prefix_reuse = pr->b ? 1 : 0;  // c809
   if (const J::Value *pc = obj.get("prefill_chunk"); pc && pc->is_number()) out.prefill_chunk = std::max(0, static_cast<int>(pc->num));
   if (const J::Value *pr = obj.get("profile"); pr && pr->is_bool()) out.profile = pr->b;
   if (spec_default_env()) {  // c810: the request's own fields below override
@@ -607,6 +612,13 @@ bool parse_gen_req(const J::Value &obj, GenReq &out, std::string &err, int64_t m
   }
   if (const J::Value *lr = obj.get("last_rows"); lr && lr->is_number()) out.last_rows = std::max(0, std::min(8, static_cast<int>(lr->num)));  // c781
   if (const J::Value *lc = obj.get("last_chunk"); lc && lc->is_number()) out.last_chunk = std::max(0, std::min(16, static_cast<int>(lc->num)));  // c781
+  if (const J::Value *ta = obj.get("tap_all"); ta && ta->is_string()) {  // c809
+    out.tap_all = ta->str;
+    if (out.tap_all.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != std::string::npos || out.tap_all == "." || out.tap_all == "..") {
+      err = "tap_all must be a plain name";
+      return false;
+    }
+  }
   if (const J::Value *tg = obj.get("tap_gate"); tg && tg->is_string()) {  // c781: a plain name only (no path separators)
     out.tap_gate = tg->str;
     if (out.tap_gate.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") != std::string::npos || out.tap_gate == "." || out.tap_gate == "..") {
@@ -1936,6 +1948,8 @@ int main(int argc, char **argv) {
         ld::PickNoise nz;     // c810: nz.inv_t > 0 = the cards DRAW each row's token (Gumbel-max, output position nz.pos[row]) instead of taking the argmax
       };
       int c749_mask = 0;  // c749: the current request's switches (set by run_single_tp4)
+      std::string tap_all_dir;   // c809: set by run_single_tp4 while a request with tap_all runs its prompt read
+      const std::string tap_all_filter = env_or("XEN_DS41_ALL_TAP_FILTER");
       std::string tap_gate_dir;  // c781: set by run_single_tp4 while a request with tap_gate runs its prompt read (empty = off)
       auto tp4_call = [&](const int32_t *ids, int n, E::HashState &hs, std::vector<ld::PhaseProfile> *pf_prof, bool profile_on,
                           bool tap_dump = false, int head_rows = 0, PickOut *pk = nullptr, int slot = 0) -> std::vector<float> {
@@ -1947,7 +1961,33 @@ int main(int argc, char **argv) {
           s.fwd->set_pick_noise(pk && pk->nz.inv_t > 0.0f ? &pk->nz : nullptr);  // c810
           if (s.erows) s.fwd->set_engram(&hs, s.erows.get());
           s.fwd->set_head_rows(head_rows);  // c742: a verify call asks for the logits of all its rows
-          if (!tap_gate_dir.empty()) {  // c781: only the router's expert ids, appended chunk after chunk (rank 0 writes; the gate is replicated on every rank)
+          if (!tap_all_dir.empty()) {  // c809: every tap of the prompt read, appended chunk after chunk (rank 0 writes)
+            const std::string ad = tap_all_dir, flt = tap_all_filter;
+            const bool w0 = si == 0;
+            s.fwd->set_tap([ad, flt, w0](const std::string &name, const void *host, const char *dtype, int64_t rows, int64_t cols) {
+              if (!w0) return;
+              if (!flt.empty()) {
+                bool hit = false;
+                for (size_t b = 0; b <= flt.size();) {
+                  size_t e = flt.find(',', b);
+                  if (e == std::string::npos) e = flt.size();
+                  if (e > b && name.find(flt.substr(b, e - b)) != std::string::npos) { hit = true; break; }
+                  b = e + 1;
+                }
+                if (!hit) return;
+              }
+              const bool wide = std::strcmp(dtype, "f32") == 0 || std::strcmp(dtype, "i32") == 0;
+              std::string safe = name;
+              for (char &ch : safe)
+                if (ch == '/') ch = '_';
+              {
+                std::ofstream f(ad + "/" + safe + ".bin", std::ios::binary | std::ios::app);
+                if (f) f.write(static_cast<const char *>(host), static_cast<std::streamsize>(static_cast<size_t>(rows) * static_cast<size_t>(cols) * (wide ? 4u : 2u)));
+              }
+              std::ofstream o(ad + "/ORDER.txt", std::ios::app);
+              if (o) o << safe << ' ' << dtype << ' ' << rows << ' ' << cols << '\n';
+            });
+          } else if (!tap_gate_dir.empty()) {  // c781: only the router's expert ids, appended chunk after chunk (rank 0 writes; the gate is replicated on every rank)
             const std::string gd = tap_gate_dir;
             const bool w0 = si == 0;
             s.fwd->set_tap([gd, w0](const std::string &name, const void *host, const char *dtype, int64_t rows, int64_t cols) {
@@ -2026,15 +2066,76 @@ int main(int argc, char **argv) {
         return logits;
       };
 
-      auto run_single_tp4 = [&](const GenReq &req) -> GenOut {
+      // c809 XEN_DS41_PREFIX_REUSE (default ON since v1.1.1, =0 off; per request "prefix_reuse"): the single TP4 path (slot 0, with the drafter) keeps the marks of its last PROMPT read: the small state
+      // (window rings + compressor carry, ~6 MiB) at the start of the last prefill call and at the prompt's end; the pool rows below stay (append-only; decode writes above them).
+      // A request whose prompt shares >= a mark's tokens with the last prompt restores the largest such mark that leaves >= 64 rows to read (a prefill call of < 64 rows takes other
+      // kernels than a cold read's calls) and reads the rest: the multi-turn chat (turn 2 = turn 1 prompt + its answer + the new turn). The decode-made rows (the answer) are read again
+      // as prefill rows, so the result is bit-identical to a cold read (c809 CK: every call of >= 64 rows gives the same bits whatever the grid). Another request / path = a cold read.
+      // Qwen's B-Line prefix cache (batch_engine pc_: snapshots after prefill calls, cached_tokens per request) is the pattern; the step bridge (/v1/sm/snap_*) hands that engine the same snapshots.
+      const bool pfx_env = env_or("XEN_DS41_PREFIX_REUSE") != "0";  // c809: default ON (v1.1.1); XEN_DS41_PREFIX_REUSE=0 or a request "prefix_reuse":false turns it off
+      const int64_t pfx_min_new = std::max(2, std::atoi(env_or("XEN_DS41_PREFIX_MIN_NEW").empty() ? "64" : env_or("XEN_DS41_PREFIX_MIN_NEW").c_str()));  // rows a continuation must still read (64 = the exactness rule; lower only to measure the call-size threshold)
+      struct PfxMark {
+        int64_t pos = 0;
+        int64_t n_src = 0;  // the prompt length of the run that made it: PF_SKIP left the rings of layers below that run's cone empty, so only a prompt at least this long may continue it
+        std::vector<std::vector<uint8_t>> blob;  // per stage
+      };
+      struct PfxSess {
+        std::vector<int32_t> hist;  // the last prompt (prefill-made rows only)
+        std::vector<PfxMark> marks;
+        bool ok = false;
+      } pfx;
+      auto pfx_take = [&](int64_t pos, int64_t n_src) {
+        PfxMark m;
+        m.pos = pos;
+        m.n_src = n_src;
+        m.blob.resize(S.size());
+        for (size_t si = 0; si < S.size(); ++si) {
+          m.blob[si].resize(static_cast<size_t>(S[si]->sts[0]->small_bytes()));
+          S[si]->sts[0]->save_small(S[si]->dev->compute(), m.blob[si].data());
+        }
+        while (!pfx.marks.empty() && pfx.marks.back().pos >= pos) pfx.marks.pop_back();
+        pfx.marks.push_back(std::move(m));
+        if (pfx.marks.size() > 8) pfx.marks.erase(pfx.marks.begin());
+      };
+      E::HashState sess_hs(eg, eplan.layers, eplan.primes, eplan.multipliers, eplan.pad, eplan.token_map);
+      auto run_single_tp4_core = [&](const GenReq &req) -> GenOut {
         GenOut out;
         if (tp4_ex) tp4_ex->begin_request();  // c721: a failed earlier request must not leave stale flags / sequence numbers behind
         out.id = req.id;
-        E::HashState hs(eg, eplan.layers, eplan.primes, eplan.multipliers, eplan.pad, eplan.token_map);
+        E::HashState &hs = sess_hs;
         std::mt19937_64 rng(req.seed);
         // c762: a constrained request picks from the full host logits every step (the mask needs them): no drafter, no on-card pick
         const std::unique_ptr<xenithium::core::TokenConstraint> tc = req.constraint ? req.constraint->start() : nullptr;
-        const bool want_mtp = mtp_enabled && req.mtp && !tc;
+        bool want_mtp = mtp_enabled && req.mtp && !tc;
+        int cached = 0;  // c809: prompt tokens already in the session's KV (a restored mark); the read below starts at this position
+        const bool pfx_on = (req.prefix_reuse < 0 ? pfx_env : req.prefix_reuse > 0) && !tc && req.tap_gate.empty();  // tap_all is allowed with reuse: the diagnostic taps a continuation (only its own calls appear in the dump)
+        {
+          const int np = static_cast<int>(req.prompt_ids.size());
+          const PfxMark *best = nullptr;
+          if (pfx_on && pfx.ok) {
+            size_t l = 0;
+            while (l < pfx.hist.size() && l < static_cast<size_t>(np) && pfx.hist[l] == req.prompt_ids[l]) ++l;
+            for (const PfxMark &m : pfx.marks) {
+              if (m.pos > static_cast<int64_t>(l) || np - m.pos < pfx_min_new || np < m.n_src || hs.size() < m.pos) continue;
+              if (want_mtp && np - m.pos < 128 && m.pos < 4096) continue;  // the drafter's rings are seeded from the last read call
+              if (!best || m.pos > best->pos) best = &m;
+            }
+          }
+          if (best) {
+            for (size_t si = 0; si < S.size(); ++si) {
+              S[si]->sts[0]->load_small(S[si]->dev->compute(), best->blob[si].data());
+              S[si]->sts[0]->pos = best->pos;
+            }
+            hs.truncate(best->pos);
+            cached = static_cast<int>(best->pos);
+            if (want_mtp && np - cached < 128) want_mtp = false;  // plain decode: the rings cannot be seeded from fewer than 128 rows
+            pfx.marks.erase(std::remove_if(pfx.marks.begin(), pfx.marks.end(), [&](const PfxMark &m) { return m.pos > cached; }), pfx.marks.end());
+          } else {
+            pfx.marks.clear();
+          }
+          pfx.ok = false;  // set again below when this request's prompt read ends without error
+        }
+        out.cached_tokens = cached;
         c749_mask = tc ? (req.c749 & ~ld::Forward::kC749Pick) : req.c749;
         {  // c763: the prefill paths of this request (only where the server loaded them: XEN_DS41_PF_MOE=1 / XEN_DS41_PF_XCHG=1)
           for (auto &s : S) {
@@ -2046,27 +2147,32 @@ int main(int argc, char **argv) {
           if (tp4_ex) tp4_ex->set_par_host(req.pf < 0 ? pf_xchg_env : ((req.pf & 2) && pf_xchg_env));
         }
         for (auto &s : S) {
-          s->sts[0]->reset(s->dev->compute());
+          if (cached == 0) s->sts[0]->reset(s->dev->compute());
           s->fwd->set_tap(nullptr);
           s->fwd->set_profile(nullptr);
           if (mtp_enabled) s->fwd->mtp_tap(want_mtp);  // c742: the main-hidden taps only while a speculative request runs
         }
-        hs.reset();
+        if (cached == 0) hs.reset();
         const int n = static_cast<int>(req.prompt_ids.size());
+        const int n_new = n - cached;  // c809: rows this request reads (all of them unless the session's KV is reused)
         std::vector<int> chunk_rows;
-        for (int left = n; left > 0;) {
+        for (int left = n_new; left > 0;) {
           int ch = std::min(left, std::max(2, req.prefill_chunk > 0 ? std::min(req.prefill_chunk, cfg_cli.max_rows) : cfg_cli.max_rows));
           if (left - ch == 1) --ch;
           chunk_rows.push_back(ch);
           left -= ch;
         }
+        if (chunk_rows.size() > 1 && chunk_rows.back() < 64) {  // c809: a prefill call of < 64 rows takes other kernels than a cold read's calls (CK): the last call keeps >= 64 rows
+          const int need = 64 - chunk_rows.back();
+          if (chunk_rows[chunk_rows.size() - 2] - need >= 64) chunk_rows[chunk_rows.size() - 2] -= need, chunk_rows.back() += need;
+        }
         if (want_mtp && chunk_rows.size() > 1 && chunk_rows.back() < 128) {  // c760: the last chunk must hold the drafter's whole 128-slot window: borrow rows from the one before
           const int need = 128 - chunk_rows.back();
           if (chunk_rows[chunk_rows.size() - 2] - need >= 2) chunk_rows[chunk_rows.size() - 2] -= need, chunk_rows.back() += need;
         }
-        if (req.last_chunk > 1 && n > req.last_chunk + 1 && req.last_chunk >= req.last_rows) {  // c781: normal chunks over the first n - last_chunk rows, then ONE last chunk of last_chunk rows
+        if (req.last_chunk > 1 && n_new > req.last_chunk + 1 && req.last_chunk >= req.last_rows) {  // c781: normal chunks over the first n - last_chunk rows, then ONE last chunk of last_chunk rows
           chunk_rows.clear();
-          for (int left = n - req.last_chunk; left > 0;) {
+          for (int left = n_new - req.last_chunk; left > 0;) {
             int ch = std::min(left, std::max(2, req.prefill_chunk > 0 ? std::min(req.prefill_chunk, cfg_cli.max_rows) : cfg_cli.max_rows));
             if (left - ch == 1) --ch;
             chunk_rows.push_back(ch);
@@ -2074,19 +2180,26 @@ int main(int argc, char **argv) {
           }
           chunk_rows.push_back(req.last_chunk);
         }
-        const int lastK = std::min(req.last_rows, n);  // c781: the last chunk must hold at least lastK rows (take them from the chunk before it)
+        const int lastK = std::min(req.last_rows, n_new);  // c781: the last chunk must hold at least lastK rows (take them from the chunk before it)
         if (lastK > 1 && chunk_rows.size() > 1 && chunk_rows.back() < lastK) {
           const int need = lastK - chunk_rows.back();
           chunk_rows[chunk_rows.size() - 2] -= need;
           chunk_rows.back() += need;
         }
-        {  // c793: the prompt's length for the PF_SKIP cone (0 = off; the c793 bit is "pf" 16, or no "pf" field with XEN_DS41_PF_SKIP=1)
+        {  // c809: with last_rows = K the logits of the last K rows are read, so the cone ends K - 1 rows earlier (PF_SKIP left the rings of skipped layers empty for rows the first of those rows still reads: cold reads of different call grids differed, KL-2K contexts of 641 and 899 tokens). c793: the prompt's length for the PF_SKIP cone (0 = off; the c793 bit is "pf" 16, or no "pf" field with XEN_DS41_PF_SKIP=1)
           const bool skip_on = pf_skip_env && (req.pf < 0 || (req.pf & 16));
-          for (auto &s : S) s->fwd->set_pf_skip_end(skip_on ? n : 0);
+          for (auto &s : S) s->fwd->set_pf_skip_end(skip_on ? n - std::max(0, lastK - 1) : 0);
         }
         std::vector<ld::PhaseProfile> pf_prof(S.size());
         if (req.profile) {
           for (size_t i = 0; i < S.size(); ++i) S[i]->fwd->set_profile(&pf_prof[i]);
+        }
+        if (!req.tap_all.empty()) {  // c809
+          const std::string atd = env_or("XEN_DS41_ALL_TAPDIR");
+          if (atd.empty()) throw std::runtime_error("tap_all needs XEN_DS41_ALL_TAPDIR");
+          tap_all_dir = atd + "/" + req.tap_all;
+          std::filesystem::remove_all(tap_all_dir);
+          std::filesystem::create_directories(tap_all_dir);
         }
         if (!req.tap_gate.empty()) {  // c781
           const std::string gtd = env_or("XEN_DS41_GATE_TAPDIR");
@@ -2099,17 +2212,20 @@ int main(int argc, char **argv) {
         const StageStats st0 = sum_stats(S);
         const auto tp0 = Clock::now();
         std::vector<float> logits;
-        int off = 0;
+        int off = cached;
         for (size_t ci = 0; ci < chunk_rows.size(); ++ci) {
           const int nk = chunk_rows[ci];
           hs.push_tokens(req.prompt_ids.data() + off, nk);
           const bool lastc = ci + 1 == chunk_rows.size();
-          logits = tp4_call(req.prompt_ids.data() + off, nk, hs, &pf_prof, req.profile, off == 0, lastc && lastK > 1 ? lastK : 0);
+          logits = tp4_call(req.prompt_ids.data() + off, nk, hs, &pf_prof, req.profile, off == cached, lastc && lastK > 1 ? lastK : 0);
           off += nk;
+          if (pfx_on && !g_stop && (ci + 2 == chunk_rows.size() || ci + 1 == chunk_rows.size())) pfx_take(off, n);  // c809: marks at the start of the last call and at the prompt's end
           if (g_stop) break;
         }
+        if (pfx_on && !g_stop) pfx.hist = req.prompt_ids, pfx.ok = true;  // c809
         for (auto &s : S) s->fwd->set_pf_skip_end(0);  // c793: decode and every later call run in full
         tap_gate_dir.clear();
+        tap_all_dir.clear();
         if (lastK > 1 && logits.size() == static_cast<size_t>(lastK) * static_cast<size_t>(mcfg.vocab)) {  // c781: split the rows; the sampler below sees the LAST row only
           const size_t V = static_cast<size_t>(mcfg.vocab);
           for (int r = 0; r < lastK; ++r) {
@@ -2567,6 +2683,8 @@ int main(int argc, char **argv) {
         return out;
       };
 
+      auto run_single_tp4 = [&](const GenReq &req) -> GenOut { return run_single_tp4_core(req); };
+
       // ---- True 4-stage pipelined concurrent batch decode (1..4 users across all 4 cards simultaneously) ------
       auto run_batch = [&](const std::vector<GenReq> &reqs) -> J::Value {
         const int B = static_cast<int>(reqs.size());
@@ -2803,6 +2921,7 @@ int main(int argc, char **argv) {
           s.fwd->set_head_rows(0);
           s.fwd->set_tap(ld::TapFn{});
           s.fwd->set_profile(nullptr);
+          if (mtp_enabled) s.fwd->mtp_tap(false);  // the fast path leaves the MTP taps on; the multi-row step is plain decode
         }
         std::vector<std::vector<float>> per(NS);
         std::vector<double> tbusy(NS, 0.0);
@@ -2901,6 +3020,7 @@ int main(int argc, char **argv) {
             u->hs = std::make_unique<E::HashState>(eg, eplan.layers, eplan.primes, eplan.multipliers, eplan.pad, eplan.token_map);
             u->hs->reset();
             u->rng.seed(req.seed);
+            pfx.ok = false;  // c809: the multi-user path owns the slots
             for (auto &s : S) s->sts[static_cast<size_t>(u->slot)]->reset(s->dev->compute());
             const int n = static_cast<int>(req.prompt_ids.size());
             for (int left = n; left > 0;) {  // run_single_tp4's chunking, unchanged
@@ -3079,6 +3199,16 @@ int main(int argc, char **argv) {
         std::function<void(int)> begin_fn;
         std::function<void(int, const int32_t *, int, std::vector<float> &)> prefill_fn;
         std::function<void(const std::vector<int> &, const std::vector<int32_t> &, std::vector<float> &)> step_fn;
+        int snap_cap = 0;  // c809
+        std::function<int(int)> snap_save_fn;
+        std::function<void(int, int)> snap_restore_fn;
+        std::function<void(int, int, int)> snap_fork_fn;
+        std::function<void(int)> snap_free_fn;
+        int snap_capacity() const override { return snap_cap; }
+        int snap_save(int slot) override { return snap_save_fn(slot); }
+        void snap_restore(int slot, int id) override { snap_restore_fn(slot, id); }
+        void snap_fork(int dst, int src, int id) override { snap_fork_fn(dst, src, id); }
+        void snap_free(int id) override { snap_free_fn(id); }
         int slots() const override { return ns; }
         int64_t capacity() const override { return cap; }
         int64_t vocab() const override { return V; }
@@ -3099,6 +3229,7 @@ int main(int argc, char **argv) {
       sm_engine.pos_fn = [&](int slot) -> int64_t { return S[0]->sts.at(static_cast<size_t>(slot))->pos; };
       sm_engine.begin_fn = [&](int slot) {
         if (tp4_ex) tp4_ex->begin_request();
+        if (slot == 0) pfx.ok = false;  // c809: the single path's session lives on slot 0 (its marks); another slot's sequence never writes slot 0's pool rows or rings
         for (auto &s : S) {
           s->sts.at(static_cast<size_t>(slot))->reset(s->dev->compute());
           s->fwd->set_tap(nullptr);
@@ -3111,6 +3242,7 @@ int main(int argc, char **argv) {
       sm_engine.prefill_fn = [&](int slot, const int32_t *ids, int n, std::vector<float> &last) {
         E::HashState *hs = sm_hs.at(static_cast<size_t>(slot)).get();
         if (!hs) throw std::runtime_error("step bridge: prefill on slot " + std::to_string(slot) + " before begin");
+        if (slot == 0) pfx.ok = false;  // c809
         c749_mask = 0;
         hs->push_tokens(ids, n);
         last = tp4_call(ids, n, *hs, nullptr, false, false, 0, nullptr, slot);
@@ -3120,12 +3252,79 @@ int main(int argc, char **argv) {
         std::vector<E::HashState *> hss(sl.size());
         for (size_t r = 0; r < sl.size(); ++r) {
           hss[r] = sm_hs.at(static_cast<size_t>(sl[r])).get();
+          if (sl[r] == 0) pfx.ok = false;  // c809
           if (!hss[r]) throw std::runtime_error("step bridge: step on slot " + std::to_string(sl[r]) + " before begin");
           hss[r]->push_tokens(&ids[r], 1);
         }
         c749_mask = 0;
         out = tp4_multi_call(sl, ids, hss, nullptr);
         if (tp4_ex) tp4_ex->check_peer();
+      };
+      // c809 prefix cache for the step bridge (B-Line's BatchEngine decides what to cache and match; Qwen's StepModel snapshot contract): a snapshot = the slot's small state
+      // (window rings + compressor carry, ~6 MiB over the 4 stages) + its position. The pool rows are append-only, so a slot restored to a snapshot's position needs only that state
+      // (and its Engram history truncated to the position). snap_fork copies the pool rows below the position to another slot. XEN_DS41_SNAP_CAP = number of snapshots (default 0 = off).
+      struct Snap {
+        bool used = false;
+        int64_t pos = 0;
+        std::vector<std::vector<uint8_t>> blob;  // per stage
+      };
+      std::vector<Snap> snaps;
+      {
+        const int cap = env_or("XEN_DS41_SNAP_CAP").empty() ? 96 : std::max(0, std::atoi(env_or("XEN_DS41_SNAP_CAP").c_str()));  // c809: default 96 snapshots (~20 MiB each of host memory); 0 = no step-bridge prefix cache
+        snaps.resize(static_cast<size_t>(cap));
+        sm_engine.snap_cap = cap;
+        if (cap > 0) std::printf("c809: step-bridge prefix cache on: %d snapshots of %.2f MiB (host memory)\n", cap,
+                                 [&] { double b = 0; for (auto &st : S) b += static_cast<double>(st->sts[0]->small_bytes()); return b / 1048576.0; }());
+      }
+      sm_engine.snap_save_fn = [&](int slot) -> int {
+        for (size_t i = 0; i < snaps.size(); ++i) {
+          if (snaps[i].used) continue;
+          Snap &sn = snaps[i];
+          sn.blob.resize(S.size());
+          for (size_t si = 0; si < S.size(); ++si) {
+            auto &st = *S[si]->sts.at(static_cast<size_t>(slot));
+            sn.blob[si].resize(static_cast<size_t>(st.small_bytes()));
+            st.save_small(S[si]->dev->compute(), sn.blob[si].data());
+          }
+          sn.pos = S[0]->sts.at(static_cast<size_t>(slot))->pos;
+          sn.used = true;
+          return static_cast<int>(i);
+        }
+        return -1;
+      };
+      sm_engine.snap_restore_fn = [&](int slot, int id) {
+        Snap &sn = snaps.at(static_cast<size_t>(id));
+        if (!sn.used) throw std::runtime_error("snap_restore: snapshot " + std::to_string(id) + " is free");
+        if (slot == 0) pfx.ok = false;  // c809
+        E::HashState *hs = sm_hs.at(static_cast<size_t>(slot)).get();
+        if (!hs || hs->size() < sn.pos) throw std::runtime_error("snap_restore: the slot's history is shorter than the snapshot");
+        for (size_t si = 0; si < S.size(); ++si) {
+          auto &st = *S[si]->sts.at(static_cast<size_t>(slot));
+          st.load_small(S[si]->dev->compute(), sn.blob[si].data());
+          st.pos = sn.pos;
+        }
+        hs->truncate(sn.pos);
+      };
+      sm_engine.snap_fork_fn = [&](int dst, int src, int id) {
+        Snap &sn = snaps.at(static_cast<size_t>(id));
+        if (!sn.used) throw std::runtime_error("snap_fork: snapshot " + std::to_string(id) + " is free");
+        if (dst == 0) pfx.ok = false;  // c809
+        E::HashState *hsrc = sm_hs.at(static_cast<size_t>(src)).get();
+        if (!hsrc || hsrc->size() < sn.pos) throw std::runtime_error("snap_fork: the source's history is shorter than the snapshot");
+        for (size_t si = 0; si < S.size(); ++si) {
+          auto &dd = *S[si]->sts.at(static_cast<size_t>(dst));
+          dd.copy_pool_rows(S[si]->dev->compute(), *S[si]->sts.at(static_cast<size_t>(src)), sn.pos);
+          dd.load_small(S[si]->dev->compute(), sn.blob[si].data());
+          dd.pos = sn.pos;
+        }
+        sm_hs[static_cast<size_t>(dst)] = std::make_unique<E::HashState>(*hsrc);
+        sm_hs[static_cast<size_t>(dst)]->truncate(sn.pos);
+      };
+      sm_engine.snap_free_fn = [&](int id) {
+        Snap &sn = snaps.at(static_cast<size_t>(id));
+        sn.used = false;
+        sn.blob.clear();
+        sn.blob.shrink_to_fit();
       };
       c764::StepServer sm_server(sm_engine);
 

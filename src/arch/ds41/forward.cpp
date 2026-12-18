@@ -264,6 +264,10 @@ Forward::Forward(sycl::queue &q, DeviceAllocator &a, const d::Config &c, const s
   if (o.tp_ranks > 1) check_tp_geometry(c, o.tp_ranks);  // c750: TP4 geometry the slices assume (c757: the same check runs in set_tp4 against the exchange)
   idx_stride_ = index_stride(c, layers, std::max<int64_t>(o.max_ctx, o.plan_ctx));
   engram_ = xenithium::ds41::engram::enabled();
+  {  // c841: prompt-chunk Engram prefetch (default ON; XEN_DS41_ENGRAM_CHUNK_PREFETCH=0 = the synchronous E::step path)
+    eg_chunk_prefetch_ = xenithium::ds41::engram::chunk_prefetch_enabled();
+    if (engram_) std::fprintf(stderr, "c841: Engram chunk prefetch %s (host gather/dequant on a helper thread from the call start; XEN_DS41_ENGRAM_CHUNK_PREFETCH=0 turns it off)\n", eg_chunk_prefetch_ ? "ON" : "OFF");
+  }
   cand_ = cand::enabled();
   idx_fast_ = ifast::enabled();
   core_fast_ = cfast::enabled();
@@ -760,8 +764,11 @@ void Forward::engram_prefetch_join() {
   if (egpre_ && egpre_->th.joinable()) egpre_->th.join();
 }
 
-// c749: at the start of a TP4 call of <= 8 rows (decode / verify) gather + dequantise the Engram rows of every Engram layer on a helper thread: the token ids of
-// the call are known now, the layers (1 and 14) come later. Same functions as E::step (gather_emb), so the rows are bit-identical.
+// c749: at the start of a TP4 call gather + dequantise the Engram rows of every Engram layer on a helper thread: the token ids of the call are known now, the
+// layers (1 and 14) come later. Same functions as E::step (gather_emb), so the rows are bit-identical.
+// c749 used it for decode / verify (n <= kMaxVerify); c841 uses the same helper for PROMPT CHUNKS (n up to max_rows): for a 512-row chunk layer 1 comes after
+// layer 0's compute and layer 14 after layer 13's, so the host gather + dequant (the Engram phase's 0.097 ms/token in the host-exchange profile) runs while the
+// card computes instead of holding the call; the upload is the async memcpy in layer_tp4 (pinned staging, no q_.wait()). The staging is sized for max_rows.
 void Forward::engram_prefetch_start(int n, int64_t pos0) {
   namespace E = xenithium::ds41::engram;
   engram_prefetch_join();
@@ -780,7 +787,9 @@ void Forward::engram_prefetch_start(int n, int64_t pos0) {
   const E::Geometry g = eg_ids_->geometry();
   E::RowSource *rows = eg_rows_;
   {  // c757: pinned staging (a pageable std::vector can be read by the async copy after it was reused; pinned memory like the embed staging, one slot per Engram layer, sized for the largest window)
-    const size_t need = static_cast<size_t>(SeqState::kMaxVerify) * static_cast<size_t>(g.emb());
+    // c841: the largest window is max_rows (a prompt chunk), not kMaxVerify; 2 slots x 512 x 6144 bf16 = 12.6 MiB of host pinned RAM, no VRAM
+    const size_t cap_rows = std::max(static_cast<size_t>(o_.max_rows), static_cast<size_t>(SeqState::kMaxVerify));
+    const size_t need = cap_rows * static_cast<size_t>(g.emb());
     if (p.cap_elems < need) {
       for (uint16_t *x : p.emb) if (x) sycl::free(x, q_);
       p.emb.clear();
@@ -1291,6 +1300,7 @@ void Forward::layer(const ModelWeights &w, const LayerWeights &lw, const ExpertS
     ca.win = verify ? s_.as<uint16_t>("ring_rows") : (prefill ? kv_lin : st.ring(L));
     ca.win_tok_stride = verify ? static_cast<int64_t>(A::kWindow) * A::kD : 0;  // c555: row t reads its own window copy
     ca.lin0 = lin0;
+    ca.pool_host = st.host();  // c840: a host-tier compressed pool (XEN_DS41_KV_HOST) keeps the scalar core (XMX reads host rows too slowly)
     if (role.ratio) {
       ca.pool = st.pool(role.kv_from);
       if (st.fp4()) ca.poolq = st.pool_q(role.kv_from), ca.pools = st.pool_s(role.kv_from);
@@ -2308,6 +2318,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     ca.win = verify ? s_.as<uint16_t>("ring_rows") : (prefill ? kv_lin : st.ring(L));
     ca.win_tok_stride = verify ? static_cast<int64_t>(A::kWindow) * A::kD : 0;  // c742: row t reads its own window copy
     ca.lin0 = lin0;
+    ca.pool_host = st.host();  // c840: a host-tier compressed pool (XEN_DS41_KV_HOST) keeps the scalar core (XMX reads host rows too slowly)
     if (role.ratio) {
       ca.pool = st.pool(role.kv_from);
       if (st.fp4()) ca.poolq = st.pool_q(role.kv_from), ca.pools = st.pool_s(role.kv_from);
@@ -2337,6 +2348,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
         cu.win = seq_of(u).ring(L);
         cu.win_tok_stride = 0;
         cu.lin0 = pos_of(u);
+        cu.pool_host = seq_of(u).host();  // c840: per-user host-tier pool -> scalar core (see ca.pool_host)
         if (role.ratio) {
           cu.pool = seq_of(u).pool(role.kv_from);
           if (seq_of(u).fp4()) cu.poolq = seq_of(u).pool_q(role.kv_from), cu.pools = seq_of(u).pool_s(role.kv_from);
@@ -2727,7 +2739,9 @@ std::vector<float> Forward::run_stage_tp4(const ModelWeights &w, SeqState &st, c
     Forward *f;
     ~PrefetchGuard() { f->engram_prefetch_join(); }
   } prefetch_guard{this};
-  if ((c749_ & kC749Prefetch) && engram_ && eg_ids_ && eg_rows_ && n <= SeqState::kMaxVerify) engram_prefetch_start(n, pos0);
+  // c841: decode / verify (n <= kMaxVerify) keep the c749 bit; a prompt chunk (n > kMaxVerify, up to max_rows) prefetches by default (XEN_DS41_ENGRAM_CHUNK_PREFETCH=0 = off)
+  const bool eg_prefetch = xenithium::ds41::engram::prefetch_for_call(engram_, eg_ids_ != nullptr, eg_rows_ != nullptr, n <= SeqState::kMaxVerify, (c749_ & kC749Prefetch) != 0, eg_chunk_prefetch_);
+  if (eg_prefetch) engram_prefetch_start(n, pos0);
   else if (egpre_) egpre_->pos0 = -1;
   const auto hp1 = HpClock::now();  // end of "pre": history checks + prefetch start
   // c774: a draft-tree call (set_tree): row r at position pos0 + depth(r); a chain-shaped tree is a plain call

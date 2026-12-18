@@ -36,6 +36,19 @@ inline bool enabled() {
   return e && *e && std::string(e) != "0";
 }
 
+// c841: Engram prefetch of prompt chunks (Forward::engram_prefetch_start). A TP4 call gathers + dequantises the rows of every Engram layer on a helper thread from
+// the call start (the token ids are known then); the hash ids themselves are still taken on the calling thread. Decode / verify (n <= SeqState::kMaxVerify) keeps
+// the c749 bit; a prompt chunk (n above it, up to max_rows: the 512-row chunks of the 1M read) prefetches by default and XEN_DS41_ENGRAM_CHUNK_PREFETCH=0 is the
+// kill switch (the old synchronous gather + q_.wait() upload). Pure policy so the host gate checks the truth table; only scheduling changes, the rows are the same.
+inline bool chunk_prefetch_enabled() {
+  const char *e = std::getenv("XEN_DS41_ENGRAM_CHUNK_PREFETCH");
+  return !(e && std::strcmp(e, "0") == 0);
+}
+inline bool prefetch_for_call(bool engram, bool history, bool rows, bool decode_window, bool c749_prefetch, bool chunk_prefetch) {
+  if (!engram || !history || !rows) return false;
+  return decode_window ? c749_prefetch : chunk_prefetch;
+}
+
 struct Geometry {
   int dim = 5120, hc = 4, heads = 8, ngram = 4, head_dim = 256, block = 32;
   double eps = 1e-20, clamp = 1e-6;

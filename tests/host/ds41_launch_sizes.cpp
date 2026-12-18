@@ -141,9 +141,25 @@ int main() {
     t.check(L::pf_q8_gate_up(R, s.topk, s.n_routed, nc).items() == L::pf_tp_gate_up(R, s.topk, s.n_routed, nc).items() && L::pf_q8_down(R, s.topk, s.n_routed, hc).items() == L::pf_tp_down(R, s.topk, s.n_routed, hc).items(), "PfQ8: same tile geometry as PfTp");
     t.check(L::pf_q8_quant(R, s.topk, s.n_routed, std::max<uint64_t>(s.hidden, s.moe_inter)).items() < L::kIntMax && L::pf_q8_combine(R, hc).items() < L::kIntMax, "PfQ8: quantiser and combine thread counts at 64k rows fit int");
     t.check(nc % 8 == 0 && hc % 8 == 0 && s.moe_inter % 256 == 0, "PfEx: slice widths are multiples of KC = 8 (the kernels throw otherwise)");
-    t.check(L::trunk_xmx(R, s.q_dim() / 4).items() == (R / 32) * (s.q_dim() / 4 / 16), "TrunkGemmK: one thread per (32 rows, 16 columns)");
+    // c840: the auto tile (trunk_tile): at 64k rows the 32-row x 32-column tile is chosen (2048 mtiles x 256 column tiles); a 32-row call keeps 32 x 16
+    t.check(L::trunk_xmx(R, s.q_dim() / 4).items() == (R / 32) * (s.q_dim() / 4 / 32), "TrunkGemmK: c840 auto tile at 64k rows = one thread per (32 rows, 32 columns)");
+    t.check(L::trunk_xmx(32, 2048).items() == 128, "TrunkGemmK: a 32-row call keeps the 32 x 16 tile (128 work-items for 2048 columns)");
+    t.check(L::trunk_xmx_tile(R, s.q_dim() / 4).items() == (R / 32) * (s.q_dim() / 4 / 16), "TrunkGemmTileK: the worst-case grid is the c691 32-row x 16-column tile (any larger tile has fewer work-items)");
+    // c840: the tile policy itself (the c840 one-card bench picked it: 32 x 32 on the wide prompt projections, 32 x 16 on the narrow ones)
+    {
+      namespace txl = xenithium::kernels::ds41::trunk_xmx;
+      t.check(txl::trunk_tile(512, 128).mb == 32 && txl::trunk_tile(512, 128).nc == 2, "c840 trunk tile: wo_a at R=512 -> 32 rows x 32 columns (1024 work-items)");
+      t.check(txl::trunk_tile(512, 80).nc == 2, "c840 trunk tile: wo_b at R=512 -> 32 x 32 (640 work-items)");
+      t.check(txl::trunk_tile(512, 512).nc == 2, "c840 trunk tile: wq_b at R=512 -> 32 x 32 (4096 work-items)");
+      t.check(txl::trunk_tile(512, 20).mb == 32 && txl::trunk_tile(512, 20).nc == 1, "c840 trunk tile: wq_a at R=512 -> 32 x 16 (160 items at nc=2 is under the 512 floor)");
+      t.check(txl::trunk_tile(512, 8).nc == 1, "c840 trunk tile: wkv at R=512 -> 32 x 16");
+      t.check(txl::trunk_tile(1024, 20).nc == 1, "c840 trunk tile: wq_a at R=1024 -> 32 x 16 (320 items)");
+      t.check(txl::trunk_tile(1024, 80).nc == 2, "c840 trunk tile: wo_b at R=1024 -> 32 x 32");
+      t.check(txl::trunk_tile(64, 80).nc == 1, "c840 trunk tile: a 64-row chunk of wo_b keeps 32 x 16 (80 items)");
+      t.check(txl::trunk_tile_ku(1280) == 2 && txl::trunk_tile_ku(5120) == 2, "c840 trunk tile: k batch 32 for the real k (all multiples of 32)");
+    }
     for (const auto &r : {L::pf_tp_gate_up(R, s.topk, s.n_routed, nc), L::pf_tp_down(R, s.topk, s.n_routed, hc), L::pf_tp_act(R, s.topk, nc), L::pf_tp_combine(R, hc), L::pf_ex_gate_up(R, s.topk, s.n_routed, nc), L::pf_ex_down(R, s.topk, s.n_routed, hc), L::pf_ex_gate_up_fast(R, s.topk, s.n_routed, nc), L::pf_ex_down_fast(R, s.topk, s.n_routed, hc),
-                          L::trunk_xmx(R, s.q_dim() / 4), L::pf_q8_quant(R, s.topk, s.n_routed, std::max<uint64_t>(s.hidden, s.moe_inter)), L::pf_q8_gate_up(R, s.topk, s.n_routed, nc), L::pf_q8_down(R, s.topk, s.n_routed, hc), L::pf_q8_combine(R, hc)})
+                          L::trunk_xmx(R, s.q_dim() / 4), L::trunk_xmx_tile(R, s.q_dim() / 4), L::pf_q8_quant(R, s.topk, s.n_routed, std::max<uint64_t>(s.hidden, s.moe_inter)), L::pf_q8_gate_up(R, s.topk, s.n_routed, nc), L::pf_q8_down(R, s.topk, s.n_routed, hc), L::pf_q8_combine(R, hc)})
       if (r.items() > mx[r.kernel].items) mx[r.kernel] = {r.items(), r.g0, r.g1, r.groups0(), r.groups1(), "c763 tp4 prefill 64k rows"};
   }
   for (const auto &kv : mx) t.check(kv.second.items < (1ull << 50), kv.first + ": the item count fits 64 bits with room (" + commas(kv.second.items) + ")");

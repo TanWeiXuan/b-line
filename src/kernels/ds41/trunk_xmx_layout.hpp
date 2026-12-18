@@ -90,6 +90,23 @@ inline void note_taken(const char *family, int rows, int n, int k) {
 inline constexpr int m_tiles(int rows) { return (rows + kRows - 1) / kRows; }
 inline constexpr int n_tiles(int n) { return n / kCols; }
 
+// c840: tile of the trunk XMX GEMM (one work-item = mb rows x nc*16 columns; 32 x 16 = the c691 tile). The row tile (mb = 32 / 64 / 96) decodes each
+// weight tile once per mb rows instead of once per 32; the column tile (nc = 1 / 2 / 4) loads each activation row once per nc columns instead of once per
+// 16 (the activation traffic dominates: every output row is read once per output-column tile). The k batch is 32 k per activation load whenever k permits
+// (plain_shape_ok / grouped_shape_ok require k % 32 == 0, so every supported shape does). Every row keeps its own DPAS chain and the k order is the same
+// for every tile: the outputs are BIT-IDENTICAL to the c691 kernel. The shape predicates above stay conservative (they check the 32-row grid).
+inline constexpr int kTileItems64 = 512;  // work-items at nc = 2 needed for the 32-column tile (wo_a 1024, wo_b 640, wq_b 4096 at R = 512; wq_a 160, wkv 64 stay at nc = 1)
+struct TrunkTile {
+  int mb, nc;
+};
+inline TrunkTile trunk_tile(int rows, int ntiles) {
+  // c840 one-card bench (R=512 / 1024, the five TP4 shapes): the 32-row x 32-column tile with a 32-k batch wins wherever the grid fills the device;
+  // the narrow projections (wq_a n=320 -> 160 items at nc=2, wkv n=128 -> 64) keep the 32 x 16 tile. 64 / 96-row tiles are selectable by env, not auto.
+  if (rows >= 32 && ((rows + 31) / 32) * (ntiles / 2) >= kTileItems64) return {32, 2};
+  return {32, 1};
+}
+inline int trunk_tile_ku(int kg) { return (kg % 32 == 0) ? 2 : 1; }
+
 // VNNI / DPAS layouts (same as src/kernels/pack.cpp dense_offset and src/kernels/gemm/dense.cpp):
 //   B operand: simd<bf16, 256> = 16 columns x 16 k; bf16 element (k, col) is at (k/2)*32 + col*2 + (k&1);
 //              as uint32 dwords, k pair kp = k/2 and column col are at kp*16 + col.

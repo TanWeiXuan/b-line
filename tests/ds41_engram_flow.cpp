@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "arch/ds41/runtime_plan.hpp"
@@ -369,6 +370,87 @@ void test_step() {
   check(throws([&] { E::step(g, hs, rows, 1, 0, 0, 2048, ops); }), "n = 0 throws");
 }
 
+// ---- 4b. prompt-chunk prefetch (c841) -------------------------------------------------------------------------------------------------------
+// The 1M read's Engram phase was the host gather + dequant on the calling thread per layer (the c831 1M profile ran c749=0 and n=512 > kMaxVerify=16, so the
+// c749 decode prefetch never ran). c841 gathers both Engram layers on a helper thread from the call start: here the policy truth table and the mechanism
+// (512 tokens x 24 rows x 2 layers: helper-thread gather_emb == the synchronous path bit for bit; the chunk's hash ids == the one-shot ids). The Forward wiring
+// itself is card-tested (ENGRAM-IO-REPORT.md).
+void test_chunk_prefetch() {
+  std::printf("[chunk prefetch] policy, switch and helper-thread gather at 512 rows\n");
+  unsetenv("XEN_DS41_ENGRAM_CHUNK_PREFETCH");
+  check(E::chunk_prefetch_enabled(), "chunk prefetch: unset = on (default)");
+  setenv("XEN_DS41_ENGRAM_CHUNK_PREFETCH", "0", 1);
+  check(!E::chunk_prefetch_enabled(), "chunk prefetch: '0' = off (kill switch)");
+  setenv("XEN_DS41_ENGRAM_CHUNK_PREFETCH", "1", 1);
+  check(E::chunk_prefetch_enabled(), "chunk prefetch: '1' = on");
+  setenv("XEN_DS41_ENGRAM_CHUNK_PREFETCH", "", 1);
+  check(E::chunk_prefetch_enabled(), "chunk prefetch: empty = on");
+  unsetenv("XEN_DS41_ENGRAM_CHUNK_PREFETCH");
+  // decode / verify keeps the c749 bit; a prompt chunk takes the chunk flag and ignores that bit (the 1M profile ran c749=0, n=512)
+  check(E::prefetch_for_call(true, true, true, true, true, false), "decode: c749 bit on -> prefetch (chunk flag off is irrelevant)");
+  check(!E::prefetch_for_call(true, true, true, true, false, true), "decode: c749 bit off -> no prefetch (chunk flag on is irrelevant)");
+  check(E::prefetch_for_call(true, true, true, false, false, true), "chunk n=512: c749=0, chunk flag on -> prefetch");
+  check(E::prefetch_for_call(true, true, true, false, true, true), "chunk n=512: prefetch regardless of the c749 bit");
+  check(!E::prefetch_for_call(true, true, true, false, false, false), "chunk n=512: kill switch off -> no prefetch");
+  check(!E::prefetch_for_call(true, true, true, false, true, false), "chunk n=512: the c749 bit does not enable chunks when the kill switch is off");
+  check(!E::prefetch_for_call(false, true, true, false, true, true), "Engram off -> no prefetch");
+  check(!E::prefetch_for_call(true, false, true, false, true, true), "no token history -> no prefetch");
+  check(!E::prefetch_for_call(true, true, false, false, true, true), "no row source -> no prefetch");
+
+  // the mechanism at chunk scale: 512 tokens, 2 layers, 24 rows per token (the 1M read's 512-row chunk). A deterministic table: no fixture, no disk, no device.
+  const E::Geometry g;
+  struct FnRows : E::RowSource {
+    void gather(int l, const int64_t *ids, size_t n, uint8_t *w, uint8_t *s) override {
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t id = static_cast<uint64_t>(ids[i]);
+        for (int j = 0; j < 256; ++j) w[i * 256 + static_cast<size_t>(j)] = static_cast<uint8_t>((id * 131u + static_cast<uint64_t>(j) * 7u + static_cast<uint64_t>(l) * 17u) & 0xffu);
+        for (int b = 0; b < 8; ++b) s[i * 8 + static_cast<size_t>(b)] = static_cast<uint8_t>(120 + ((id >> (8 * b)) & 7u));
+      }
+    }
+    int64_t rows(int) const override { return int64_t{1} << 40; }
+  } tbl;
+  std::vector<int64_t> primes(48), mult = {3, 5, 7, 9, 11, 13, 15, 17};
+  for (size_t i = 0; i < 48; ++i) primes[i] = static_cast<int64_t>(1000003 + 2 * i);
+  std::vector<int64_t> map(400000);
+  for (size_t i = 0; i < map.size(); ++i) map[i] = static_cast<int64_t>(i % 99092);
+  E::HashState hs(g, {1, 14}, primes, mult, 2, map);
+  std::mt19937 rng(841);
+  std::vector<int32_t> toks(512);
+  for (int32_t &t : toks) t = static_cast<int32_t>(rng() % map.size());
+  hs.push_tokens(toks.data(), 512);
+  // the chunk's ids equal one-shot ids (positions do not depend on the chunking)
+  std::vector<int64_t> one(static_cast<size_t>(512) * 24), part(one.size());
+  hs.ids(1, 0, 512, one.data());
+  E::HashState hs2(g, {1, 14}, primes, mult, 2, map);
+  hs2.push_tokens(toks.data(), 512);
+  hs2.ids(1, 0, 256, part.data());
+  hs2.ids(1, 256, 256, part.data() + 256 * 24);
+  check(std::memcmp(one.data(), part.data(), one.size() * 8) == 0, "512-row chunk ids == two 256-row chunks == the whole history's ids (layer 1)");
+  // sync gather_emb vs a helper thread writing its own buffer, both layers, 512 rows: same code, so the rows must be identical
+  std::vector<int64_t> h14(one.size());
+  hs.ids(14, 0, 512, h14.data());
+  const size_t emb_elems = static_cast<size_t>(512) * g.emb();
+  std::vector<uint16_t> sync1(emb_elems), sync14(emb_elems), thr1(emb_elems), thr14(emb_elems);
+  E::gather_emb(g, tbl, 1, one.data(), 512, sync1.data());
+  E::gather_emb(g, tbl, 14, h14.data(), 512, sync14.data());
+  std::string err;
+  std::thread th([&] {
+    try {
+      E::gather_emb(g, tbl, 1, one.data(), 512, thr1.data());
+      E::gather_emb(g, tbl, 14, h14.data(), 512, thr14.data());
+    } catch (const std::exception &ex) {
+      err = ex.what();
+    }
+  });
+  th.join();
+  check(err.empty(), "helper thread: no exception");
+  check(std::memcmp(sync1.data(), thr1.data(), emb_elems * 2) == 0 && std::memcmp(sync14.data(), thr14.data(), emb_elems * 2) == 0,
+        "helper-thread gather_emb of 512 x 24 x 2 rows == the synchronous path bit for bit (12.6 MiB of bf16)");
+  bool nonzero = false;
+  for (size_t i = 0; i < emb_elems && !nonzero; i += 4096) nonzero = sync1[i] != 0 || sync14[i] != 0;
+  check(nonzero, "the gathered rows are not all zero (the compare above is not vacuous)");
+}
+
 // ---- 5. gate maths -------------------------------------------------------------------------------------------------------------------------
 void test_gate_math() {
   std::printf("[gate] the device kernel's float maths vs the double oracle\n");
@@ -521,6 +603,7 @@ int main() {
   test_hash(fix);
   test_rows();
   test_step();
+  test_chunk_prefetch();
   test_gate_math();
   test_golden(gold, fix);
   std::printf("ds41-engram-flow: %d passed, %d failed, %d section(s) skipped (fixtures)\n", g_pass, g_fail, g_skip);

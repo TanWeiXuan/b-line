@@ -17,6 +17,7 @@
 #include "attention/topk_wg.hpp"
 #include "attn.hpp"
 #include "ds41/id_range_guard.hpp"
+#include "ds41/idx_xmx.hpp"
 
 namespace xenithium::kernels::ds41 {
 namespace A = xenithium::ds41::attn;
@@ -101,6 +102,7 @@ inline uint32_t group_floor(sycl::nd_item<1> it, const T::SelSlm &m, const uint3
 sycl::event attn_idx_score_fast(sycl::queue &q, const A::IdxScoreArgs &args, uint32_t *tm, uint32_t *bm, uint32_t *bk) {
   ::xenithium::arch::ds41::note_launch();
   using namespace A;
+  if (idx_xmx_enabled() && idx_xmx_supported(args)) return attn_idx_score_xmx(q, args, tm, bm, bk);  // c840: XEN_DS41_IDX_XMX=1, default off (full-row bf16 keys only)
   if (!args.q || !args.w || !(args.keys || args.keysq) || !args.visible || !args.score) throw std::invalid_argument("attn_idx_score_fast: missing buffer");
   const bool cand = args.cblk != nullptr;
   if (cand && (!args.ncblk || args.cblk_w < 1)) throw std::invalid_argument("attn_idx_score_fast: candidate variant needs cblk, cblk_w, ncblk");

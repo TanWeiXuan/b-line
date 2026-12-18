@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "ds41/trunk_xmx_layout.hpp"
+
 namespace xenithium::arch::ds41::launch {
 
 inline constexpr uint64_t kIntMax = 2147483647ull;    // what -fsycl-id-queries-range=int allows
@@ -208,8 +210,27 @@ inline Range pf_ex_gate_up_fast(uint64_t rows, uint64_t topk, uint64_t E, uint64
 inline Range pf_ex_down_fast(uint64_t rows, uint64_t topk, uint64_t E, uint64_t hc, uint64_t kc = 8) { return r1("PfExDownFastK", pf_tp_max_tiles(rows, topk, E) * (hc / kc) * kc * 16, kc * 16); }
 inline Range pf_tp_act(uint64_t rows, uint64_t topk, uint64_t nc) { return r1("PfTpActK", rows * topk * nc, 1); }
 inline Range pf_tp_combine(uint64_t rows, uint64_t hc) { return r1("PfTpCombineK", rows * hc, 1); }
+// src/kernels/ds41/trunk_xmx.cpp (c691 dense fp8 GEMM on XMX; c763 XEN_DS41_PF_TRUNK for TP4 prompt chunks): one thread per (tile rows, tile columns)
+// with the c840 auto tile (ds41/trunk_xmx_layout.hpp: 32 rows x 32 columns when the grid fills the device, 32 x 16 otherwise; the c691 tile is the
+// worst case for the item count), rounded up to 4.
+inline Range trunk_xmx(uint64_t rows, uint64_t ncols) {
+  const auto t = xenithium::kernels::ds41::trunk_xmx::trunk_tile(static_cast<int>(rows), static_cast<int>(ncols / 16));
+  const uint64_t items = ((rows + static_cast<uint64_t>(t.mb) - 1) / static_cast<uint64_t>(t.mb)) * (ncols / 16 / static_cast<uint64_t>(t.nc));
+  return r1("TrunkGemmK", (items + 3) / 4 * 4, 4);
+}
+// c840: the tile kernel (TrunkGemmTileK, src/kernels/ds41/trunk_xmx.cpp): any env / bench tile; the largest item count is the 32-row x 16-column grid
+// (a 64 / 96-row tile or a 2 / 4-column tile has fewer work-items), and the k batch does not change the grid.
+inline Range trunk_xmx_tile(uint64_t rows, uint64_t ncols) { const uint64_t items = ((rows + 31) / 32) * (ncols / 16); return r1("TrunkGemmTileK", (items + 3) / 4 * 4, 4); }
 // src/kernels/ds41/trunk_xmx.cpp (c691 dense fp8 GEMM on XMX; c763 XEN_DS41_PF_TRUNK for TP4 prompt chunks): one thread per (32 rows, 16 output columns), rounded up to 4.
-inline Range trunk_xmx(uint64_t rows, uint64_t ncols) { const uint64_t items = ((rows + 31) / 32) * (ncols / 16); return r1("TrunkGemmK", (items + 3) / 4 * 4, 4); }
+// c840: src/kernels/ds41/idx_xmx.cpp (XEN_DS41_IDX_XMX=1, default off): the full-row bf16-key indexer score on XMX, one thread per (2 tokens, 16-key tile);
+// the tile count is padded to a multiple of 4 (work-group), the global range to a multiple of 4. Same shape as attn_idx_score_fast's rows.
+inline Range idx_score_xmx(uint64_t tokens, uint64_t width) {
+  const uint64_t items = ((tokens + 1) / 2) * ((((width + 15) / 16) + 3) / 4 * 4);
+  return r1("IdxScoreXmxK", (items + 3) / 4 * 4, 4);
+}
+// c840: src/kernels/ds41/attn_core_xmx.cpp (XEN_DS41_CORE_XMX=1, default off): the prefill attention part kernel on XMX, work-group 8 ESIMD threads
+// per (token, head group, split) - the same grid as attn_core_part_fast, 8 threads per group instead of 256.
+inline Range attn_core_part_xmx(uint64_t tokens, uint64_t hgroups, uint64_t nsplit) { return r1("AttnCoreXmxK", tokens * hgroups * nsplit * 8, 8); }
 
 // ---- the model's shape -----------------------------------------------------------------------------------------------------------
 struct Shape {
@@ -253,6 +274,7 @@ inline std::vector<Range> layer_launches(const Shape &s, uint64_t rows, uint64_t
     v.push_back(attn_idx_score(rows, idx_rows));
     v.push_back(attn_idx_block_select(rows));
     v.push_back(attn_idx_select(rows));
+    v.push_back(idx_score_xmx(rows, idx_rows));          // c840 XEN_DS41_IDX_XMX (default off) replaces the score above for full-row bf16-key calls
     v.push_back(attn_idx_score_fast(rows, idx_rows));    // XEN_DS41_IDX_FAST (default ON) replaces the three above; same ranges
     v.push_back(attn_idx_block_select_fast(rows));
     v.push_back(attn_idx_select_fast(rows));
@@ -261,6 +283,7 @@ inline std::vector<Range> layer_launches(const Shape &s, uint64_t rows, uint64_t
   v.push_back(attn_core_merge(rows, hg));
   v.push_back(attn_core_part_fast(rows, hg, s.core_nsplit));    // XEN_DS41_CORE_FAST (default ON) replaces the two above; same shape, part kernel at work-group 256
   v.push_back(attn_core_merge_fast(rows, hg));
+  v.push_back(attn_core_part_xmx(rows, hg, s.core_nsplit));    // c840 XEN_DS41_CORE_XMX (default off) replaces the part kernel for prefill bf16-pool calls; same partials, shared merge
   v.push_back(attn_core_part_dec(rows, hg, s.core_nsplit));  // c733 XEN_DS41_ATTN_DEC replaces the two above
   v.push_back(attn_core_merge_dec(rows, hg));
   v.push_back(attn_mla_part(rows, s.core_nsplit > 10 ? s.core_nsplit : 10));  // the engine launches kExtSplits = 10 splits (the scratch is sized for them)  // c754 XEN_DS41_EXT_ATTN replaces the core part + merge on decode / verify / drafter rows

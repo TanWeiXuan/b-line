@@ -159,6 +159,9 @@ struct CoreArgs {
   const uint16_t *pool = nullptr;    // compressed rows of the source layer; token t's at pool + t * pool_tok_stride
   int64_t pool_tok_stride = 0;
   const uint8_t *poolq = nullptr, *pools = nullptr;  // c715: nvfp4 pool of the source layer (codes [n][256], e4m3 scales [n][32]) INSTEAD of pool; one sequence for every token
+  bool pool_host = false;            // c840: the compressed pool is pinned HOST memory (XEN_DS41_KV_HOST, the 8x1M preset's nvfp4 + host rows): the XMX
+                                     // part kernel's 8-thread K load reads host rows too slowly (bench: VRAM 1.32x -> host 1.00x; in-engine 1.42x slower),
+                                     // so core_xmx_supported refuses it and the scalar fast core runs instead
   const int32_t *cid = nullptr;      // [tok][cid_w] selected rows (nullptr: window only)
   int cid_w = 0;
   const int32_t *ncid = nullptr;     // [tok] valid ids

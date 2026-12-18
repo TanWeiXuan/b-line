@@ -5,6 +5,9 @@
 #include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#ifdef XENITHIUM_NEMOCHONK
+#include "xenithium/arch/nemochonk/arch.hpp"
+#endif
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/model/arch.hpp"
@@ -57,6 +60,9 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::llama::entry(),
       arch::flint::entry(),
       arch::deepseek41::entry(),
+#ifdef XENITHIUM_NEMOCHONK
+      arch::nemochonk::entry(),
+#endif
   };
   return entries;
 }

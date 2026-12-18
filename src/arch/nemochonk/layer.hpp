@@ -1,0 +1,46 @@
+#pragma once
+#include <sycl/sycl.hpp>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <cstddef>
+#include <stdexcept>
+
+namespace xenithium::nemochonk {
+struct Tensor {
+  void *data{};
+  size_t bytes{};
+  int k{}, n{}, experts{};
+  bool bf16{};
+};
+
+// Owns all per-layer USM including state. Input and output buffers are device
+// pointers on one in-order queue. Tensor names omit the blk.N. prefix.
+struct Layer {
+  sycl::queue &q;
+  int id, ctx;
+  std::vector<void*> owned;
+  sycl::ext::oneapi::bfloat16* converted = nullptr;
+  std::unordered_map<std::string,Tensor> tensors;
+  Layer(sycl::queue &queue, int index, int context) : q(queue), id(index), ctx(context) {}
+  Layer(const Layer&) = delete;
+  Layer& operator=(const Layer&) = delete;
+  ~Layer() {
+    q.wait();
+    for (auto p : owned) sycl::free(p,q);
+  }
+  template<class T> T* alloc(size_t count) {
+    auto p = sycl::aligned_alloc_device<T>(128,count,q);
+    if (!p) throw std::bad_alloc();
+    owned.push_back(p);
+    return p;
+  }
+  const float* param(const std::string& key) const {
+    const auto &t = tensors.at(key);
+    if (t.bf16 || t.experts != 1) throw std::logic_error("expected fp32 vector: "+key);
+    return static_cast<const float*>(t.data);
+  }
+  void mv(const std::string& key, const float* input, float* output);
+  void rms(const float* x,const float* scale,float* out,int n,float eps);
+};
+}

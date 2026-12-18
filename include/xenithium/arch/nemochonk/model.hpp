@@ -1,0 +1,26 @@
+#pragma once
+#include "xenithium/core/batch_engine.hpp"
+#include <memory>
+#include <string>
+
+namespace xenithium::nemochonk {
+class Model final : public core::StepModel {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+ public:
+  Model(const std::string &dir,int context);
+  ~Model() override;
+  int slots() const override {return 1;}
+  int64_t capacity() const override;
+  int64_t vocab() const override {return 262144;}
+  int max_rows() const override {return 1;}
+  int prefill_chunk() const override {return 128;}
+  void begin(int slot) override;
+  void prefill(int slot,const int32_t *tokens,int n,int32_t next) override;
+  int32_t prefill_pick() override;
+  void prefill_logits(std::vector<float>& row) override;
+  void step(const std::vector<int>& slots,const int32_t *tokens) override;
+  void picks(int rows,int32_t *out) override;
+  void logits(int rows,std::vector<float>& out) override;
+};
+}

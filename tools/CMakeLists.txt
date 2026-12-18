@@ -130,3 +130,6 @@ target_include_directories(xenithium-ds41-tp4-peer-probe PRIVATE ${PROJECT_SOURC
 # c765: ONE-card check of the exchange kernels (send / take / broadcast / reduce at any row count, no peers) + a plain-range ESIMD diagnostic of DPC++ range rounding
 xenithium_tool(xenithium-ds41-peer-kernels-1card SOURCES ds41_serve/iq/ds41_peer_kernels_1card.cpp LIBS xenithium_rt)
 target_include_directories(xenithium-ds41-peer-kernels-1card PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+if(XENITHIUM_NEMOCHONK)
+  xenithium_tool(xenithium-nemochonk SOURCES nemochonk.cpp LIBS xenithium_arch xenithium_serve)
+endif()

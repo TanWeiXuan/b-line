@@ -15,7 +15,12 @@
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
+option(XENITHIUM_NEMOCHONK "Build the experimental dual-B60 NemoChonk Preview runtime" OFF)
 set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 CACHE INTERNAL "arch modules under src/arch/")
+if(XENITHIUM_NEMOCHONK)
+  list(APPEND XENITHIUM_ARCHS nemochonk)
+  set_property(SOURCE model/registry.cpp serve/registry.cpp APPEND PROPERTY COMPILE_DEFINITIONS XENITHIUM_NEMOCHONK)
+endif()
 foreach(arch IN LISTS XENITHIUM_ARCHS)
   include(arch/${arch}/sources.cmake)
 endforeach()
@@ -28,7 +33,7 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/json_regex.cpp text/jinja.cpp text/chat_registry.cpp
-  text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
+  text/chat/nemochonk.cpp text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
@@ -111,3 +116,11 @@ target_compile_options(xenithium_quant_gpu PRIVATE -O3 -fp-model=precise -fofflo
 # the link line the compile flag above has no effect.
 target_link_options(xenithium_quant_gpu INTERFACE -foffload-fp32-prec-div)
 target_link_libraries(xenithium_quant_gpu PUBLIC xenithium_quant)
+
+if(XENITHIUM_NEMOCHONK)
+  # Verify packed expert stacks and use the Intel OpenMP runtime for the host experts.
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(xenithium_arch PUBLIC OpenSSL::Crypto)
+  target_link_options(xenithium_arch INTERFACE -fiopenmp)
+  target_link_libraries(xenithium_model PUBLIC OpenSSL::Crypto)
+endif()

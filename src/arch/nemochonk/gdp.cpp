@@ -1,0 +1,143 @@
+#include "gdp.hpp"
+#include "layer.hpp"
+
+#include <stdexcept>
+
+namespace xenithium::nemochonk {
+namespace {
+// NemoChonk Nano 95B A7B Preview. The GGUF converter stores the K, V,
+// beta and corresponding convolution weights in update-major order.
+constexpr int heads = 24, key = 128, value = 64, updates = 3;
+constexpr int q_width = heads * key, v_width = heads * value;
+constexpr int v_offset = (1 + updates) * q_width;
+constexpr int channels = v_offset + updates * v_width;
+constexpr int history_size = 3 * channels;
+constexpr int state_size = v_width * key;
+
+void check_dims(const Layer& l, const char* name, int k, int n) {
+  const auto& t = l.tensors.at(name);
+  if (t.k != k || t.n != n || t.experts != 1)
+    throw std::runtime_error(std::string("NemoChonk GDP matrix dimensions: ") + name);
+}
+
+const float* vector_param(const Layer& l, const char* name, size_t count) {
+  const float* p = l.param(name);
+  if (l.tensors.at(name).bytes != count * sizeof(float))
+    throw std::runtime_error(std::string("NemoChonk GDP parameter length: ") + name);
+  return p;
+}
+
+inline float sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
+}  // namespace
+
+Gdp::Gdp(Layer& l) : owner_(&l) {
+  if (!l.q.is_in_order()) throw std::invalid_argument("GDP requires an in-order queue");
+  check_dims(l, "attn_q.weight", 3072, q_width);
+  check_dims(l, "attn_k.weight", 3072, updates * q_width);
+  check_dims(l, "attn_v.weight", 3072, updates * v_width);
+  check_dims(l, "attn_gate.weight", 3072, v_width);
+  check_dims(l, "ssm_alpha.weight", 3072, heads);
+  check_dims(l, "ssm_beta.weight", 3072, heads * updates);
+  check_dims(l, "attn_output.weight", v_width, 3072);
+  conv_ = vector_param(l, "ssm_conv1d.weight", 4 * channels);
+  a_ = vector_param(l, "ssm_a.weight", heads);
+  dt_ = vector_param(l, "ssm_dt.bias", heads);
+  norm_ = vector_param(l, "ssm_norm.weight", v_width);
+
+  history_ = l.alloc<float>(history_size);
+  state_ = l.alloc<float>(state_size);
+  qkv_ = l.alloc<float>(channels);
+  decay_ = l.alloc<float>(heads);
+  beta_ = l.alloc<float>(heads * updates);
+  gate_ = l.alloc<float>(v_width);
+  result_ = l.alloc<float>(v_width);
+  reset(l);
+}
+
+void Gdp::reset(Layer& l) {
+  if (&l != owner_) throw std::logic_error("GDP state belongs to another layer");
+  l.q.memset(history_, 0, history_size * sizeof(float));
+  l.q.memset(state_, 0, state_size * sizeof(float));
+  next_ = 0;
+}
+
+void Gdp::step(Layer& l, const float* x, float* out, int pos) {
+  if (&l != owner_ || pos != next_ || pos >= l.ctx)
+    throw std::logic_error("GDP expects consecutive positions after reset");
+  float *qkv = qkv_, *history = history_, *state = state_, *decay = decay_;
+  float *beta = beta_, *gate = gate_, *result = result_;
+  const float *conv = conv_, *a = a_, *dt = dt_, *norm = norm_;
+
+  l.mv("attn_q.weight", x, qkv);
+  l.mv("attn_k.weight", x, qkv + q_width);
+  l.mv("attn_v.weight", x, qkv + v_offset);
+  l.mv("ssm_alpha.weight", x, decay);
+  l.mv("ssm_beta.weight", x, beta);
+  l.mv("attn_gate.weight", x, gate);
+
+  // Three raw samples per channel. The newest sample uses tap 3. Each
+  // Q/K group spans one head, so the normalization is entirely local.
+  l.q.parallel_for(sycl::nd_range<1>(channels, key), [=](sycl::nd_item<1> it) {
+    const int i = it.get_global_linear_id();
+    const float* w = conv + 4*i;
+    const float x0 = history[i], x1 = history[channels+i], x2 = history[2*channels+i], x3 = qkv[i];
+    history[i] = x1;
+    history[channels+i] = x2;
+    history[2*channels+i] = x3;
+    const float z = x0*w[0] + x1*w[1] + x2*w[2] + x3*w[3];
+    float y = z * sigmoid(z);
+    if (i < v_offset) {
+      const float ss = sycl::reduce_over_group(it.get_group(), y*y, sycl::plus<float>());
+      y *= sycl::rsqrt(ss + 1e-6f);
+    }
+    qkv[i] = y;
+    if (i < heads * updates) beta[i] = sigmoid(beta[i]);
+    if (i < heads) {
+      // The source GGUF has already converted A_log to -exp(A_log).
+      const float u = decay[i] + dt[i];
+      const float softplus = sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
+      decay[i] = sycl::exp(a[i] * softplus);
+    }
+  });
+
+  // Each subgroup owns one [head, value] row. Keep the 128 coefficients
+  // in registers across all three updates. Padding V to a square state
+  // would add 64 independent, permanently zero rows per head.
+  constexpr int lanes = 16, span = key / lanes;
+  l.q.parallel_for(sycl::nd_range<1>(v_width * lanes, 128),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    const auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id();
+    const int row = it.get_group_linear_id() * (128 / lanes) + sg.get_group_linear_id();
+    const int h = row / value;
+    float* s = state + row*key + lane;
+    float acc[span];
+    for (int i = 0; i < span; ++i) acc[i] = s[i*lanes] * decay[h];
+    for (int t = 0; t < updates; ++t) {
+      const float* k = qkv + (t+1)*q_width + h*key + lane;
+      float dot = 0;
+      for (int i = 0; i < span; ++i) dot += acc[i] * k[i*lanes];
+      dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+      const float delta = beta[t*heads+h] * (qkv[v_offset + t*v_width + row] - dot);
+      for (int i = 0; i < span; ++i) acc[i] += delta * k[i*lanes];
+    }
+    float dot = 0;
+    for (int i = 0; i < span; ++i) {
+      s[i*lanes] = acc[i];
+      dot += acc[i] * qkv[h*key + i*lanes + lane];
+    }
+    dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+    if (lane == 0) result[row] = (dot * 0.08838834764831845f) * (gate[row] * sigmoid(gate[row]));
+  });
+
+  // Apply the output gate before per-head RMS normalization.
+  l.q.parallel_for(sycl::nd_range<1>(v_width, value), [=](sycl::nd_item<1> it) {
+    const int i = it.get_global_linear_id();
+    const float y = result[i];
+    const float ss = sycl::reduce_over_group(it.get_group(), y*y, sycl::plus<float>());
+    result[i] = y * sycl::rsqrt(ss / value + 1e-5f) * norm[i];
+  });
+  l.mv("attn_output.weight", result, out);
+  ++next_;
+}
+}  // namespace xenithium::nemochonk

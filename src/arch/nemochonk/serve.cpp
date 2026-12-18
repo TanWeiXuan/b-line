@@ -1,0 +1,85 @@
+#include "xenithium/arch/nemochonk/serve.hpp"
+#include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/util/cards.hpp"
+#include "xenithium/util/host_mem.hpp"
+#include <sycl/sycl.hpp>
+#include <fstream>
+#include <cstdio>
+namespace xenithium::arch::nemochonk {
+namespace {
+void check(const serve::Options& o){
+  if(o.tp!=2 || o.card!=0) throw serve::OptionError("NemoChonk requires a fixed layer split over devices 0 and 1");
+  if(o.kv!="fp16") throw serve::OptionError("NemoChonk Preview requires --kv fp16");
+  if(o.slots!=1||o.context<128||o.context>32768)
+    throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..32768");
+  if(o.drafter || o.graphs || o.prefix_cache || o.vision || !o.mtp.empty() || !o.drafter_model.empty() ||
+     !o.kv_spill_dir.empty() || o.prefill_graphs || (o.prefill_chunk && o.prefill_chunk!=128))
+    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --graphs 0 --prefix-cache 0 --prefill-chunk 128. No MTP, vision or KV spill.");
+  if(o.kv_pool_tokens>0 && o.kv_pool_tokens!=o.context)
+    throw serve::OptionError("NemoChonk has one fixed FP16 cache at --context");
+}
+class Backend final:public serve::Backend {
+  ::xenithium::nemochonk::Model model_;
+ public:
+  explicit Backend(const serve::Options& o):model_(o.model_dir,int(o.context)){}
+  core::StepModel& step_model() override{return model_;}
+  int64_t vocab() const override{return model_.vocab();}
+  double prefill_part_ms() const override{return 0.;}
+  bool layer_split() const override{return true;}
+  std::string drafter() const override{return "none";}
+  std::vector<server::Device> devices() const override{
+    std::vector<server::Device> result;
+    for(auto& d:sycl::device::get_devices(sycl::info::device_type::gpu)){
+      auto bytes=d.get_info<sycl::info::device::global_mem_size>();
+      result.push_back({d.get_info<sycl::info::device::name>(),bytes,24,{},d.get_info<sycl::info::device::driver_version>()});
+    }
+    return result;
+  }
+  void start(core::BatchEngine& engine,const text::Tokenizer&,bool warm) override{
+    engine.set_warmup_pending(true);
+    if(warm){
+      core::WarmRequest r;
+      r.prompt={1,1};r.params.temperature=0;r.params.max_tokens=2;r.params.ignore_eos=true;
+      engine.warm_up({{r}});
+    }
+    engine.set_warmup_pending(false);
+  }
+};
+std::string plan(const serve::Options& o,const model::ModelConfig& cfg,std::string_view){
+  check(o);
+  constexpr double gib=1073741824.;
+  double dense[2]={};
+  std::ifstream f(cfg.dir()+"/tensors.tsv");
+  std::string name,type,hash;int k,n,e;size_t offset,bytes;
+  while(f>>name>>type>>k>>n>>e>>offset>>bytes>>hash){
+    int layer=40;
+    std::sscanf(name.c_str(),"blk.%d.",&layer);
+    if(name!="token_embd.weight"&&e==1)dense[layer<20?0:1]+=bytes/gib;
+  }
+  serve::MemPlan p;
+  p.arch="nemochonk";p.exact=false;p.cards=2;p.slots=1;
+  p.card_gib=util::plan_free_gib();
+  p.context=p.kv_tokens=o.context;
+  p.weights_gib=std::max(dense[0],dense[1]);
+  p.hot_experts=20*512;p.experts_total=28*512;p.moe_layers=28;
+  p.hot_gib=20.*792./1024;
+  p.kv_gib=4.*1280*o.context/gib;
+  p.state_gib=16.*(24*64*128+3*16896)*4/gib;
+  p.scratch_gib=std::max(0.5,o.reserve_gib);
+  // Host expert and embedding files are demand-paged rather than pinned.
+  p.host_other_gib=12.75+1.5;
+  const auto host=util::host_mem();
+  p.host_total_gib=host.total/gib;
+  p.host_available_gib=host.available/gib;
+  return serve::plan_json(p);
+}
+}
+serve::BackendEntry serve_entry(){
+  return {"nemochonk",{"nemochonk"},
+    [](const serve::Options& o,const model::ModelConfig&,std::string_view)->std::unique_ptr<serve::Backend>{
+      check(o);
+      std::fprintf(stderr,"NemoChonk: fixed FP16 K/V+indexer, FP32 recurrence, BF16 dense, signed INT4 experts and eight MXFP4 host blocks\n");
+      return std::make_unique<Backend>(o);
+    },plan,{}};
+}
+}

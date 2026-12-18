@@ -1,0 +1,19 @@
+#pragma once
+
+namespace xenithium::nemochonk {
+struct Layer;
+
+// One stream of Gated Delta Product state for one recurrent layer.
+// Layer owns all allocations. Calls enqueue work on its in-order queue.
+struct Gdp {
+  explicit Gdp(Layer& l);
+  void reset(Layer& l);
+  void step(Layer& l, const float* x, float* out, int pos);
+
+ private:
+  const Layer* owner_;
+  int next_ = 0;
+  float *history_, *state_, *qkv_, *decay_, *beta_, *gate_, *result_;
+  const float *conv_, *a_, *dt_, *norm_;
+};
+}  // namespace xenithium::nemochonk

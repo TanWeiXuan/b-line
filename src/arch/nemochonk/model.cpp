@@ -1,0 +1,343 @@
+// NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
+// contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
+#include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/kernels/pack.hpp"
+#include "layer.hpp"
+#include "experts.hpp"
+#include "gdp.hpp"
+#include "attention.hpp"
+#include "host.hpp"
+#include <openssl/evp.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <array>
+#include <future>
+#include <cstdlib>
+#include <bit>
+#include <cstdio>
+#include <fstream>
+#include <cstring>
+#include <cmath>
+#include <sstream>
+#include <algorithm>
+#include <filesystem>
+
+namespace xenithium::nemochonk {
+namespace {
+constexpr int dim=3072, vocab_size=262144, latent=768, width=4096, routes=10;
+constexpr float epsilon=1e-5f;
+constexpr size_t file_bytes=58024733888ull;
+constexpr char index_sha[]="5f84c829db94fa7f4cdf5acfd676e3fbbaffc64f641e28b152df76d65de4479a";
+void ensure(bool ok, const std::string &s){ if(!ok) throw std::runtime_error("NemoChonk: "+s); }
+struct Mapping {
+  const uint8_t *data;
+  explicit Mapping(const std::string& path) {
+    ensure(std::filesystem::file_size(path)==file_bytes,"unexpected GGUF length");
+    const int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC);
+    ensure(fd>=0,"open "+path);
+    void* p=mmap(nullptr,file_bytes,PROT_READ,MAP_PRIVATE,fd,0);
+    close(fd);
+    ensure(p!=MAP_FAILED,"mmap failed");
+    data=static_cast<const uint8_t*>(p);
+    ensure(!memcmp(data,"GGUF",4),"invalid GGUF");
+  }
+  ~Mapping(){munmap(const_cast<uint8_t*>(data),file_bytes);}
+};
+struct Spec {
+  std::string key,type,sha;
+  int k,n,e;
+  size_t offset,bytes;
+};
+using Index=std::array<std::vector<Spec>,41>;
+Index read_index(const std::string& dir) {
+  std::ifstream f(dir+"/tensors.tsv",std::ios::binary);
+  std::string text((std::istreambuf_iterator<char>(f)),{});
+  unsigned char md[32]; unsigned int size=0;
+  ensure(EVP_Digest(text.data(),text.size(),md,&size,EVP_sha256(),nullptr)==1 && size==32,"index digest");
+  char actual[65];
+  for(int i=0;i<32;i++)std::sprintf(actual+2*i,"%02x",md[i]);
+  ensure(std::string(actual)==index_sha,"unsupported or damaged weight index");
+  std::istringstream input(text);
+  Index idx;
+  Spec s;
+  while(input>>s.key>>s.type>>s.k>>s.n>>s.e>>s.offset>>s.bytes>>s.sha) {
+    int layer=40;
+    if(s.key.starts_with("blk.")){
+      auto end=s.key.find('.',4);
+      layer=std::stoi(s.key.substr(4,end-4));
+      s.key.erase(0,end+1);
+    }
+    idx.at(layer).push_back(s);
+  }
+  return idx;
+}
+// DPAS expects VNNI tiles. Stream the 1.5 GiB output projection by row slices
+// into the final packed allocation rather than retaining a second full head.
+void load_tensor(Layer& l,const Spec& s,const uint8_t* base) {
+  Tensor t{nullptr,s.bytes,s.k,s.n,s.e,s.type=="BF16"};
+  if(s.e>1||s.key=="token_embd.weight"){
+    t.data=const_cast<uint8_t*>(base+s.offset);
+  }else if(t.bf16 && s.n%16==0){
+    auto dst=l.alloc<uint16_t>(s.bytes/2);
+    t.data=dst;
+    const uint16_t* src=reinterpret_cast<const uint16_t*>(base+s.offset);
+    constexpr int limit=4096;
+    std::vector<uint16_t> tile(size_t(std::min(limit,s.n))*s.k);
+    for(int i=0;i<s.n;i+=limit){
+      int m=std::min(limit,s.n-i);
+      kernels::pack_dense_bf16(src+size_t(i)*s.k,m,s.k,tile.data());
+      // Full 128-column groups only. Reassemble independently packed N tiles.
+      if(m==s.n)l.q.memcpy(dst,tile.data(),s.bytes);
+      else for(int g=0;g<s.k/128;++g)
+        l.q.memcpy(dst+size_t(g*s.n+i)*128,tile.data()+size_t(g*m)*128,size_t(m)*256);
+      l.q.wait_and_throw();
+    }
+  }else{
+    t.data=l.alloc<uint8_t>(s.bytes);
+    l.q.memcpy(t.data,base+s.offset,s.bytes);
+  }
+  l.tensors.emplace(s.key,t);
+}
+
+void read_streams(Layer& l,const float* s,const char* read,const char* norm,float* x){
+  auto w=l.param(read);
+  l.q.parallel_for(sycl::range<1>(dim),[=](sycl::id<1> idx){
+    int i=idx[0]; x[i]=s[3*i]*w[0]+s[3*i+1]*w[1]+s[3*i+2]*w[2];
+  });
+  l.rms(x,l.param(norm),x,dim,epsilon);
+}
+void write_streams(Layer& l,float* s,const char* mix,const char* write,const float* x){
+  auto m=l.param(mix),w=l.param(write);
+  l.q.parallel_for(sycl::range<1>(dim),[=](sycl::id<1> idx){
+    int i=idx[0];
+    float a=s[i*3],b=s[i*3+1],c=s[i*3+2];
+    for(int j=0;j<3;++j)s[i*3+j]=m[3*j]*a+m[3*j+1]*b+m[3*j+2]*c+w[j]*x[i];
+  });
+}
+// Bias adjusts selection only. Unbiased sigmoid scores receive normalized mass.
+void route(Layer& l,const float* logits,int* ids,float* weights) {
+  auto bias=l.param("exp_probs_b.bias");
+  l.q.submit([&](sycl::handler& h){
+    sycl::local_accessor<float,1> scores(512,h);
+    h.parallel_for(sycl::nd_range<1>(256,256),[=](sycl::nd_item<1> it){
+      int j=it.get_local_id(0);
+      float pa=1/(1+sycl::exp(-logits[j])),pb=1/(1+sycl::exp(-logits[j+256]));
+      scores[j]=pa+bias[j];scores[j+256]=pb+bias[j+256];
+      auto group=it.get_group();
+      for(int r=0;r<routes;r++){
+        sycl::group_barrier(group);
+        float val=sycl::fmax(scores[j],scores[j+256]);
+        float mx=sycl::reduce_over_group(group,val,sycl::maximum<float>());
+        int best=sycl::reduce_over_group(group,scores[j]==mx?j:(scores[j+256]==mx?j+256:512),sycl::minimum<int>());
+        if(best<512 && j==best%256){
+          ids[r]=best;weights[r]=best<256?pa:pb;scores[best]=-INFINITY;
+        }
+      }
+      sycl::group_barrier(group);
+      if(j==0){
+        float sum=0;
+        for(int r=0;r<routes;r++)sum+=weights[r];
+        for(int r=0;r<routes;r++)weights[r]=weights[r]/sycl::fmax(sum,6.103515625e-5f)*3.16f;
+      }
+    });
+  });
+}
+struct Block {
+  Layer l;
+  std::unique_ptr<Gdp> gdp;
+  std::unique_ptr<Attention> att;
+  std::unique_ptr<Experts> experts;
+  float *x,*y,*skip,*hidden,*z,*logits,*weights,*reduced,*routed;
+  int *ids;
+  std::array<float,latent> h_in,h_out;
+  std::array<int,routes> h_ids;
+  std::array<float,routes> h_weights;
+  bool moe=false,ff=false;
+  Block(sycl::queue& q,int i,int ctx,const std::string& dir,const uint8_t* base,const std::vector<Spec>& tensors):l(q,i,ctx) {
+    std::string up,down;
+    for(const auto& s:tensors){
+      load_tensor(l,s,base);
+      if(s.key=="ffn_up_exps.weight")up=s.sha;
+      if(s.key=="ffn_down_exps.weight")down=s.sha;
+    }
+    q.wait_and_throw();
+    if(l.tensors.contains("ssm_a.weight"))gdp=std::make_unique<Gdp>(l);
+    else att=std::make_unique<Attention>(l);
+    x=l.alloc<float>(dim);y=l.alloc<float>(dim);
+    ff=l.tensors.contains("ffn_norm.weight");
+    moe=!up.empty();
+    if(ff)hidden=l.alloc<float>(moe?width:12288);
+    if(!moe)return;
+    skip=l.alloc<float>(dim);
+    logits=l.alloc<float>(512);ids=l.alloc<int>(routes);weights=l.alloc<float>(routes);
+    z=l.alloc<float>(latent);reduced=l.alloc<float>(latent);routed=l.alloc<float>(dim);
+    if(up!="-"){
+      std::string prefix=dir+"/int4/blk."+std::to_string(i)+".ffn_";
+      experts=std::make_unique<Experts>(q,prefix+"up_exps.weight.i4",prefix+"down_exps.weight.i4",up,down);
+    }
+  }
+  void reset(){if(gdp)gdp->reset(l);else att->reset(l);}
+  void forward(float* streams,int pos){
+    read_streams(l,streams,"hc_attn_read.weight","attn_norm.weight",x);
+    if(moe)read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip);
+    if(gdp)gdp->step(l,x,y,pos);else att->step(l,x,y,pos);
+    write_streams(l,streams,"hc_attn_mix.weight","hc_attn_write.weight",y);
+    if(!ff)return;
+    read_streams(l,streams,"hc_ffn_read.weight","ffn_norm.weight",x);
+    if(moe){
+      l.mv("ffn_gate_inp.weight",skip,logits);
+      route(l,logits,ids,weights);
+      l.mv("ffn_latent_down.weight",skip,z);
+      if(experts)experts->step(z,ids,weights,reduced);
+      else {
+        l.q.memcpy(h_in.data(),z,sizeof(h_in));
+        l.q.memcpy(h_ids.data(),ids,sizeof(h_ids));
+        l.q.memcpy(h_weights.data(),weights,sizeof(h_weights)).wait_and_throw();
+      }
+    }
+    l.mv(moe?"ffn_up_shexp.weight":"ffn_up.weight",x,hidden);
+    auto h=hidden;
+    l.q.parallel_for(sycl::range<1>(moe?width:12288),[=](sycl::id<1> j){
+      float u=16.f*sycl::tanh(sycl::fmax(0.f,h[j])*(1.f/16.f));
+      h[j]=u*u;
+    });
+    l.mv(moe?"ffn_down_shexp.weight":"ffn_down.weight",hidden,y);
+    if(moe) {
+      if(!experts){
+        auto host=[&](const char* name){return static_cast<const uint8_t*>(l.tensors.at(name).data);};
+        host_moe(host("ffn_up_exps.weight"),host("ffn_down_exps.weight"),h_in.data(),h_ids.data(),h_weights.data(),h_out.data());
+        l.q.memcpy(reduced,h_out.data(),sizeof(h_out));
+      }
+      l.rms(reduced,l.param("ffn_routed_norm.weight"),reduced,latent,epsilon);
+      l.mv("ffn_latent_up.weight",reduced,routed);
+      auto a=y,b=routed;
+      l.q.parallel_for(sycl::range<1>(dim),[=](sycl::id<1> j){a[j]+=b[j];});
+    }
+    write_streams(l,streams,"hc_ffn_mix.weight","hc_ffn_write.weight",y);
+  }
+};
+}
+struct Model::Impl {
+  Mapping base;
+  int ctx,pos=0;
+  std::vector<sycl::queue> queues;
+  std::array<std::unique_ptr<Block>,40> blocks;
+  std::unique_ptr<Layer> head;
+  float *stream[2], *final_norm,*gpu_logits;
+  sycl::ext::oneapi::bfloat16* emb;
+  using Streams = std::array<float,dim*3>;
+  Streams transfer;
+  const bool serial = std::getenv("XEN_NEMO_SERIAL") && std::string(std::getenv("XEN_NEMO_SERIAL"))=="1";
+  std::vector<float> row;
+  int best=-1;
+  Impl(const std::string& dir,int context):base(dir+"/base.gguf"),ctx(context),row(vocab_size){
+    ensure(ctx>=1&&ctx<=32768,"expected 1..32768 context");
+    Index idx=read_index(dir);
+    auto dev=sycl::device::get_devices(sycl::info::device_type::gpu);
+    ensure(dev.size()==2,"select exactly two B60s via ONEAPI_DEVICE_SELECTOR");
+    queues.reserve(2);
+    for(auto& d:dev){
+      const auto name=d.get_info<sycl::info::device::name>();
+      ensure(name.find("B60")!=std::string::npos,"unsupported device "+name);
+      queues.emplace_back(d,sycl::property::queue::in_order{});
+    }
+    for(int i=0;i<40;i++){
+      auto& b=blocks[i];
+      b=std::make_unique<Block>(queues[i/20],i,ctx,dir,base.data,idx[i]);
+      std::fprintf(stderr,"NemoChonk layer %02d card %d %s %s\n",i,i/20,b->att?"DSA":"GDP",
+                   b->experts?"INT4":b->moe?"MXFP4-host":b->ff?"dense":"no-ffn");
+    }
+    head=std::make_unique<Layer>(queues[1],40,ctx);
+    for(const auto& s:idx[40])load_tensor(*head,s,base.data);
+    stream[0]=blocks[0]->l.alloc<float>(dim*3);
+    stream[1]=head->alloc<float>(dim*3);
+    final_norm=head->alloc<float>(dim);
+    gpu_logits=head->alloc<float>(vocab_size);
+    emb=blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(dim);
+    for(auto& q:queues)q.wait_and_throw();
+  }
+  void reset(){
+    pos=0;best=-1;
+    for(auto& b:blocks)b->reset();
+  }
+  void first_card(int token,int position,Streams& out){
+    ensure(unsigned(token)<vocab_size && position<ctx,"token or context limit");
+    auto source=static_cast<const uint16_t*>(head->tensors.at("token_embd.weight").data);
+    auto* e=emb;
+    auto* first=stream[0];
+    queues[0].memcpy(e,source+size_t(token)*dim,dim*2);
+    queues[0].parallel_for(sycl::range<1>(dim),[=](sycl::id<1> j){
+      int i=j[0];first[i*3]=first[i*3+1]=first[i*3+2]=float(e[i]);
+    });
+    for(int i=0;i<20;++i) blocks[i]->forward(first,position);
+    queues[0].memcpy(out.data(),first,sizeof(out)).wait_and_throw();
+  }
+  void second_card(const Streams& in,int position){
+    queues[1].memcpy(stream[1],in.data(),sizeof(in)).wait_and_throw();
+    for(int i=20;i<40;++i) blocks[i]->forward(stream[1],position);
+  }
+  void predict(){
+    read_streams(*head,stream[1],"hc_head_read.weight","output_norm.weight",final_norm);
+    head->mv("output.weight",final_norm,gpu_logits);
+    queues[1].memcpy(row.data(),gpu_logits,vocab_size*4).wait_and_throw();
+    best=0;
+    for(int i=0;i<vocab_size;i++){
+      if(!std::isfinite(row[i]))throw std::runtime_error("non-finite logit");
+      if(row[i]>row[best])best=i;
+    }
+  }
+  void forward(const int32_t* tokens,int n) {
+    ensure(n>0 && n<=ctx-pos,"context exhausted");
+    if(n==1 || serial) {
+      for(int i=0;i<n;++i){
+        first_card(tokens[i],pos+i,transfer);
+        second_card(transfer,pos+i);
+      }
+    } else {
+      // One in-order queue and one set of recurrent states per stage. Move a
+      // complete residual row over host memory after layer 19. The first GPU
+      // can begin the next token while the second finishes the previous one.
+      // At most one chunk of staging (128 * 36 KiB). On a consumer exception
+      // the async future joins before any storage or input is released.
+      std::vector<Streams> rows(n);
+      std::vector<std::promise<void>> ready(n);
+      auto producer=std::async(std::launch::async,[&,this]{
+        for(int i=0;i<n;++i) {
+          try {
+            first_card(tokens[i],pos+i,rows[i]);
+            ready[i].set_value();
+          } catch(...) {
+            ready[i].set_exception(std::current_exception());
+            return;
+          }
+        }
+      });
+      for(int i=0;i<n;++i) {
+        ready[i].get_future().get();
+        second_card(rows[i],pos+i);
+      }
+      producer.get();
+    }
+    pos+=n;
+    predict();
+  }
+};
+Model::Model(const std::string& dir,int context):impl(std::make_unique<Impl>(dir,context)){}
+Model::~Model()=default;
+int64_t Model::capacity()const{return impl->ctx;}
+void Model::begin(int slot){ensure(slot==0,"slot");impl->reset();}
+void Model::prefill(int slot,const int32_t* tokens,int n,int32_t){
+  ensure(slot==0 && n>0 && n<=prefill_chunk() && n<=capacity()-impl->pos,"prefill limits");
+  impl->forward(tokens,n);
+}
+int32_t Model::prefill_pick(){ensure(impl->best>=0,"no prediction");return impl->best;}
+void Model::prefill_logits(std::vector<float>& row){prefill_pick();row=impl->row;}
+void Model::step(const std::vector<int>& slots,const int32_t* tokens){
+  ensure(slots.size()==1&&slots[0]==0,"single sequence required");
+  impl->forward(tokens,1);
+}
+void Model::picks(int n,int32_t* out){ensure(n==1,"pick rows");*out=prefill_pick();}
+void Model::logits(int n,std::vector<float>& out){ensure(n==1,"logit rows");prefill_logits(out);}
+} // namespace xenithium::nemochonk

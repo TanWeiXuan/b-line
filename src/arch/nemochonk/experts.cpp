@@ -1,0 +1,192 @@
+#include "experts.hpp"
+
+#include <openssl/evp.h>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+#include "xenithium/kernels/tile/w4_tile.hpp"
+
+namespace xenithium::nemochonk {
+namespace {
+
+namespace esimd = sycl::ext::intel::esimd;
+using bf16 = sycl::ext::oneapi::bfloat16;
+constexpr int kLatent = 768, kHidden = 4096, kRoutes = 10, kExperts = 512;
+constexpr int kGroup = kernels::kW4Group, kWidth = kernels::kW4Width;
+constexpr size_t kScales = kLatent * kHidden / kGroup;  // one expert, one projection
+constexpr size_t kCodes = kLatent * kHidden / 2;
+constexpr size_t kRecord = 2 + kGroup / 2;
+constexpr size_t kExpertBytes = kScales * kRecord;
+static_assert(kGroup == 128 && kWidth == 16 && kExpertBytes * kExperts == 792ull * 1024 * 1024);
+
+struct Matrix {
+  uint8_t* codes;
+  sycl::half* scales;
+};
+
+void checked(bool ok, const char* why, const std::string& file) {
+  if (!ok) throw std::runtime_error("NemoChonk experts: " + std::string(why) + ": " + file);
+}
+
+void upload(sycl::queue& q, Matrix dst, int n, int k, const std::string& file, const std::string& hash) {
+  // A stack contains 512 matrices in expert order. One 66-byte group in
+  // each logical row is an FP16 scale followed by 64 signed nibble pairs.
+  constexpr int batch = 8;
+  static_assert(kExperts % batch == 0);
+  std::ifstream f(file, std::ios::binary);
+  checked(bool(f), "open", file);
+  checked(hash.size() == 64, "expected SHA-256", file);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  checked(md && EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr) == 1, "SHA-256 init", file);
+  std::vector<uint8_t> raw(batch * kExpertBytes), codes(batch * kCodes);
+  std::vector<uint16_t> scales(batch * kScales);
+  std::vector<uint32_t> words(kCodes / 4);
+  for (int base = 0; base < kExperts; base += batch) {
+    checked(bool(f.read(reinterpret_cast<char*>(raw.data()), raw.size())), "truncated stack", file);
+    checked(EVP_DigestUpdate(md.get(), raw.data(), raw.size()) == 1, "SHA-256 update", file);
+    for (int i = 0; i < batch; ++i) {
+      for (int row = 0; row < n; ++row) {
+        for (int g = 0; g < k / kGroup; ++g) {
+          const auto* p = raw.data() + i * kExpertBytes + (row * (k / kGroup) + g) * kRecord;
+          std::memcpy(&scales[i * kScales + g * n + row], p, 2);
+          // Signed two's complement to B-Line's offset-8 nibbles, once.
+          for (int j = 0; j < kGroup / 8; ++j) {
+            uint32_t v;
+            std::memcpy(&v, p + 2 + 4 * j, 4);
+            words[row * (k / 8) + g * (kGroup / 8) + j] = v ^ 0x88888888u;
+          }
+        }
+      }
+      kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + i * kCodes);
+    }
+    q.memcpy(dst.codes + base * kCodes, codes.data(), codes.size()).wait_and_throw();
+    q.memcpy(dst.scales + base * kScales, scales.data(), scales.size() * 2).wait_and_throw();
+  }
+  std::array<uint8_t, 32> digest{};
+  unsigned size = 0;
+  checked(f.peek() == EOF && !f.bad(), "unexpected end or trailing bytes", file);
+  checked(EVP_DigestFinal_ex(md.get(), digest.data(), &size) == 1 && size == digest.size(), "SHA-256 final", file);
+  constexpr char hex[] = "0123456789abcdef";
+  for (unsigned i = 0; i < size; ++i) {
+    checked(hex[digest[i] >> 4] == hash[2 * i] && hex[digest[i] & 15] == hash[2 * i + 1],
+            "SHA-256 mismatch", file);
+  }
+}
+
+// One dispatch for all ten routes. Each ESIMD group owns one (route,16
+// output columns) tile. Match the one-row W4A16 B-Line DPAS body, including
+// the deterministic group split and the order of the FP32 partial sums.
+template <bool Up>
+void project(sycl::queue& q, Matrix w, const int* ids, const float* latent, const bf16* hidden, float* out) {
+  constexpr int n = Up ? kHidden : kLatent;
+  constexpr int k = Up ? kLatent : kHidden;
+  constexpr int tiles = n / kWidth, groups = k / kGroup;
+  constexpr int split = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
+  q.parallel_for(sycl::nd_range<1>(kRoutes * tiles * split, split),
+                 [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    esimd::slm_init<split * kWidth * sizeof(float)>();
+    const int index = static_cast<int>(it.get_group(0));
+    const int route = index / tiles, tile = index % tiles;
+    const int part = static_cast<int>(it.get_local_id(0));
+    const int expert = ids[route];
+    // Never index beyond a stack if the upstream router is corrupt.
+    const bool valid = static_cast<unsigned>(expert) < kExperts;
+    const size_t e = valid ? expert : 0;
+    esimd::simd<float, kWidth> acc(0.f);
+    for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
+      const auto raw = kernels::w4::load_block(w.codes + e * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
+      const esimd::simd<float, kWidth> scale =
+          esimd::block_load<sycl::half, kWidth>(w.scales + e * kScales + g * n + tile * kWidth);
+      esimd::simd<bf16, kGroup> x;
+      if constexpr (Up) {
+        x = esimd::simd<bf16, kGroup>(esimd::block_load<float, kGroup>(latent + g * kGroup));
+      } else {
+        x = esimd::block_load<bf16, kGroup>(hidden + route * k + g * kGroup);
+      }
+      kernels::w4::apply_scale<1>(acc, kernels::w4::group_dot<1>(raw, x), scale);
+    }
+    esimd::slm_block_store<float, kWidth>(part * kWidth * sizeof(float), acc);
+    esimd::barrier();
+    if (part == 0) {
+      esimd::simd<float, kWidth> total(0.f);
+#pragma unroll
+      for (int j = 0; j < split; ++j)
+        total += esimd::slm_block_load<float, kWidth>(j * kWidth * sizeof(float));
+      if (!valid) total = std::numeric_limits<float>::quiet_NaN();
+      total.copy_to(out + index * kWidth);
+    }
+  });
+}
+
+}  // namespace
+
+struct Experts::Impl {
+  sycl::queue q;
+  std::array<void*, 7> allocations{};
+  size_t count = 0;
+  Matrix up{}, down{};
+  float* pre = nullptr;
+  bf16* hidden = nullptr;
+  float* values = nullptr;
+
+  explicit Impl(sycl::queue& queue) : q(queue) {
+    if (!q.is_in_order()) throw std::invalid_argument("Experts requires an in-order queue");
+  }
+  ~Impl() {
+    q.wait();
+    for (size_t i = 0; i < count; ++i) sycl::free(allocations[i], q);
+  }
+  template <class T>
+  T* allocate(size_t size) {
+    auto* ptr = sycl::aligned_alloc_device<T>(4096, size, q);
+    if (!ptr) throw std::bad_alloc();
+    allocations[count++] = ptr;
+    return ptr;
+  }
+  Matrix matrix() {
+    return {allocate<uint8_t>(kExperts * kCodes), allocate<sycl::half>(kExperts * kScales)};
+  }
+};
+
+Experts::Experts(sycl::queue& q, const std::string& up_path, const std::string& down_path,
+                 const std::string& up_sha256, const std::string& down_sha256)
+    : impl_(std::make_unique<Impl>(q)) {
+  auto& s = *impl_;
+  s.up = s.matrix();
+  upload(q, s.up, kHidden, kLatent, up_path, up_sha256);
+  s.down = s.matrix();
+  upload(q, s.down, kLatent, kHidden, down_path, down_sha256);
+  s.pre = s.allocate<float>(kRoutes * kHidden);
+  s.hidden = s.allocate<bf16>(kRoutes * kHidden);
+  s.values = s.allocate<float>(kRoutes * kLatent);
+}
+
+Experts::~Experts() = default;
+
+void Experts::step(const float* latent, const int* ids, const float* weights, float* out) {
+  auto& s = *impl_;
+  auto* pre = s.pre;
+  auto* hidden = s.hidden;
+  auto* values = s.values;
+  project<true>(s.q, s.up, ids, latent, nullptr, pre);
+  // NemoChonk's activation first soft-caps the projection, then applies
+  // squared ReLU in FP32. Round only the next projection's input to BF16.
+  s.q.parallel_for(sycl::range<1>(kRoutes * kHidden), [=](sycl::id<1> j) {
+    float z = 16.0f * sycl::tanh(pre[j] * 0.0625f);
+    if (z < 0.f) z = 0.f;
+    hidden[j] = bf16(z * z);
+  });
+  project<false>(s.q, s.down, ids, nullptr, hidden, values);
+  s.q.parallel_for(sycl::range<1>(kLatent), [=](sycl::id<1> j) {
+    float y = 0;
+    for (int i = 0; i < kRoutes; ++i) y += weights[i] * values[i * kLatent + j[0]];
+    out[j] = y;
+  });
+}
+
+}  // namespace xenithium::nemochonk

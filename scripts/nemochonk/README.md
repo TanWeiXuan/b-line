@@ -2,9 +2,26 @@
 
 This build serves one text sequence on two Arc Pro B60 GPUs. It requires Linux, the Intel SYCL toolchain with OpenMP, OpenSSL development headers and a host with room for mapped weights. The mixed checkpoint is specific to Mistral revision `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The server uses the B-Line model interface, scheduler, sampler and HTTP implementation. GGUF is only a tensor container here.
 
-## Inputs
+## Download the mixed checkpoint
 
-The mixed prerelease is being uploaded and verified. The following preparation path is for existing local copies. Set MODEL to the output directory.
+The [experimental prerelease](https://github.com/TanWeiXuan/b-line/releases/tag/nemo-nano-b60-int4-v1) includes the tokenizer, model metadata, all 40 signed INT4 stacks, the other text weights and the license. Review the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/734979ee6f2e51b194a223139ce58b00f7a6dde2/LICENSE.md), including section 2, before downloading or using the model. Keep LICENSE.md with copies.
+
+**Attribution notice: 2026 - Mistral**
+
+From the branch root, use Python 3.11+ on Linux with at least 55 GiB free on a filesystem supporting sparse files. Use a fresh directory outside the repository.
+
+```bash
+export MODEL="$HOME/models/nemo-b60-v1"
+python3 scripts/nemochonk/download.py "$MODEL"
+# Optional offline recheck
+python3 scripts/nemochonk/download.py "$MODEL" --verify-only
+```
+
+The 53.13 GiB transfer omits 31.875 GiB of superseded expert tensors. The installer verifies each asset against a pinned SHA-256 manifest. Run the same command to resume at the last complete asset. The last step installs a sparse `base.gguf` at the offsets expected by this loader. It has holes at the omitted tensors. Use it only with this branch and the accompanying `int4/` directory. A generic GGUF loader would see zeros for those weights. Preserve sparse files when copying (for example, `cp -a --sparse=always`). The `base_sha256` config field identifies the complete source GGUF. Use the manifest for checking the installed files.
+
+## Optional preparation from existing inputs
+
+Skip this section when using the download.
 
 Use a local text GGUF of exactly 58,024,733,888 bytes with the SHA-256 in `prepare.py`, the release's `tekken.json`, and the signed INT4 overlays from the mixed experiment. The preparation script needs Python 3.11+ with gguf-py. It creates symlinks, a config and an offset index. Keep the inputs in place. Re-run preparation after moving or changing an input. The loader checks the index digest plus the overlay hashes. The base content and tokenizer hashes are checked at preparation time.
 
@@ -68,3 +85,5 @@ Omit `--long` to skip both lookups. The job file contains one warm-up, three 512
 For GPU diagnostics use `--graphs 1` on the server or `XEN_NEMO_GRAPHS=1` on the offline runner. The graph covers contiguous GPU-only GDP runs during decode. Host expert blocks and position-dependent indexed attention stay eager. The example uses eager execution. The graphs added no consistent throughput benefit in the initial dual-B60 test.
 
 `XEN_NEMO_INT8=1` is a separate, quality-changing experiment. It compresses aligned BF16 projections including the output head at load time, except indexer and shared expert projections. It uses the engine's symmetric per-output-row INT8 packing with FP32 scales, BF16 activations and FP32 accumulation. The underlying model files stay unchanged. Leave it unset for the reference mixed configuration and published parity checks. The memory planner remains conservative and budgets the BF16 version.
+
+See [dual B60 measurements, limitations and contribution ideas](RESULTS.md).

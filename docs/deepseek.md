@@ -65,6 +65,26 @@ that is already running and starts nothing). It starts the engine and the server
 Then it stops both (the server by its pid, the engine with `POST /v1/shutdown`, then SIGTERM to its pid; never `kill -9`) and writes the results to
 `~/models/deepseek41-flash-1214-iq/SMOKE.json`.
 
+### The owner-bar harness
+
+`tools/ds_bars/` is the owner-bar test harness (Python 3 stdlib only, no card access): it sends requests to a running server and grades the replies.
+From the repo root:
+
+```bash
+python3 tools/ds_bars/run_bars.py --dry-run                          # plan and input check, no network
+python3 tools/ds_bars/run_bars.py --fake --smoke --out /tmp/bars     # self test on the built-in fake server
+python3 tools/ds_bars/run_bars.py --base-url http://127.0.0.1:8000 --out DIR \
+    --checks tools,uncensored,kl,needle,soak [--contexts 32K,128K,512K,1M] [--users 8] [--soak-seconds 7200] \
+    [--kl-prompts kl200-prompts.json --kl-ref kl200-ref.jsonl]
+```
+
+`tools` runs 22 chat/tool-call cases (parallel calls, agent loops, `tool_choice` forms), `uncensored` six public probes (bar 6/6), `kl` top-1 agreement and
+mean KL against a reference `bline-kl1` logits dump (it dumps the served model through `/v1/completions` with `prompt_logprobs`; the reference dump and its
+prompt ids come from the quant helper), `needle` eight users at once with three needles each at 32K/128K/512K/1M tokens, and `soak` two hours of mixed
+traffic at 8 users. Output: `DIR/REPORT.txt`, `DIR/results.json`, `DIR/needle.jsonl`, `DIR/soak.jsonl`, `DIR/kl-served.jsonl`; exit code 0 only when every
+requested check passed. The input formats, the `bline-kl1` row layout and what each check proves are in [tools/ds_bars/README.md](../tools/ds_bars/README.md).
+Unit tests: `cd tools && python3 -m unittest discover -s ds_bars/tests`.
+
 ### The cards' PCIe layout
 
 Every layer sends data between the 4 cards. They exchange it directly only when all 4 sit on **one PCIe root complex** (a CPU socket's PCIe controller):

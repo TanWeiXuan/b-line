@@ -90,6 +90,7 @@ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize,
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(XENITHIUM_NEMOCHONK)
   xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text)
+  target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
 endif()
 # Qwen4-35B-A3B (qwen4_moe under arch qwen38) without weights: its config, the official checkpoint's tensors as sparse
 # headers (validate, the RTN bake's layout, the TP2 plan / budget), the PLE layout, the QAT NVFP4 quantiser, resident PLE rows

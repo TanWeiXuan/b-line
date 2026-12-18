@@ -36,6 +36,72 @@ template<int N> inline float dot(const uint8_t *p,const float *x) {
   return sum;
 #endif
 }
+// One packed matrix row shared by up to four routes. Retain the original
+// pairwise FMA and reduction order for each input independently.
+template<bool Up,int R>
+void tile(const uint8_t* matrix,const float* input,float* output,const int* slots,int start) {
+  constexpr int k=Up?768:4096;
+  constexpr int n=Up?4096:768;
+  const float* x[R];
+  float* y[R];
+  for(int i=0;i<R;++i){
+    x[i]=input+(Up?slots[i]/10:slots[i])*k;
+    y[i]=output+slots[i]*n;
+  }
+  for(int j=start;j<start+n/4;++j){
+    auto* p=matrix+j*(k/32*17);
+    float sum[R];
+#if defined(__AVX512BW__)
+    if constexpr(R>1){
+      const auto table=_mm512_load_ps(lut);
+      __m512 acc[R];
+      for(int i=0;i<R;++i)acc[i]=_mm512_setzero_ps();
+      for(int col=0;col<k;col+=32,p+=17){
+        auto z=_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p+1)));
+        auto lo=_mm512_permutexvar_ps(z,table);
+        auto hi=_mm512_permutexvar_ps(_mm512_srli_epi32(z,4),table);
+        auto scale=_mm512_castsi512_ps(_mm512_set1_epi32(int(p[0])<<23));
+        for(int i=0;i<R;++i){
+          auto pair=_mm512_fmadd_ps(lo,_mm512_loadu_ps(x[i]+col),_mm512_mul_ps(hi,_mm512_loadu_ps(x[i]+col+16)));
+          acc[i]=_mm512_fmadd_ps(pair,scale,acc[i]);
+        }
+      }
+      for(int i=0;i<R;++i)sum[i]=_mm512_reduce_add_ps(acc[i]);
+    }else
+#endif
+    for(int i=0;i<R;++i)sum[i]=dot<k>(p,x[i]);
+    for(int i=0;i<R;++i){
+      float v=sum[i];
+      if constexpr(Up){
+        v=v<=0.f?0.f:16.f*std::tanh(v/16.f);
+        v*=v;
+      }
+      y[i][j]=v;
+    }
+  }
+}
+struct Bin {
+  int start,count;
+};
+template<bool Up>
+void project(const uint8_t* stack,const float* input,float* output,const int* ids,const int* order,const Bin* bins,int size){
+  constexpr int n=Up?4096:768;
+  // Split an expert over four output slices for balance on short tails.
+  #pragma omp for schedule(dynamic,1)
+  for(int i=0;i<size*4;++i){
+    auto b=bins[i/4];
+    auto slots=order+b.start;
+    auto w=stack+size_t(ids[slots[0]])*4096*408;
+    const int j=(i%4)*(n/4);
+    switch(b.count){
+      case 1:tile<Up,1>(w,input,output,slots,j);break;
+      case 2:tile<Up,2>(w,input,output,slots,j);break;
+      case 3:tile<Up,3>(w,input,output,slots,j);break;
+      case 4:tile<Up,4>(w,input,output,slots,j);break;
+    }
+  }
+}
+
 }
 void host_moe(const uint8_t* up,const uint8_t* down,const float* latent,
               const int* ids,const float* weights,float* out,int rows) {
@@ -53,24 +119,18 @@ void host_moe(const uint8_t* up,const uint8_t* down,const float* latent,
     int order[320];
     std::iota(order,order+count,0);
     std::sort(order,order+count,[&](int a,int b){return ids[a]<ids[b];});
+    Bin bins[320];
+    int nb=0;
+    for(int i=0;i<count;){
+      int j=i+1;
+      while(j<count && j-i<4 && ids[order[j]]==ids[order[i]])++j;
+      bins[nb++]={i,j-i};
+      i=j;
+    }
     #pragma omp parallel num_threads(8)
     {
-      #pragma omp for schedule(static)
-      for(int k=0;k<count;++k){
-        int i=order[k];
-        const auto* a=up+size_t(ids[i])*4096*408;
-        for(int j=0;j<4096;++j){
-          float v=dot<768>(a+j*408,latent+(i/10)*768);
-          v=v<=0.f?0.f:16.f*std::tanh(v/16.f);
-          mid[i*4096+j]=v*v;
-        }
-      }
-      #pragma omp for schedule(static)
-      for(int k=0;k<count;++k){
-        int i=order[k];
-        const auto* a=down+size_t(ids[i])*768*2176;
-        for(int j=0;j<768;++j) result[i*768+j]=dot<4096>(a+j*2176,mid+i*4096);
-      }
+      project<true>(up,latent,mid,ids,order,bins,nb);
+      project<false>(down,mid,result,ids,order,bins,nb);
       #pragma omp for schedule(static)
       for(int j=0;j<rows*768;++j){
         float v=0;

@@ -82,7 +82,7 @@ target_link_options(xenithium_ds41 INTERFACE ${XEN_DS41_FP} -fsycl-id-queries-ra
 target_include_directories(xenithium_ds41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/kernels ${CMAKE_CURRENT_SOURCE_DIR}/arch/ds41)
 target_link_libraries(xenithium_ds41 PUBLIC xenithium_rt xenithium_model)
 # c681: the XMX prefill kernels of the compact IQ experts (ESIMD, dpas) need 256 GRF: their own shared library linked with -doubleGRF, as xenithium_kernels_xl
-add_library(xenithium_ds41_xl SHARED kernels/ds41/iqk_xmx.cpp kernels/ds41/iq_pf_tp.cpp kernels/ds41/trunk_xmx.cpp)  # c763: + the grouped MoE prefill on the TP4 slices
+add_library(xenithium_ds41_xl SHARED kernels/ds41/iqk_xmx.cpp kernels/ds41/iq_pf_tp.cpp kernels/ds41/trunk_xmx.cpp kernels/ds41/attn_core_xmx.cpp kernels/ds41/idx_xmx.cpp)  # c763: + the grouped MoE prefill on the TP4 slices; c840: + XMX prompt attention / indexer
 target_compile_options(xenithium_ds41_xl PRIVATE ${XENITHIUM_SYCL_FLAGS} ${XEN_DS41_FP} -fsycl-id-queries-range=size_t)
 target_link_options(xenithium_ds41_xl PRIVATE -fsycl -fsycl-max-parallel-link-jobs=${XENITHIUM_LINK_JOBS} "-fsycl-targets=${XENITHIUM_SYCL_TARGET}"
                     "-Xsycl-target-backend=${XENITHIUM_SYCL_TARGET}" "-device ${XENITHIUM_SYCL_DEVICE} -options -doubleGRF" ${XEN_DS41_FP})

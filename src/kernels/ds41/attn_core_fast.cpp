@@ -8,6 +8,7 @@
 #include "arch/ds41/launch_stats.hpp"
 
 #include "attn.hpp"
+#include "ds41/attn_core_xmx.hpp"
 #include "ds41/id_range_guard.hpp"
 
 namespace xenithium::kernels::ds41 {
@@ -22,11 +23,17 @@ sycl::event attn_core_fast(sycl::queue &q, const A::CoreArgs &args) {
   if (args.tokens < 1 || args.hgroups < 1 || args.nsplit < 1 || args.nsplit > kMaxSplit) throw std::invalid_argument("attn_core_fast: bad tokens / hgroups / nsplit");
   if (!args.q || !args.pos || !args.win || !args.part_o || !args.part_m || !args.part_l || (!args.part_only && (!args.sink || !args.inv || !args.out))) throw std::invalid_argument("attn_core_fast: missing buffer");
   if (args.cid && (!args.ncid || args.cid_w < 1 || !(args.pool || args.poolq))) throw std::invalid_argument("attn_core_fast: cid needs ncid, cid_w and pool");
-  if (q.get_device().get_info<sycl::info::device::local_mem_size>() < kCoreFastSlmBytes)
+  if (!(core_xmx_enabled() && core_xmx_supported(args)) && q.get_device().get_info<sycl::info::device::local_mem_size>() < kCoreFastSlmBytes)
     throw std::runtime_error("attn_core_fast: device SLM smaller than the fast core tile (needs ~90 KB)");
-  const CoreArgs a = args;
+  CoreArgs a = args;
+  // c840: XEN_DS41_CORE_XMX=1 puts the prefill part kernel on bf16 DPAS (attn_core_xmx.cpp); the merge below is shared.
+  // With the XMX part kernel the call runs ONE split: the work-group loads its 16 KB q once and walks all tiles; the c840 card bench at the
+  // 1M prompt shape (R=512, hg=1, 640 keys) measured 3.50x at split 1 vs 2.44x at the forward's split 5 (and split 10: 1.79x). The partials
+  // scratch is sized for the forward's core_split (5), so one split only writes/reads its first entries; the merge uses the same count.
+  const bool xmx = core_xmx_enabled() && core_xmx_supported(a);
+  if (xmx) a.nsplit = 1;
   const size_t groups = static_cast<size_t>(a.tokens) * a.hgroups * a.nsplit;
-  const sycl::event e = q.submit([&](sycl::handler &h) {
+  const sycl::event e = xmx ? attn_core_xmx_part(q, a) : q.submit([&](sycl::handler &h) {
     sycl::local_accessor<FastCoreSlm, 0> slm(h);
     h.parallel_for<AttnCorePartFastK>(sycl::nd_range<1>(groups * kFWG, kFWG), [=](sycl::nd_item<1> it) {
       FastCoreSlm &L = *slm.get_multi_ptr<sycl::access::decorated::no>().get();

@@ -22,4 +22,9 @@ sycl::event fp8_gemm_grouped_xmx(sycl::queue &q, const uint16_t *x, const uint8_
 sycl::event fp8_gemm_xmx_f32_tiled(sycl::queue &q, const uint16_t *x, const uint8_t *w, const uint8_t *ws, int rows, int n, int k, float *out, bool round_out);
 sycl::event fp8_gemm_grouped_xmx_tiled(sycl::queue &q, const uint16_t *x, const uint8_t *w, const uint8_t *ws, int rows, int groups, int kg, int ng, uint16_t *out);
 
+// c840 test/bench hook: force the row tile (32 / 64 / 96 rows per work-item) and the k batch (1 = 16 k, 2 = 32 k per activation load); 0 = auto / env.
+// Results do not depend on either: every row keeps its own DPAS chain and the k order is unchanged (tests/ds41_trunk_xmx_bench.cpp checks bit identity).
+// The production default is the auto rule in trunk_xmx_layout.hpp; XEN_DS41_TRUNK_MB / XEN_DS41_TRUNK_KU override it for an A/B run.
+void trunk_xmx_set_tile(int mb, int nc, int ku);
+
 }  // namespace xenithium::kernels::ds41

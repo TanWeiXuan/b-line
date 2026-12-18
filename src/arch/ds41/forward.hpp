@@ -90,6 +90,7 @@ class SeqState {
   void copy_pool_rows(sycl::queue &q, const SeqState &src, int64_t upto);
   int64_t bytes() const { return arena_.total(); }            // card bytes
   int64_t host_bytes() const { return host_ ? harena_.total() : 0; }  // c790: pinned host bytes
+  bool host() const { return host_; }  // c840: the compressed pool (nvfp4 rows + scales) is in pinned host memory (XEN_DS41_KV_HOST)
   // c555: the undo record of the last continuation (verify) call: the window slots it overwrote, the compressor rows of its ratio > 1
   // kv owners, its start and length. Forward::rollback() reads it.
   static constexpr int kMaxVerify = 16;  // c760: 8 -> 16 (draft depth k <= 8 = 9 rows, prompt-lookup spans <= 12 = 13 rows); every use is checked in PROGRESS.md
@@ -292,9 +293,13 @@ class Forward {
   // c749: scheduling switches for the TP4 spec loop (bit mask; mask 0 runs the c742 kernels and copies. NOT behind the mask: the verify-window branch needs ForwardOptions::mtp, the peer exchange is sized from dspark_block and k, spec_room keeps max(k, 4) spare positions; every bit is bookkeeping only, greedy output is unchanged):
   //   1 head pick: a TP4 call returns per row (max, index, non-finite count) of this card's vocab slice instead of the slice (see head_pick_words)
   //   2 fused rollback: ONE kernel undoes every layer's ring slots + compressor rows from a task list, and rollback() does not wait (the queue is in-order)
-  //   4 Engram prefetch: the Engram rows of a call are gathered + dequantised on a helper thread from the start of the call; the upload is async
+  //   4 Engram prefetch: the Engram rows of a call (decode / verify, n <= kMaxVerify) are gathered + dequantised on a helper thread from the start of the call; the upload is async.
+  //     c841: PROMPT CHUNKS (n > kMaxVerify) take the same helper-thread prefetch, default ON and independent of this mask (kill switch XEN_DS41_ENGRAM_CHUNK_PREFETCH=0):
+  //     a chunk's token ids are already known at the call start, so the rows of layers 1 and 14 are fetched while layer 0 .. 13 compute. Numerics are bit-identical
+  //     (the same gather_emb / rows); only the scheduling changes. Host-only: the pinned staging is host RAM, the scratch and VRAM are unchanged.
   enum : int { kC749Pick = 1, kC749Rollback = 2, kC749Prefetch = 4 };
   void set_c749(int mask) { c749_ = mask; }
+  bool eg_chunk_prefetch() const { return eg_chunk_prefetch_; }  // c841: prompt-chunk Engram prefetch on (default) / off
   void set_pick_noise(const PickNoise *n) { if (n) pick_noise_ = *n; else pick_noise_.inv_t = 0.0f; }  // c810: the next TP4 calls with the head pick draw (Gumbel-max) instead of taking the argmax; nullptr = greedy
   static constexpr int kHeadPickWords = 3;  // per row: bits of the slice max, global vocab index, count of non-finite logits
   // after a TP4 call made with kC749Pick the call returns hr * kHeadPickWords floats holding these 32-bit words (bit-cast): see head_pick_words()
@@ -513,6 +518,7 @@ class Forward {
   void tree_run_stream(int s);                     // one ordered copy stream (one launch)
   void tree_task(std::vector<int64_t> &tk, void *dst, const void *src, int64_t bytes);
   int c749_ = 0;
+  bool eg_chunk_prefetch_ = true;              // c841: prompt-chunk Engram prefetch (XEN_DS41_ENGRAM_CHUNK_PREFETCH=0 = off); host-only, no VRAM change
   int64_t *c749_tasks_dev_ = nullptr;          // c749: device rollback task list (dst, src, words) x kC749MaxTasks
   PickNoise pick_noise_;                       // c810: see set_pick_noise
   int32_t *c749_pick_dev_ = nullptr;           // c749: head-pick triples [8][3]
@@ -521,7 +527,7 @@ class Forward {
   std::vector<int64_t> c749_tasks_;            // host side of the task list: must outlive the async copy (the next call's wait covers it)
   struct EgPre {                               // c749: Engram rows of the current call, filled by a helper thread
     std::vector<int> layers;
-    std::vector<uint16_t *> emb;               // [layer slot] -> PINNED host rows [kMaxVerify * emb] (sycl::malloc_host, c757: the async upload to the card reads them; freed in ~Forward after the queue drained)
+    std::vector<uint16_t *> emb;               // [layer slot] -> PINNED host rows [max(max_rows, kMaxVerify) * emb] (sycl::malloc_host; c757: the async upload to the card reads them; freed in ~Forward after the queue drained). c841: prompt chunks (n up to max_rows) use the same slots
     size_t cap_elems = 0;                       // elements per pinned slot
     std::vector<char> ready;
     std::mutex mu;

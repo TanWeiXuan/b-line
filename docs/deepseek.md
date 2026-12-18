@@ -194,7 +194,7 @@ Checks run on the final build (our harness, 17 Dec 2026): tools 21/22, 20/22 and
 | `XEN_DS41_XCHG_ALL` | 2 | batched-message exchange kernels on the attention-side gathers and the bf16 wire on the exact segments (wo_b y, rounded compressor kv) |
 
 Engine flags (passed by `scripts/start-ds41.sh` when set): `XEN_DS41_SLOTS=8` (`--slots`), `XEN_CONTEXT=1048576` (`--ctx`), `XEN_DS41_MAX_ROWS=512` (`--max-rows`), `XEN_DS41_CARD_GIB=31.2` (`--card-gib`), `XEN_DS41_IDX_TILE=64` (`--idx-tile`), `XEN_DS41_PLAN_CTX=1048576` (`--plan-ctx`), `XEN_DS41_MTP_K=8` (`--mtp-k`), `XEN_DS41_FILL_THREADS=12` (`--fill-threads`), `XEN_DS41_LOOKUP_SPAN=14` (`--lookup-span`).
-Not in the release: `XEN_DS41_TP4_PEER_PROBE` (timing probe that gives wrong answers; scripts/start-ds41.sh refuses any value but 0); `XEN_DS41_TP4_STATS` (per-exchange counters in the log (the measured windows had it on; diagnostics only)).
+Not in the release: `XEN_DS41_TP4_PEER_PROBE` (timing probe that gives wrong answers; scripts/start-ds41.sh refuses any value but 0); `XEN_DS41_TP4_STATS` (per-exchange counters in the log (the measured windows had it on; diagnostics only)); `XEN_DS41_IDX_XMX` (XMX indexer score for prompt chunks: +1.9 % on the peer 1M read, but on the random-prompt 1M needle the deep code was lost in 3 of 4 runs (near-miss; v1.1.2: 2/2 pass, v1.1.3 IDX=0: 1/1 pass). The attention-core counterpart (XEN_DS41_CORE_XMX) is also off: 41.7 % slower in-engine on the nvfp4 + host-rows KV, and the pool_host guard falls back to scalar on a host-pinned pool (bf16-KV/VRAM pools keep it)).
 <!-- ds41:settings:end -->
 
 Launcher keys: `XEN_DS41_PCI` (comma list of PCI addresses; default 4 Arc Pro B70 / B65 on one root complex), `XEN_DS41_ZE_MASK` (default their positions among

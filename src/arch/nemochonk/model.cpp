@@ -101,28 +101,32 @@ void load_tensor(Layer& l,const Spec& s,const uint8_t* base) {
   l.tensors.emplace(s.key,t);
 }
 
-void read_streams(Layer& l,const float* s,const char* read,const char* norm,float* x){
+void read_streams(Layer& l,const float* s,const char* read,const char* norm,float* x,int rows=1){
   auto w=l.param(read);
-  l.q.parallel_for(sycl::range<1>(dim),[=](sycl::id<1> idx){
+  l.q.parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> idx){
     int i=idx[0]; x[i]=s[3*i]*w[0]+s[3*i+1]*w[1]+s[3*i+2]*w[2];
   });
-  l.rms(x,l.param(norm),x,dim,epsilon);
+  l.rms(x,l.param(norm),x,dim,epsilon,rows);
 }
-void write_streams(Layer& l,float* s,const char* mix,const char* write,const float* x){
+void write_streams(Layer& l,float* s,const char* mix,const char* write,const float* x,int rows){
   auto m=l.param(mix),w=l.param(write);
-  l.q.parallel_for(sycl::range<1>(dim),[=](sycl::id<1> idx){
+  l.q.parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> idx){
     int i=idx[0];
     float a=s[i*3],b=s[i*3+1],c=s[i*3+2];
     for(int j=0;j<3;++j)s[i*3+j]=m[3*j]*a+m[3*j+1]*b+m[3*j+2]*c+w[j]*x[i];
   });
 }
 // Bias adjusts selection only. Unbiased sigmoid scores receive normalized mass.
-void route(Layer& l,const float* logits,int* ids,float* weights) {
+void route(Layer& l,const float* all_logits,int* all_ids,float* all_weights,int rows) {
   auto bias=l.param("exp_probs_b.bias");
   l.q.submit([&](sycl::handler& h){
     sycl::local_accessor<float,1> scores(512,h);
-    h.parallel_for(sycl::nd_range<1>(256,256),[=](sycl::nd_item<1> it){
+    h.parallel_for(sycl::nd_range<1>(rows*256,256),[=](sycl::nd_item<1> it){
       int j=it.get_local_id(0);
+      const auto row=it.get_group(0);
+      const auto* logits=all_logits+row*512;
+      auto* ids=all_ids+row*routes;
+      auto* weights=all_weights+row*routes;
       float pa=1/(1+sycl::exp(-logits[j])),pb=1/(1+sycl::exp(-logits[j+256]));
       scores[j]=pa+bias[j];scores[j+256]=pb+bias[j+256];
       auto group=it.get_group();
@@ -151,9 +155,9 @@ struct Block {
   std::unique_ptr<Experts> experts;
   float *x,*y,*skip,*hidden,*z,*logits,*weights,*reduced,*routed;
   int *ids;
-  std::array<float,latent> h_in,h_out;
-  std::array<int,routes> h_ids;
-  std::array<float,routes> h_weights;
+  std::vector<float> h_in,h_out;
+  std::vector<int> h_ids;
+  std::vector<float> h_weights;
   bool moe=false,ff=false;
   Block(sycl::queue& q,int i,int ctx,const std::string& dir,const uint8_t* base,const std::vector<Spec>& tensors):l(q,i,ctx) {
     std::string up,down;
@@ -165,57 +169,60 @@ struct Block {
     q.wait_and_throw();
     if(l.tensors.contains("ssm_a.weight"))gdp=std::make_unique<Gdp>(l);
     else att=std::make_unique<Attention>(l);
-    x=l.alloc<float>(dim);y=l.alloc<float>(dim);
+    x=l.alloc<float>(kRows*dim);y=l.alloc<float>(kRows*dim);
     ff=l.tensors.contains("ffn_norm.weight");
     moe=!up.empty();
-    if(ff)hidden=l.alloc<float>(moe?width:12288);
+    if(ff)hidden=l.alloc<float>(kRows*(moe?width:12288));
     if(!moe)return;
-    skip=l.alloc<float>(dim);
-    logits=l.alloc<float>(512);ids=l.alloc<int>(routes);weights=l.alloc<float>(routes);
-    z=l.alloc<float>(latent);reduced=l.alloc<float>(latent);routed=l.alloc<float>(dim);
-    if(up!="-"){
+    skip=l.alloc<float>(kRows*dim);
+    logits=l.alloc<float>(kRows*512);ids=l.alloc<int>(kRows*routes);weights=l.alloc<float>(kRows*routes);
+    z=l.alloc<float>(kRows*latent);reduced=l.alloc<float>(kRows*latent);routed=l.alloc<float>(kRows*dim);
+    if(up=="-"){
+      h_in.resize(kRows*latent);h_out.resize(kRows*latent);
+      h_ids.resize(kRows*routes);h_weights.resize(kRows*routes);
+    }else{
       std::string prefix=dir+"/int4/blk."+std::to_string(i)+".ffn_";
       experts=std::make_unique<Experts>(q,prefix+"up_exps.weight.i4",prefix+"down_exps.weight.i4",up,down);
     }
   }
   void reset(){if(gdp)gdp->reset(l);else att->reset(l);}
-  void forward(float* streams,int pos){
-    read_streams(l,streams,"hc_attn_read.weight","attn_norm.weight",x);
-    if(moe)read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip);
-    if(gdp)gdp->step(l,x,y,pos);else att->step(l,x,y,pos);
-    write_streams(l,streams,"hc_attn_mix.weight","hc_attn_write.weight",y);
+  void forward(float* streams,int pos,int rows){
+    read_streams(l,streams,"hc_attn_read.weight","attn_norm.weight",x,rows);
+    if(moe)read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip,rows);
+    if(gdp)gdp->step(l,x,y,pos,rows);else att->step(l,x,y,pos,rows);
+    write_streams(l,streams,"hc_attn_mix.weight","hc_attn_write.weight",y,rows);
     if(!ff)return;
-    read_streams(l,streams,"hc_ffn_read.weight","ffn_norm.weight",x);
+    read_streams(l,streams,"hc_ffn_read.weight","ffn_norm.weight",x,rows);
     if(moe){
-      l.mv("ffn_gate_inp.weight",skip,logits);
-      route(l,logits,ids,weights);
-      l.mv("ffn_latent_down.weight",skip,z);
-      if(experts)experts->step(z,ids,weights,reduced);
+      l.mv("ffn_gate_inp.weight",skip,logits,rows);
+      route(l,logits,ids,weights,rows);
+      l.mv("ffn_latent_down.weight",skip,z,rows);
+      if(experts)experts->step(z,ids,weights,reduced,rows);
       else {
-        l.q.memcpy(h_in.data(),z,sizeof(h_in));
-        l.q.memcpy(h_ids.data(),ids,sizeof(h_ids));
-        l.q.memcpy(h_weights.data(),weights,sizeof(h_weights)).wait_and_throw();
+        l.q.memcpy(h_in.data(),z,rows*latent*sizeof(float));
+        l.q.memcpy(h_ids.data(),ids,rows*routes*sizeof(int));
+        l.q.memcpy(h_weights.data(),weights,rows*routes*sizeof(float)).wait_and_throw();
       }
     }
-    l.mv(moe?"ffn_up_shexp.weight":"ffn_up.weight",x,hidden);
+    l.mv(moe?"ffn_up_shexp.weight":"ffn_up.weight",x,hidden,rows);
     auto h=hidden;
-    l.q.parallel_for(sycl::range<1>(moe?width:12288),[=](sycl::id<1> j){
+    l.q.parallel_for(sycl::range<1>(rows*(moe?width:12288)),[=](sycl::id<1> j){
       float u=16.f*sycl::tanh(sycl::fmax(0.f,h[j])*(1.f/16.f));
       h[j]=u*u;
     });
-    l.mv(moe?"ffn_down_shexp.weight":"ffn_down.weight",hidden,y);
+    l.mv(moe?"ffn_down_shexp.weight":"ffn_down.weight",hidden,y,rows);
     if(moe) {
       if(!experts){
         auto host=[&](const char* name){return static_cast<const uint8_t*>(l.tensors.at(name).data);};
-        host_moe(host("ffn_up_exps.weight"),host("ffn_down_exps.weight"),h_in.data(),h_ids.data(),h_weights.data(),h_out.data());
-        l.q.memcpy(reduced,h_out.data(),sizeof(h_out));
+        host_moe(host("ffn_up_exps.weight"),host("ffn_down_exps.weight"),h_in.data(),h_ids.data(),h_weights.data(),h_out.data(),rows);
+        l.q.memcpy(reduced,h_out.data(),rows*latent*sizeof(float));
       }
-      l.rms(reduced,l.param("ffn_routed_norm.weight"),reduced,latent,epsilon);
-      l.mv("ffn_latent_up.weight",reduced,routed);
+      l.rms(reduced,l.param("ffn_routed_norm.weight"),reduced,latent,epsilon,rows);
+      l.mv("ffn_latent_up.weight",reduced,routed,rows);
       auto a=y,b=routed;
-      l.q.parallel_for(sycl::range<1>(dim),[=](sycl::id<1> j){a[j]+=b[j];});
+      l.q.parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> j){a[j]+=b[j];});
     }
-    write_streams(l,streams,"hc_ffn_mix.weight","hc_ffn_write.weight",y);
+    write_streams(l,streams,"hc_ffn_mix.weight","hc_ffn_write.weight",y,rows);
   }
 };
 }
@@ -228,7 +235,19 @@ struct Model::Impl {
   float *stream[2], *final_norm,*gpu_logits;
   sycl::ext::oneapi::bfloat16* emb;
   using Streams = std::array<float,dim*3>;
-  Streams transfer;
+  static int batch_size(){
+    const char* val=std::getenv("XEN_NEMO_BATCH");
+    if(!val) return kRows;
+    char* end=nullptr;
+    const long n=std::strtol(val,&end,10);
+    ensure(!*end && n>=1 && n<=kRows,"XEN_NEMO_BATCH must be 1..32");
+    return static_cast<int>(n);
+  }
+  const int batch=batch_size();
+  std::array<Streams,kRows> transfer;
+  std::vector<uint16_t> embedding_rows=std::vector<uint16_t>(kRows*dim);
+  int *d_pick=nullptr;
+  bool device_pick=!std::getenv("XEN_NEMO_HOST_PICK");
   const bool serial = std::getenv("XEN_NEMO_SERIAL") && std::string(std::getenv("XEN_NEMO_SERIAL"))=="1";
   std::vector<float> row;
   int best=-1;
@@ -251,62 +270,103 @@ struct Model::Impl {
     }
     head=std::make_unique<Layer>(queues[1],40,ctx);
     for(const auto& s:idx[40])load_tensor(*head,s,base.data);
-    stream[0]=blocks[0]->l.alloc<float>(dim*3);
-    stream[1]=head->alloc<float>(dim*3);
+    stream[0]=blocks[0]->l.alloc<float>(kRows*dim*3);
+    stream[1]=head->alloc<float>(kRows*dim*3);
     final_norm=head->alloc<float>(dim);
-    gpu_logits=head->alloc<float>(vocab_size);
-    emb=blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(dim);
+    gpu_logits=head->alloc<float>(4*vocab_size);
+    emb=blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(kRows*dim);
+    d_pick=head->alloc<int>(1025);
+    std::fprintf(stderr,"NemoChonk rows=%d pick=%s\n",batch,device_pick?"device":"host");
     for(auto& q:queues)q.wait_and_throw();
   }
   void reset(){
     pos=0;best=-1;
     for(auto& b:blocks)b->reset();
   }
-  void first_card(int token,int position,Streams& out){
-    ensure(unsigned(token)<vocab_size && position<ctx,"token or context limit");
-    auto source=static_cast<const uint16_t*>(head->tensors.at("token_embd.weight").data);
+  void first_card(const int32_t* tokens,int position,Streams* out,int rows){
+    const auto* table=static_cast<const uint16_t*>(head->tensors.at("token_embd.weight").data);
+    for(int i=0;i<rows;++i) {
+      ensure(unsigned(tokens[i])<vocab_size,"token outside vocabulary");
+      std::memcpy(embedding_rows.data()+i*dim,table+size_t(tokens[i])*dim,dim*2);
+    }
     auto* e=emb;
     auto* first=stream[0];
-    queues[0].memcpy(e,source+size_t(token)*dim,dim*2);
-    queues[0].parallel_for(sycl::range<1>(dim),[=](sycl::id<1> j){
+    queues[0].memcpy(e,embedding_rows.data(),rows*dim*2);
+    queues[0].parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> j){
       int i=j[0];first[i*3]=first[i*3+1]=first[i*3+2]=float(e[i]);
     });
-    for(int i=0;i<20;++i) blocks[i]->forward(first,position);
-    queues[0].memcpy(out.data(),first,sizeof(out)).wait_and_throw();
+    for(int i=0;i<20;++i) blocks[i]->forward(first,position,rows);
+    queues[0].memcpy(out,first,rows*sizeof(Streams)).wait_and_throw();
   }
-  void second_card(const Streams& in,int position){
-    queues[1].memcpy(stream[1],in.data(),sizeof(in)).wait_and_throw();
-    for(int i=20;i<40;++i) blocks[i]->forward(stream[1],position);
+  void second_card(const Streams* in,int position,int rows){
+    queues[1].memcpy(stream[1],in,rows*sizeof(Streams)).wait_and_throw();
+    for(int i=20;i<40;++i) blocks[i]->forward(stream[1],position,rows);
   }
-  void predict(){
-    read_streams(*head,stream[1],"hc_head_read.weight","output_norm.weight",final_norm);
+  void predict(int last){
+    read_streams(*head,stream[1]+last*3*dim,"hc_head_read.weight","output_norm.weight",final_norm);
     head->mv("output.weight",final_norm,gpu_logits);
+    if(device_pick){
+      // Greedy requests need only the smallest index of the maximum. Reserve
+      // -1 for any non-finite logit. Fetch the full row lazily for sampling.
+      auto* logits=gpu_logits;
+      auto* picks=d_pick;
+      queues[1].parallel_for(sycl::nd_range<1>(vocab_size,256),[=](sycl::nd_item<1> it){
+        int i=it.get_global_id(0);
+        float v=logits[i];
+        auto g=it.get_group();
+        float m=sycl::reduce_over_group(g,v,sycl::maximum<float>());
+        int j=sycl::reduce_over_group(g,!sycl::isfinite(v)?-1:v==m?i:vocab_size,sycl::minimum<int>());
+        if(!it.get_local_id(0))picks[it.get_group(0)]=j;
+      });
+      queues[1].parallel_for(sycl::nd_range<1>(256,256),[=](sycl::nd_item<1> it){
+        auto g=it.get_group();
+        int j=vocab_size;
+        float v=-INFINITY;
+        for(int i=it.get_local_id(0);i<1024;i+=256){
+          const int k=picks[i];
+          if(k<0){ j=-1;break; }
+          if(logits[k]>v){j=k;v=logits[k];}
+        }
+        float m=sycl::reduce_over_group(g,v,sycl::maximum<float>());
+        int k=sycl::reduce_over_group(g,j<0?-1:v==m?j:vocab_size,sycl::minimum<int>());
+        if(!it.get_local_id(0))picks[1024]=k;
+      });
+      queues[1].memcpy(&best,d_pick+1024,sizeof(best)).wait_and_throw();
+      ensure(unsigned(best)<vocab_size,"non-finite logit");
+      return;
+    }
     queues[1].memcpy(row.data(),gpu_logits,vocab_size*4).wait_and_throw();
     best=0;
     for(int i=0;i<vocab_size;i++){
-      if(!std::isfinite(row[i]))throw std::runtime_error("non-finite logit");
+      if(!std::isfinite(row[i])) throw std::runtime_error("non-finite logit");
       if(row[i]>row[best])best=i;
     }
   }
+  void copy_logits(std::vector<float>& out){
+    if(!device_pick){out=row;return;}
+    out.resize(vocab_size);
+    queues[1].memcpy(out.data(),gpu_logits,vocab_size*4).wait_and_throw();
+  }
   void forward(const int32_t* tokens,int n) {
     ensure(n>0 && n<=ctx-pos,"context exhausted");
-    if(n==1 || serial) {
-      for(int i=0;i<n;++i){
-        first_card(tokens[i],pos+i,transfer);
-        second_card(transfer,pos+i);
+    if(n<=batch || serial) {
+      for(int i=0;i<n;i+=batch){
+        int count=std::min(batch,n-i);
+        first_card(tokens+i,pos+i,transfer.data(),count);
+        second_card(transfer.data(),pos+i,count);
       }
     } else {
       // One in-order queue and one set of recurrent states per stage. Move a
       // complete residual row over host memory after layer 19. The first GPU
-      // can begin the next token while the second finishes the previous one.
+      // can begin the next batch while the second finishes the previous one.
       // At most one chunk of staging (128 * 36 KiB). On a consumer exception
       // the async future joins before any storage or input is released.
       std::vector<Streams> rows(n);
       std::vector<std::promise<void>> ready(n);
       auto producer=std::async(std::launch::async,[&,this]{
-        for(int i=0;i<n;++i) {
+        for(int i=0;i<n;i+=batch) {
           try {
-            first_card(tokens[i],pos+i,rows[i]);
+            first_card(tokens+i,pos+i,rows.data()+i,std::min(batch,n-i));
             ready[i].set_value();
           } catch(...) {
             ready[i].set_exception(std::current_exception());
@@ -314,14 +374,14 @@ struct Model::Impl {
           }
         }
       });
-      for(int i=0;i<n;++i) {
+      for(int i=0;i<n;i+=batch) {
         ready[i].get_future().get();
-        second_card(rows[i],pos+i);
+        second_card(rows.data()+i,pos+i,std::min(batch,n-i));
       }
       producer.get();
     }
     pos+=n;
-    predict();
+    predict((n-1)%batch);
   }
 };
 Model::Model(const std::string& dir,int context):impl(std::make_unique<Impl>(dir,context)){}
@@ -333,7 +393,7 @@ void Model::prefill(int slot,const int32_t* tokens,int n,int32_t){
   impl->forward(tokens,n);
 }
 int32_t Model::prefill_pick(){ensure(impl->best>=0,"no prediction");return impl->best;}
-void Model::prefill_logits(std::vector<float>& row){prefill_pick();row=impl->row;}
+void Model::prefill_logits(std::vector<float>& row){prefill_pick();impl->copy_logits(row);}
 void Model::step(const std::vector<int>& slots,const int32_t* tokens){
   ensure(slots.size()==1&&slots[0]==0,"single sequence required");
   impl->forward(tokens,1);

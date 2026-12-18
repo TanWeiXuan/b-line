@@ -9,4 +9,23 @@ namespace xenithium::arch::nemochonk {
 // SafeTensors. Pass an empty model::Checkpoint to Arch::validate and budget.
 model::ArchEntry entry();
 
+// USM workspaces, excluding model weights, GDP state and the KV/index cache.
+// Rank buffers and segmented attention partials are reused across the batch.
+inline constexpr int kPrefillRows = 32;
+inline constexpr int64_t device_scratch(int card, int64_t context, int attention, int gpu_moe,
+                                        int host_moe, int dense_ff) {
+  constexpr int64_t rows = kPrefillRows;
+  constexpr int64_t gdp = rows * (16896 + 24 + 72 + 2 * 1536) * 4;
+  constexpr int64_t att = (rows * (2 * 4096 + 2 * 256 + 128 + 3072 + 512 + 4) +
+                           16 * 16 * 258 + 2049) * 4;
+  constexpr int64_t experts = rows * 10 * (4096 * 6 + 768 * 4) + (1 + rows * 10 * 4) * 4;
+  constexpr int64_t moe = rows * (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
+  constexpr int64_t projection = rows * 12288 * 2;
+  constexpr int64_t head = 4 * 12288 * 2 + (3072 + 4 * 262144 + 1025) * 4;
+  return (20 - attention) * gdp + attention * (att + context * 4) +
+         gpu_moe * experts + (host_moe + gpu_moe) * moe + dense_ff * rows * 12288 * 4 +
+         20 * (projection + rows * 2 * 3072 * 4) + rows * 3 * 3072 * 4 +
+         (card == 0 ? rows * 3072 * 2 : head);
+}
+
 }  // namespace xenithium::arch::nemochonk

@@ -20,7 +20,7 @@ struct Experts {
   // One token. All arguments are device-accessible USM on the same queue.
   // ids[10] are indices in [0,512). weights[10] already include the router's
   // normalization and routed scale. latent[768] and out[768] may alias.
-  void step(const float* latent, const int* ids, const float* weights, float* out);
+  void step(const float* latent, const int* ids, const float* weights, float* out, int rows=1);
 
  private:
   struct Impl;

@@ -4,6 +4,7 @@
 #include "xenithium/util/host_mem.hpp"
 #include <sycl/sycl.hpp>
 #include <fstream>
+#include "xenithium/arch/nemochonk/arch.hpp"
 #include <cstdio>
 namespace xenithium::arch::nemochonk {
 namespace {
@@ -65,9 +66,10 @@ std::string plan(const serve::Options& o,const model::ModelConfig& cfg,std::stri
   p.hot_gib=20.*792./1024;
   p.kv_gib=4.*1280*o.context/gib;
   p.state_gib=16.*(24*64*128+3*16896)*4/gib;
-  p.scratch_gib=std::max(0.5,o.reserve_gib);
+  p.scratch_gib=std::max(0.5,o.reserve_gib)+device_scratch(1,o.context,4,10,4,2)/gib;
   // Host expert and embedding files are demand-paged rather than pinned.
-  p.host_other_gib=12.75+1.5;
+  // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
+  p.host_other_gib=12.75+1.5+0.125;
   const auto host=util::host_mem();
   p.host_total_gib=host.total/gib;
   p.host_available_gib=host.available/gib;

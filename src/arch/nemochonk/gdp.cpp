@@ -46,11 +46,11 @@ Gdp::Gdp(Layer& l) : owner_(&l) {
 
   history_ = l.alloc<float>(history_size);
   state_ = l.alloc<float>(state_size);
-  qkv_ = l.alloc<float>(channels);
-  decay_ = l.alloc<float>(heads);
-  beta_ = l.alloc<float>(heads * updates);
-  gate_ = l.alloc<float>(v_width);
-  result_ = l.alloc<float>(v_width);
+  qkv_ = l.alloc<float>(kRows * channels);
+  decay_ = l.alloc<float>(kRows * heads);
+  beta_ = l.alloc<float>(kRows * heads * updates);
+  gate_ = l.alloc<float>(kRows * v_width);
+  result_ = l.alloc<float>(kRows * v_width);
   reset(l);
 }
 
@@ -61,43 +61,50 @@ void Gdp::reset(Layer& l) {
   next_ = 0;
 }
 
-void Gdp::step(Layer& l, const float* x, float* out, int pos) {
-  if (&l != owner_ || pos != next_ || pos >= l.ctx)
+void Gdp::step(Layer& l, const float* x, float* out, int pos, int rows) {
+  if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx-rows)
     throw std::logic_error("GDP expects consecutive positions after reset");
   float *qkv = qkv_, *history = history_, *state = state_, *decay = decay_;
   float *beta = beta_, *gate = gate_, *result = result_;
   const float *conv = conv_, *a = a_, *dt = dt_, *norm = norm_;
 
-  l.mv("attn_q.weight", x, qkv);
-  l.mv("attn_k.weight", x, qkv + q_width);
-  l.mv("attn_v.weight", x, qkv + v_offset);
-  l.mv("ssm_alpha.weight", x, decay);
-  l.mv("ssm_beta.weight", x, beta);
-  l.mv("attn_gate.weight", x, gate);
+  l.mv("attn_q.weight", x, qkv, rows);
+  l.mv("attn_k.weight", x, qkv + rows*q_width, rows);
+  l.mv("attn_v.weight", x, qkv + rows*v_offset, rows);
+  l.mv("ssm_alpha.weight", x, decay, rows);
+  l.mv("ssm_beta.weight", x, beta, rows);
+  l.mv("attn_gate.weight", x, gate, rows);
 
   // Three raw samples per channel. The newest sample uses tap 3. Each
   // Q/K group spans one head, so the normalization is entirely local.
   l.q.parallel_for(sycl::nd_range<1>(channels, key), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_linear_id();
     const float* w = conv + 4*i;
-    const float x0 = history[i], x1 = history[channels+i], x2 = history[2*channels+i], x3 = qkv[i];
-    history[i] = x1;
-    history[channels+i] = x2;
-    history[2*channels+i] = x3;
+    // Three projection planes, each row-major. Keep this channel's rolling
+    // history local until the last position, with no inter-position races.
+    float x0 = history[i], x1 = history[channels+i], x2 = history[2*channels+i];
+    const int start = i<q_width ? 0 : i<v_offset ? q_width : v_offset;
+    const int stride = i<q_width ? q_width : i<v_offset ? updates*q_width : updates*v_width;
+    for(int r=0;r<rows;++r) {
+    const int off = start*rows + r*stride + i-start;
+    const float x3 = qkv[off];
     const float z = x0*w[0] + x1*w[1] + x2*w[2] + x3*w[3];
     float y = z * sigmoid(z);
     if (i < v_offset) {
       const float ss = sycl::reduce_over_group(it.get_group(), y*y, sycl::plus<float>());
       y *= sycl::rsqrt(ss + 1e-6f);
     }
-    qkv[i] = y;
-    if (i < heads * updates) beta[i] = sigmoid(beta[i]);
+    qkv[off] = y;
+    x0=x1; x1=x2; x2=x3;
+    if (i < heads * updates) beta[r*heads*updates+i] = sigmoid(beta[r*heads*updates+i]);
     if (i < heads) {
       // The source GGUF has already converted A_log to -exp(A_log).
-      const float u = decay[i] + dt[i];
+      const float u = decay[r*heads+i] + dt[i];
       const float softplus = sycl::fmax(u, 0.0f) + sycl::log1p(sycl::exp(-sycl::fabs(u)));
-      decay[i] = sycl::exp(a[i] * softplus);
+      decay[r*heads+i] = sycl::exp(a[i] * softplus);
     }
+    }
+    history[i]=x0; history[channels+i]=x1; history[2*channels+i]=x2;
   });
 
   // Each subgroup owns one [head, value] row. Keep the 128 coefficients
@@ -112,32 +119,35 @@ void Gdp::step(Layer& l, const float* x, float* out, int pos) {
     const int h = row / value;
     float* s = state + row*key + lane;
     float acc[span];
-    for (int i = 0; i < span; ++i) acc[i] = s[i*lanes] * decay[h];
+    for (int i = 0; i < span; ++i) acc[i] = s[i*lanes];
+    for(int r=0;r<rows;++r) {
+    for (int i = 0; i < span; ++i) acc[i] *= decay[r*heads+h];
     for (int t = 0; t < updates; ++t) {
-      const float* k = qkv + (t+1)*q_width + h*key + lane;
+      const float* k = qkv + (rows+r*updates+t)*q_width + h*key + lane;
       float dot = 0;
       for (int i = 0; i < span; ++i) dot += acc[i] * k[i*lanes];
       dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-      const float delta = beta[t*heads+h] * (qkv[v_offset + t*v_width + row] - dot);
+      const float delta = beta[(r*updates+t)*heads+h] * (qkv[rows*v_offset + (r*updates+t)*v_width + row] - dot);
       for (int i = 0; i < span; ++i) acc[i] += delta * k[i*lanes];
     }
     float dot = 0;
     for (int i = 0; i < span; ++i) {
-      s[i*lanes] = acc[i];
-      dot += acc[i] * qkv[h*key + i*lanes + lane];
+      dot += acc[i] * qkv[r*q_width+h*key + i*lanes + lane];
     }
     dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-    if (lane == 0) result[row] = (dot * 0.08838834764831845f) * (gate[row] * sigmoid(gate[row]));
+    if (lane == 0) result[r*v_width+row] = (dot * 0.08838834764831845f) * (gate[r*v_width+row] * sigmoid(gate[r*v_width+row]));
+    }
+    for(int i=0;i<span;++i) s[i*lanes]=acc[i];
   });
 
   // Apply the output gate before per-head RMS normalization.
-  l.q.parallel_for(sycl::nd_range<1>(v_width, value), [=](sycl::nd_item<1> it) {
+  l.q.parallel_for(sycl::nd_range<1>(rows*v_width, value), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_linear_id();
     const float y = result[i];
     const float ss = sycl::reduce_over_group(it.get_group(), y*y, sycl::plus<float>());
-    result[i] = y * sycl::rsqrt(ss / value + 1e-5f) * norm[i];
+    result[i] = y * sycl::rsqrt(ss / value + 1e-5f) * norm[i % v_width];
   });
-  l.mv("attn_output.weight", result, out);
-  ++next_;
+  l.mv("attn_output.weight", result, out, rows);
+  next_+=rows;
 }
 }  // namespace xenithium::nemochonk

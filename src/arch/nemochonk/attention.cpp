@@ -20,20 +20,21 @@ constexpr int kWG = 256;
 
 // Both indexer norms are affine LayerNorm (not the trunk's RMSNorm).
 template <int N, class Output>
-void layer_norm(sycl::queue& q, const float* x, const float* scale, const float* bias, Output* dst) {
-  q.parallel_for(sycl::nd_range<1>(kWG, kWG), [=](sycl::nd_item<1> it) {
+void layer_norm(sycl::queue& q, const float* x, const float* scale, const float* bias, Output* dst, int rows=1) {
+  q.parallel_for(sycl::nd_range<1>(rows*kWG, kWG), [=](sycl::nd_item<1> it) {
     const int i = it.get_local_linear_id();
+    const int off = it.get_group_linear_id()*N;
     const auto group = it.get_group();
     float s = 0;
-    for (int j = i; j < N; j += kWG) s += x[j];
+    for (int j = i; j < N; j += kWG) s += x[off+j];
     const float mean = sycl::reduce_over_group(group, s, sycl::plus<float>()) / N;
     float ss = 0;
     for (int j = i; j < N; j += kWG) {
-      const float d = x[j] - mean;
+      const float d = x[off+j] - mean;
       ss += d * d;
     }
     const float inv = sycl::rsqrt(sycl::reduce_over_group(group, ss, sycl::plus<float>()) / N + 1e-6f);
-    for (int j = i; j < N; j += kWG) dst[j] = Output((x[j] - mean) * inv * scale[j] + bias[j]);
+    for (int j = i; j < N; j += kWG) dst[off+j] = Output((x[off+j] - mean) * inv * scale[j] + bias[j]);
   });
 }
 
@@ -155,15 +156,15 @@ Attention::Attention(Layer& l) : owner_(&l) {
   keys_ = l.alloc<sycl::half>(l.ctx * kDim);
   values_ = l.alloc<sycl::half>(l.ctx * kDim);
   index_keys_ = l.alloc<sycl::half>(l.ctx * kIndexDim);
-  query_ = l.alloc<float>(kHeads * kDim);
-  key_ = l.alloc<float>(kDim);
-  value_ = l.alloc<float>(kDim);
-  result_ = l.alloc<float>(kHeads * kDim);
+  query_ = l.alloc<float>(kRows * kHeads * kDim);
+  key_ = l.alloc<float>(kRows * kDim);
+  value_ = l.alloc<float>(kRows * kDim);
+  result_ = l.alloc<float>(kRows * kHeads * kDim);
   partials_ = l.alloc<float>(kHeads * (kTop / kSegment) * kPartial);
-  index_key_ = l.alloc<float>(kIndexDim);
-  normal_ = l.alloc<float>(kChannels);
-  index_query_ = l.alloc<float>(kIndexHeads * kIndexDim);
-  head_weights_ = l.alloc<float>(kIndexHeads);
+  index_key_ = l.alloc<float>(kRows * kIndexDim);
+  normal_ = l.alloc<float>(kRows * kChannels);
+  index_query_ = l.alloc<float>(kRows * kIndexHeads * kIndexDim);
+  head_weights_ = l.alloc<float>(kRows * kIndexHeads);
   ranks_ = l.alloc<uint32_t>(l.ctx);
   selected_ = l.alloc<int32_t>(kTop + 1);
 }
@@ -175,33 +176,41 @@ void Attention::reset(Layer& l) {
   next_ = 0;
 }
 
-void Attention::step(Layer& l, const float* x, float* out, int pos) {
-  if (&l != owner_ || pos != next_ || pos >= l.ctx) throw std::out_of_range("attention position");
-  const int count = pos + 1;
-  l.mv("attn_q.weight", x, query_);
-  l.mv("attn_k.weight", x, key_);
-  l.mv("attn_v.weight", x, value_);
-  auto* keys = keys_ + pos * kDim;
-  auto* values = values_ + pos * kDim;
+void Attention::step(Layer& l, const float* x, float* out, int pos, int rows) {
+  if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx-rows)
+    throw std::out_of_range("attention position");
+  l.mv("attn_q.weight", x, query_, rows);
+  l.mv("attn_k.weight", x, key_, rows);
+  l.mv("attn_v.weight", x, value_, rows);
+  auto* keys = keys_ + pos*kDim;
+  auto* values = values_ + pos*kDim;
   const auto* key = key_;
   const auto* value = value_;
-  l.q.parallel_for(sycl::range<1>(kDim), [=](sycl::id<1> i) {
-    keys[i[0]] = sycl::half(key[i[0]]);
-    values[i[0]] = sycl::half(value[i[0]]);
+  l.q.parallel_for(sycl::range<1>(rows*kDim), [=](sycl::id<1> i) {
+    keys[i] = sycl::half(key[i]);
+    values[i] = sycl::half(value[i]);
   });
-  l.mv("indexer.attn_k.weight", x, index_key_);
+  l.mv("indexer.attn_k.weight", x, index_key_, rows);
   layer_norm<kIndexDim>(l.q, index_key_, l.param("indexer.k_norm.weight"), l.param("indexer.k_norm.bias"),
-                         index_keys_ + pos * kIndexDim);
-  if (count > kTop) {
-    layer_norm<kChannels>(l.q, x, l.param("indexer.q_norm.weight"), l.param("indexer.q_norm.bias"), normal_);
-    l.mv("indexer.attn_q_b.weight", normal_, index_query_);
-    l.mv("indexer.proj.weight", x, head_weights_);
-    index_scores(l.q, index_query_, index_keys_, head_weights_, ranks_, count);
-    select_tokens(l.q, ranks_, selected_, count);
+                        index_keys_ + pos*kIndexDim, rows);
+  if (pos+rows > kTop) {
+    layer_norm<kChannels>(l.q, x, l.param("indexer.q_norm.weight"), l.param("indexer.q_norm.bias"), normal_, rows);
+    l.mv("indexer.attn_q_b.weight", normal_, index_query_, rows);
+    l.mv("indexer.proj.weight", x, head_weights_, rows);
   }
-  attend(l.q, query_, keys_, values_, count > kTop ? selected_ : nullptr, std::min(count, kTop), partials_, result_);
-  l.mv("attn_output.weight", result_, out);
-  ++next_;
+  // Every row sees only its own causal prefix. Reuse the rank and reduction
+  // scratch sequentially on the layer's in-order queue.
+  for(int r=0;r<rows;++r) {
+    const int count=pos+r+1;
+    if (count > kTop) {
+      index_scores(l.q, index_query_+r*kIndexHeads*kIndexDim, index_keys_, head_weights_+r*kIndexHeads, ranks_, count);
+      select_tokens(l.q, ranks_, selected_, count);
+    }
+    attend(l.q, query_+r*kHeads*kDim, keys_, values_, count > kTop ? selected_ : nullptr,
+           std::min(count,kTop), partials_, result_+r*kHeads*kDim);
+  }
+  l.mv("attn_output.weight", result_, out, rows);
+  next_+=rows;
 }
 
 }  // namespace xenithium::nemochonk

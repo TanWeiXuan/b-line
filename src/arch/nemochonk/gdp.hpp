@@ -8,7 +8,7 @@ struct Layer;
 struct Gdp {
   explicit Gdp(Layer& l);
   void reset(Layer& l);
-  void step(Layer& l, const float* x, float* out, int pos);
+  void step(Layer& l, const float* x, float* out, int pos, int rows=1);
 
  private:
   const Layer* owner_;

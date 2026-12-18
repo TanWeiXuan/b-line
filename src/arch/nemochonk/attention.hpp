@@ -10,7 +10,7 @@ namespace xenithium::nemochonk {
 struct Attention {
   explicit Attention(Layer& l);
   void reset(Layer& l);
-  void step(Layer& l, const float* x, float* out, int pos);
+  void step(Layer& l, const float* x, float* out, int pos, int rows=1);
 
  private:
   Layer* owner_;

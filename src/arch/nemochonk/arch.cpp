@@ -174,18 +174,10 @@ class Nano final : public model::Arch {
     // Fixed runtime shapes. Only count live device buffers, excluding CPU
     // mappings, allocator overhead and driver state (covered by the reserve).
     constexpr int64_t gdp_state = (3 * 16896 + 24 * 128 * 64) * 4;
-    constexpr int64_t gdp_tmp = (16896 + 24 + 72 + 2 * 1536) * 4;
     constexpr int64_t kv_token = (2 * 256 + 128) * 2;
-    constexpr int64_t att_tmp = (2 * 4096 + 2 * 256 + 16 * 16 * 258 + 128 + 3072 + 512 + 4 + 2049) * 4;
-    constexpr int64_t gpu_tmp = 10 * (4096 * (4 + 2) + 768 * 4);
-    constexpr int64_t moe_tmp = (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
-    constexpr int64_t mv_tmp = 4 * 12288 * 2;
     auto scratch = [&](int i) -> int64_t {
       const auto &c = cards_[i];
-      return (20 - c.attention) * gdp_tmp + c.attention * (att_tmp + p.context * 4) +
-             c.gpu_moe * gpu_tmp + (c.host_moe + c.gpu_moe) * moe_tmp + c.dense_ff * 12288 * 4 +
-             20 * (mv_tmp + 2 * 3072 * 4) + 3 * 3072 * 4 +
-             (i == 0 ? 3072 * 2 : mv_tmp + (3072 + 262144) * 4);
+      return device_scratch(i, p.context, c.attention, c.gpu_moe, c.host_moe, c.dense_ff);
     };
     // Both cards own exactly four sparse layers and ten resident expert blocks.
     const int i = cards_[1].dense + scratch(1) >= cards_[0].dense + scratch(0) ? 1 : 0;
@@ -213,7 +205,7 @@ class Nano final : public model::Arch {
     const auto room = (p.vram_gib - p.reserve_gib) * kGiB - b.resident_non_expert;
     b.hot_experts_fit = int64_t(std::clamp(room / b.expert_bytes, 0., double(b.experts_per_card)));
     b.floor_ms = step / (p.bandwidth_gbs * 1e6);
-    b.notes = {"Reports the larger device budget, card " + std::to_string(i) + ". One live row. Fixed layer ownership and FP16 KV.",
+    b.notes = {"Reports the larger device budget, card " + std::to_string(i) + ". One sequence, up to 32 prefill rows. Fixed layer ownership and FP16 KV.",
                "Host weights: 12.75 GiB MXFP4 plus 1.5 GiB embedding. The GGUF base is memory mapped.",
                "Single-card traffic estimate only. CPU work, synchronization and cross-card transfer are excluded."};
     if (b.hot_experts_fit < b.experts_per_card) b.notes.push_back("Insufficient device memory. All assigned GPU experts must fit.");

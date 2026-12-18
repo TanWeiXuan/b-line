@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "layer.hpp"
 
 #include <openssl/evp.h>
 #include <array>
@@ -123,13 +124,80 @@ void project(sycl::queue& q, Matrix w, const int* ids, const float* latent, cons
   });
 }
 
+// A bin contains at most four routes to one expert. Slot order within
+// the bin has no effect on the final sum, which uses original route order.
+constexpr int bin_rows=4;
+void make_bins(sycl::queue& q, const int* ids, int rows, int* bins) {
+  q.parallel_for(sycl::nd_range<1>(kExperts,kExperts),[=](sycl::nd_item<1> it){
+    int e=it.get_local_id(0), count=0;
+    for(int i=0;i<rows*kRoutes;++i) count+=ids[i]==e;
+    int n=(count+bin_rows-1)/bin_rows;
+    int start=sycl::exclusive_scan_over_group(it.get_group(),n,sycl::plus<int>());
+    if(e==kExperts-1) bins[0]=start+n;
+    if(!n) return;
+    auto* slots=bins+1+start*bin_rows;
+    int j=0;
+    for(int i=0;i<rows*kRoutes;++i) if(ids[i]==e) slots[j++]=i;
+    while(j<n*bin_rows) slots[j++]=-1;
+  });
+}
+
+// Reuse each packed 16-column tile across the routes in one bin. The
+// single-token kernel and this kernel split K and sum partials identically.
+template <bool Up>
+void project_bins(sycl::queue& q, Matrix w, const int* ids, const int* bins,
+                  int rows, const float* latent, const bf16* hidden, float* out) {
+  constexpr int n=Up?kHidden:kLatent, k=Up?kLatent:kHidden;
+  constexpr int tiles=n/kWidth, groups=k/kGroup, width=bin_rows*kWidth;
+  constexpr int split=kernels::w4a16_ksplit_for(n,k,kernels::kW4MinWorkItems);
+  q.parallel_for(sycl::nd_range<1>(rows*kRoutes*tiles*split,split),
+    [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      esimd::slm_init<split*width*sizeof(float)>();
+      const int idx=it.get_group(0), tile=idx%tiles, bin=idx/tiles;
+      if(bin>=bins[0])return;
+      const int part=it.get_local_id(0);
+      const int* slots=bins+1+bin*bin_rows;
+      const size_t e=ids[slots[0]];
+      esimd::simd<float,width> acc(0.f);
+      for(int g=part*groups/split;g<(part+1)*groups/split;++g){
+        auto raw=kernels::w4::load_block(w.codes+e*kCodes+(g*tiles+tile)*kernels::kW4BlockBytes);
+        esimd::simd<float,kWidth> scale=esimd::block_load<sycl::half,kWidth>(w.scales+e*kScales+g*n+tile*kWidth);
+        esimd::simd<bf16,bin_rows*kGroup> x;
+#pragma unroll
+        for(int r=0;r<bin_rows;++r){
+          const int route=slots[r]<0?slots[0]:slots[r];
+          if constexpr(Up)
+            x.template select<kGroup,1>(r*kGroup)=esimd::simd<bf16,kGroup>(
+              esimd::block_load<float,kGroup>(latent+(route/kRoutes)*k+g*kGroup));
+          else
+            x.template select<kGroup,1>(r*kGroup)=esimd::block_load<bf16,kGroup>(hidden+route*k+g*kGroup);
+        }
+        kernels::w4::apply_scale<bin_rows>(acc,kernels::w4::group_dot<bin_rows>(raw,x),scale);
+      }
+      esimd::slm_block_store<float,width>(part*width*sizeof(float),acc);
+      esimd::barrier();
+      if(!part){
+        esimd::simd<float,width> total(0.f);
+#pragma unroll
+        for(int j=0;j<split;++j)
+          total+=esimd::slm_block_load<float,width>(j*width*sizeof(float));
+#pragma unroll
+        for(int r=0;r<bin_rows;++r) if(slots[r]>=0){
+          esimd::simd<float,kWidth> v=total.template select<kWidth,1>(kWidth*r);
+          v.copy_to(out+slots[r]*n+tile*kWidth);
+        }
+      }
+    });
+}
+
 }  // namespace
 
 struct Experts::Impl {
   sycl::queue q;
-  std::array<void*, 7> allocations{};
+  std::array<void*, 8> allocations{};
   size_t count = 0;
   Matrix up{}, down{};
+  int* bins = nullptr;
   float* pre = nullptr;
   bf16* hidden = nullptr;
   float* values = nullptr;
@@ -161,30 +229,40 @@ Experts::Experts(sycl::queue& q, const std::string& up_path, const std::string& 
   upload(q, s.up, kHidden, kLatent, up_path, up_sha256);
   s.down = s.matrix();
   upload(q, s.down, kLatent, kHidden, down_path, down_sha256);
-  s.pre = s.allocate<float>(kRoutes * kHidden);
-  s.hidden = s.allocate<bf16>(kRoutes * kHidden);
-  s.values = s.allocate<float>(kRoutes * kLatent);
+  s.bins = s.allocate<int>(1+kRows*kRoutes*bin_rows);
+  s.pre = s.allocate<float>(kRows*kRoutes * kHidden);
+  s.hidden = s.allocate<bf16>(kRows*kRoutes * kHidden);
+  s.values = s.allocate<float>(kRows*kRoutes * kLatent);
 }
 
 Experts::~Experts() = default;
 
-void Experts::step(const float* latent, const int* ids, const float* weights, float* out) {
+void Experts::step(const float* latent, const int* ids, const float* weights, float* out, int rows) {
+  if(rows<1 || rows>kRows)throw std::invalid_argument("bad expert row count");
   auto& s = *impl_;
   auto* pre = s.pre;
   auto* hidden = s.hidden;
   auto* values = s.values;
-  project<true>(s.q, s.up, ids, latent, nullptr, pre);
+  if(rows==1) project<true>(s.q, s.up, ids, latent, nullptr, pre);
+  else {
+    make_bins(s.q,ids,rows,s.bins);
+    project_bins<true>(s.q,s.up,ids,s.bins,rows,latent,nullptr,pre);
+  }
   // NemoChonk's activation first soft-caps the projection, then applies
   // squared ReLU in FP32. Round only the next projection's input to BF16.
-  s.q.parallel_for(sycl::range<1>(kRoutes * kHidden), [=](sycl::id<1> j) {
+  s.q.parallel_for(sycl::range<1>(rows * kRoutes * kHidden), [=](sycl::id<1> j) {
     float z = 16.0f * sycl::tanh(pre[j] * 0.0625f);
     if (z < 0.f) z = 0.f;
     hidden[j] = bf16(z * z);
   });
-  project<false>(s.q, s.down, ids, nullptr, hidden, values);
-  s.q.parallel_for(sycl::range<1>(kLatent), [=](sycl::id<1> j) {
+  if(rows==1) project<false>(s.q, s.down, ids, nullptr, hidden, values);
+  else project_bins<false>(s.q,s.down,ids,s.bins,rows,nullptr,hidden,values);
+  s.q.parallel_for(sycl::range<1>(rows*kLatent), [=](sycl::id<1> j) {
     float y = 0;
-    for (int i = 0; i < kRoutes; ++i) y += weights[i] * values[i * kLatent + j[0]];
+    const int base=(j[0]/kLatent)*kRoutes;
+    for (int i=base; i<base+kRoutes; ++i)
+      y+=unsigned(ids[i])<kExperts ? weights[i]*values[i*kLatent+j[0]%kLatent]
+                                  : std::numeric_limits<float>::quiet_NaN();
     out[j] = y;
   });
 }

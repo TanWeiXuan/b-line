@@ -1,5 +1,6 @@
 #pragma once
 #include <sycl/sycl.hpp>
+#include "xenithium/arch/nemochonk/arch.hpp"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -7,6 +8,8 @@
 #include <stdexcept>
 
 namespace xenithium::nemochonk {
+inline constexpr int kRows = arch::nemochonk::kPrefillRows;
+
 struct Tensor {
   void *data{};
   size_t bytes{};
@@ -40,7 +43,7 @@ struct Layer {
     if (t.bf16 || t.experts != 1) throw std::logic_error("expected fp32 vector: "+key);
     return static_cast<const float*>(t.data);
   }
-  void mv(const std::string& key, const float* input, float* output);
-  void rms(const float* x,const float* scale,float* out,int n,float eps);
+  void mv(const std::string& key, const float* input, float* output,int rows=1);
+  void rms(const float* x,const float* scale,float* out,int n,float eps,int rows=1);
 };
 }

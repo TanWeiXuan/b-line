@@ -34,6 +34,10 @@ constexpr float epsilon=1e-5f;
 constexpr size_t file_bytes=58024733888ull;
 constexpr char index_sha[]="5f84c829db94fa7f4cdf5acfd676e3fbbaffc64f641e28b152df76d65de4479a";
 void ensure(bool ok, const std::string &s){ if(!ok) throw std::runtime_error("NemoChonk: "+s); }
+bool enabled(const char* key){
+  const auto* value=std::getenv(key);
+  return value && std::string_view(value)=="1";
+}
 struct Mapping {
   const uint8_t *data;
   explicit Mapping(const std::string& path) {
@@ -83,18 +87,34 @@ void load_tensor(Layer& l,const Spec& s,const uint8_t* base) {
   if(s.e>1||s.key=="token_embd.weight"){
     t.data=const_cast<uint8_t*>(base+s.offset);
   }else if(t.bf16 && s.n%16==0){
-    auto dst=l.alloc<uint16_t>(s.bytes/2);
+    // Experimental W8A16. Quantise only aligned BF16 projections. FP32
+    // router parameters, indexer, embeddings, shared and routed experts
+    // stay in the original representations. Limit host staging by tile.
+    const bool w8=enabled("XEN_NEMO_INT8") && !s.key.starts_with("indexer.") &&
+                  s.key.find("_shexp")==std::string::npos;
+    if(w8)t.row_scale=l.alloc<float>(s.n);
+    auto dst=l.alloc<uint8_t>(w8?s.bytes/2:s.bytes);
     t.data=dst;
     const uint16_t* src=reinterpret_cast<const uint16_t*>(base+s.offset);
     constexpr int limit=4096;
-    std::vector<uint16_t> tile(size_t(std::min(limit,s.n))*s.k);
+    const size_t elems=size_t(std::min(limit,s.n))*s.k;
+    std::vector<uint16_t> tile(w8?0:elems);
+    std::vector<int8_t> codes(w8?elems:0), packed(codes.size());
+    std::vector<float> scales(w8?limit:0);
     for(int i=0;i<s.n;i+=limit){
       int m=std::min(limit,s.n-i);
-      kernels::pack_dense_bf16(src+size_t(i)*s.k,m,s.k,tile.data());
+      const auto* part=src+size_t(i)*s.k;
+      if(w8){
+        kernels::quantize_i8_rows(part,m,s.k,codes.data(),scales.data());
+        kernels::pack_dense_i8(codes.data(),m,s.k,packed.data());
+        l.q.memcpy(t.row_scale+i,scales.data(),m*sizeof(float));
+      }else kernels::pack_dense_bf16(part,m,s.k,tile.data());
       // Full 128-column groups only. Reassemble independently packed N tiles.
-      if(m==s.n)l.q.memcpy(dst,tile.data(),s.bytes);
+      const auto* bytes=w8?reinterpret_cast<const uint8_t*>(packed.data()):reinterpret_cast<const uint8_t*>(tile.data());
+      const size_t width=w8?1:2;
+      if(m==s.n)l.q.memcpy(dst,bytes,size_t(m)*s.k*width);
       else for(int g=0;g<s.k/128;++g)
-        l.q.memcpy(dst+size_t(g*s.n+i)*128,tile.data()+size_t(g*m)*128,size_t(m)*256);
+        l.q.memcpy(dst+size_t(g*s.n+i)*128*width,bytes+size_t(g*m)*128*width,size_t(m)*128*width);
       l.q.wait_and_throw();
     }
   }else{
@@ -281,7 +301,7 @@ struct Model::Impl {
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
-  const bool profile=std::getenv("XEN_NEMO_PROFILE")!=nullptr;
+  const bool profile=enabled("XEN_NEMO_PROFILE");
   Phase phases[2][2];
   bool decoding=false;
   ~Impl() {
@@ -350,14 +370,15 @@ struct Model::Impl {
   std::array<Streams,kRows> transfer;
   std::vector<uint16_t> embedding_rows=std::vector<uint16_t>(kRows*dim);
   int *d_pick=nullptr;
-  bool device_pick=!std::getenv("XEN_NEMO_HOST_PICK");
-  const bool serial = std::getenv("XEN_NEMO_SERIAL") && std::string(std::getenv("XEN_NEMO_SERIAL"))=="1";
+  bool device_pick=!enabled("XEN_NEMO_HOST_PICK");
+  const bool serial = enabled("XEN_NEMO_SERIAL");
   std::vector<float> row;
   int best=-1, pending=-1;
   Impl(const std::string& dir,int context,int snapshots,bool capture):base(dir+"/base.gguf"),ctx(context),use_graphs(capture),row(vocab_size){
     ensure(ctx>=1&&ctx<=32768,"expected 1..32768 context");
     ensure(snapshots>=0 && snapshots<=32,"invalid snapshot capacity");
     cache.resize(snapshots);
+    if(enabled("XEN_NEMO_INT8"))std::fprintf(stderr,"NemoChonk experimental INT8 projections and output head, BF16 activations\n");
     Index idx=read_index(dir);
     auto dev=sycl::device::get_devices(sycl::info::device_type::gpu);
     ensure(dev.size()==2,"select exactly two B60s via ONEAPI_DEVICE_SELECTOR");

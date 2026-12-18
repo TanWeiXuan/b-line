@@ -10,7 +10,7 @@ void Layer::mv(const std::string& key,const float* x,float* y,int rows) {
     if (!converted) converted=alloc<bf>((id==40?4:kRows)*12288);
     auto a=converted;
     q.parallel_for(sycl::range<1>(rows*k),[=](sycl::id<1> i){a[i]=bf(x[i]);});
-    kernels::dense_gemm(q,rows,a,{t.data,nullptr,kernels::DenseKind::bf16,n,k},y);
+    kernels::dense_gemm(q,rows,a,{t.data,t.row_scale,t.row_scale?kernels::DenseKind::i8:kernels::DenseKind::bf16,n,k},y);
     return;
   }
   // Route scores and the small projections with <16 or unaligned outputs.

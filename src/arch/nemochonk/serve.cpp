@@ -88,7 +88,7 @@ serve::BackendEntry serve_entry(){
   return {"nemochonk",{"nemochonk"},
     [](const serve::Options& o,const model::ModelConfig&,std::string_view)->std::unique_ptr<serve::Backend>{
       check(o);
-      std::fprintf(stderr,"NemoChonk: fixed FP16 K/V+indexer, FP32 recurrence, BF16 dense, signed INT4 experts and eight MXFP4 host blocks\n");
+      std::fprintf(stderr,"NemoChonk: fixed FP16 K/V+indexer, FP32 recurrence, signed INT4 experts and eight MXFP4 host blocks\n");
       return std::make_unique<Backend>(o);
     },plan,{}};
 }

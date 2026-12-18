@@ -14,7 +14,8 @@ struct Tensor {
   void *data{};
   size_t bytes{};
   int k{}, n{}, experts{};
-  bool bf16{};
+  bool bf16{}; // source dtype
+  float* row_scale{}; // non-null for opt-in INT8 projection storage
 };
 
 // Owns all per-layer USM including state. Input and output buffers are device

@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <array>
 #include <future>
+#include <optional>
 #include <numeric>
 #include <chrono>
 #include <cstdlib>
@@ -215,24 +216,32 @@ struct Block {
   }
   void reset(){if(gdp)gdp->reset(l);else att->reset(l);}
   void forward(float* streams,int pos,int rows,Phase* profile){
+    // The routed branch consumes the incoming residual, independent of
+    // attention. Start its host readback before scheduling attention, then
+    // wait only on that event after submitting the shared projections.
+    auto router=[&]{
+      l.mv("ffn_gate_inp.weight",skip,logits,rows);
+      route(l,logits,ids,weights,rows);
+      l.mv("ffn_latent_down.weight",skip,z,rows);
+    };
+    std::optional<sycl::event> ready;
+    if(moe){
+      read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip,rows);
+      if(!experts){
+        router();
+        l.q.memcpy(h_in.data(),z,rows*latent*sizeof(float));
+        l.q.memcpy(h_ids.data(),ids,rows*routes*sizeof(int));
+        ready=l.q.memcpy(h_weights.data(),weights,rows*routes*sizeof(float));
+      }
+    }
     read_streams(l,streams,"hc_attn_read.weight","attn_norm.weight",x,rows);
-    if(moe)read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip,rows);
     if(gdp)gdp->step(l,x,y,pos,rows);else att->step(l,x,y,pos,rows);
     write_streams(l,streams,"hc_attn_mix.weight","hc_attn_write.weight",y,rows);
     if(!ff)return;
     read_streams(l,streams,"hc_ffn_read.weight","ffn_norm.weight",x,rows);
-    if(moe){
-      l.mv("ffn_gate_inp.weight",skip,logits,rows);
-      route(l,logits,ids,weights,rows);
-      l.mv("ffn_latent_down.weight",skip,z,rows);
-      if(experts)experts->step(z,ids,weights,reduced,rows);
-      else {
-        const auto before=profile?Phase::Clock::now():Phase::Clock::time_point{};
-        l.q.memcpy(h_in.data(),z,rows*latent*sizeof(float));
-        l.q.memcpy(h_ids.data(),ids,rows*routes*sizeof(int));
-        l.q.memcpy(h_weights.data(),weights,rows*routes*sizeof(float)).wait_and_throw();
-        if(profile) profile->readback+=Phase::seconds(before);
-      }
+    if(experts){
+      router();
+      experts->step(z,ids,weights,reduced,rows);
     }
     l.mv(moe?"ffn_up_shexp.weight":"ffn_up.weight",x,hidden,rows);
     auto h=hidden;
@@ -243,6 +252,9 @@ struct Block {
     l.mv(moe?"ffn_down_shexp.weight":"ffn_down.weight",hidden,y,rows);
     if(moe) {
       if(!experts){
+        const auto wait_start=profile?Phase::Clock::now():Phase::Clock::time_point{};
+        ready->wait_and_throw();
+        if(profile) profile->readback+=Phase::seconds(wait_start);
         auto host=[&](const char* name){return static_cast<const uint8_t*>(l.tensors.at(name).data);};
         const auto before=profile?Phase::Clock::now():Phase::Clock::time_point{};
         host_moe(host("ffn_up_exps.weight"),host("ffn_down_exps.weight"),h_in.data(),h_ids.data(),h_weights.data(),h_out.data(),rows);
@@ -341,7 +353,7 @@ struct Model::Impl {
   bool device_pick=!std::getenv("XEN_NEMO_HOST_PICK");
   const bool serial = std::getenv("XEN_NEMO_SERIAL") && std::string(std::getenv("XEN_NEMO_SERIAL"))=="1";
   std::vector<float> row;
-  int best=-1;
+  int best=-1, pending=-1;
   Impl(const std::string& dir,int context,int snapshots,bool capture):base(dir+"/base.gguf"),ctx(context),use_graphs(capture),row(vocab_size){
     ensure(ctx>=1&&ctx<=32768,"expected 1..32768 context");
     ensure(snapshots>=0 && snapshots<=32,"invalid snapshot capacity");
@@ -373,7 +385,7 @@ struct Model::Impl {
     for(auto& q:queues)q.wait_and_throw();
   }
   void reset(){
-    pos=0;best=-1;
+    pos=0;best=pending=-1;
     for(auto& b:blocks)b->reset();
   }
   void first_card(const int32_t* tokens,int position,Streams* out,int rows){
@@ -481,13 +493,23 @@ struct Model::Impl {
       producer.get();
     }
     pos+=n;
-    predict((n-1)%batch);
+    // A non-final prefill chunk needs only recurrent and attention state.
+    // Keep its last residual live until the caller asks for a prediction.
+    best=-1;
+    pending=(n-1)%batch;
+    if(decoding) resolve();
+    else queues[1].wait_and_throw();
+  }
+  void resolve(){
+    if(pending<0)return;
+    predict(pending);
+    pending=-1;
   }
 };
 Model::Model(const std::string& dir,int context,int snapshots,bool graphs):impl(std::make_unique<Impl>(dir,context,snapshots,graphs)){}
 int Model::snap_capacity() const {return static_cast<int>(impl->cache.size());}
 bool Model::snap_live(int slot) const {return slot==0 && snap_capacity()>0 && impl->pos>0;}
-void Model::resume(int slot){ensure(snap_live(slot),"no live prefix");impl->best=-1;}
+void Model::resume(int slot){ensure(snap_live(slot),"no live prefix");impl->best=impl->pending=-1;}
 int Model::snap_save(int slot) {
   ensure(slot==0 && impl->pos>0,"invalid snapshot position");
   for(int id=0;id<snap_capacity();++id){
@@ -518,7 +540,7 @@ void Model::snap_restore(int slot,int id) {
   }
   for(auto& q:impl->queues)q.wait_and_throw();
   impl->pos=snap.pos;
-  impl->best=-1;
+  impl->best=impl->pending=-1;
 }
 void Model::snap_free(int id) {
   ensure(id>=0 && id<snap_capacity(),"invalid snapshot id");
@@ -532,7 +554,7 @@ void Model::prefill(int slot,const int32_t* tokens,int n,int32_t){
   impl->decoding=false;
   impl->forward(tokens,n);
 }
-int32_t Model::prefill_pick(){ensure(impl->best>=0,"no prediction");return impl->best;}
+int32_t Model::prefill_pick(){impl->resolve();ensure(impl->best>=0,"no prediction");return impl->best;}
 void Model::prefill_logits(std::vector<float>& row){prefill_pick();impl->copy_logits(row);}
 void Model::step(const std::vector<int>& slots,const int32_t* tokens){
   ensure(slots.size()==1&&slots[0]==0,"single sequence required");

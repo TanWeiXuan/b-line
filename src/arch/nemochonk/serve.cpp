@@ -20,16 +20,16 @@ void check(const serve::Options& o){
   if(o.kv!="fp16") throw serve::OptionError("NemoChonk Preview requires --kv fp16");
   if(o.slots!=1||o.context<128||o.context>32768)
     throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..32768");
-  if(o.drafter || o.graphs || o.vision || !o.mtp.empty() || !o.drafter_model.empty() ||
+  if(o.drafter || o.vision || !o.mtp.empty() || !o.drafter_model.empty() ||
      !o.kv_spill_dir.empty() || o.prefill_graphs || (o.prefill_chunk && o.prefill_chunk!=128))
-    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --graphs 0 --prefill-chunk 128. No MTP, vision or KV spill.");
+    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128. No MTP, vision or KV spill.");
   if(o.kv_pool_tokens>0 && o.kv_pool_tokens!=o.context)
     throw serve::OptionError("NemoChonk has one fixed FP16 cache at --context");
 }
 class Backend final:public serve::Backend {
   ::xenithium::nemochonk::Model model_;
  public:
-  explicit Backend(const serve::Options& o):model_(o.model_dir,int(o.context),snapshots(o)){}
+  explicit Backend(const serve::Options& o):model_(o.model_dir,int(o.context),snapshots(o),o.graphs){}
   core::StepModel& step_model() override{return model_;}
   int64_t vocab() const override{return model_.vocab();}
   double prefill_part_ms() const override{return 0.;}
@@ -76,7 +76,8 @@ std::string plan(const serve::Options& o,const model::ModelConfig& cfg,std::stri
   p.scratch_gib=std::max(0.5,o.reserve_gib)+device_scratch(1,o.context,4,10,4,2)/gib;
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
-  p.host_other_gib=12.75+1.5+0.125+snapshots(o)*snapshot_gib;
+  p.host_other_gib=12.75+1.5+0.125;
+  p.prefix_gib=snapshots(o)*snapshot_gib;
   const auto host=util::host_mem();
   p.host_total_gib=host.total/gib;
   p.host_available_gib=host.available/gib;

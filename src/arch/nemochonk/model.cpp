@@ -261,6 +261,7 @@ struct Block {
   }
 };
 }
+namespace sx = sycl::ext::oneapi::experimental;
 struct Model::Impl {
   // A single live KV prefix. Only recurrence and convolution need copying.
   struct Snapshot {
@@ -280,6 +281,48 @@ struct Model::Impl {
   std::vector<sycl::queue> queues;
   std::array<std::unique_ptr<Block>,40> blocks;
   std::unique_ptr<Layer> head;
+  using Graph=sx::command_graph<sx::graph_state::executable>;
+  std::array<std::unique_ptr<Graph>,40> graphs;
+  bool use_graphs;
+  // Decode only. Capture runs of GPU-only GDP blocks. All USM addresses
+  // are fixed for the model lifetime. Attention consumes a dynamic position
+  // and CPU experts synchronize with the host, so both are graph boundaries.
+  void stage(int card,int position,int rows,Phase* phase) {
+    float* x=stream[card];
+    const int end=(card+1)*20;
+    auto eligible=[&](int i){
+      const auto& b=blocks[i];
+      return b->gdp && (!b->moe || b->experts);
+    };
+    auto& q=queues[card];
+    for(int i=card*20;i<end;){
+      if(!use_graphs || !decoding || rows!=1 || !eligible(i)){
+        blocks[i++]->forward(x,position,rows,phase);
+        continue;
+      }
+      int j=i+1;
+      while(j<end && eligible(j))++j;
+      if(!graphs[i]){
+        sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(),q.get_device());
+        graph.begin_recording(q);
+        try {
+          for(int k=i;k<j;++k)blocks[k]->forward(x,position,1,phase);
+        }catch(...){
+          graph.end_recording();
+          throw;
+        }
+        graph.end_recording();
+        graphs[i]=std::make_unique<Graph>(graph.finalize());
+        if(profile)std::fprintf(stderr,"NemoChonk graph card=%d layers=%d..%d\n",card,i,j-1);
+      }else {
+        // Recording advanced these counters on the first call. Subsequent
+        // graph submissions only execute device code.
+        for(int k=i;k<j;++k)blocks[k]->gdp->replay(position);
+      }
+      q.ext_oneapi_graph(*graphs[i]);
+      i=j;
+    }
+  }
   float *stream[2], *final_norm,*gpu_logits;
   sycl::ext::oneapi::bfloat16* emb;
   using Streams = std::array<float,dim*3>;
@@ -299,7 +342,7 @@ struct Model::Impl {
   const bool serial = std::getenv("XEN_NEMO_SERIAL") && std::string(std::getenv("XEN_NEMO_SERIAL"))=="1";
   std::vector<float> row;
   int best=-1;
-  Impl(const std::string& dir,int context,int snapshots):base(dir+"/base.gguf"),ctx(context),row(vocab_size){
+  Impl(const std::string& dir,int context,int snapshots,bool capture):base(dir+"/base.gguf"),ctx(context),use_graphs(capture),row(vocab_size){
     ensure(ctx>=1&&ctx<=32768,"expected 1..32768 context");
     ensure(snapshots>=0 && snapshots<=32,"invalid snapshot capacity");
     cache.resize(snapshots);
@@ -347,7 +390,7 @@ struct Model::Impl {
     queues[0].parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> j){
       int i=j[0];first[i*3]=first[i*3+1]=first[i*3+2]=float(e[i]);
     });
-    for(int i=0;i<20;++i) blocks[i]->forward(first,position,rows,phase);
+    stage(0,position,rows,phase);
     queues[0].memcpy(out,first,rows*sizeof(Streams)).wait_and_throw();
     if(phase){phase->rows+=rows;phase->elapsed+=Phase::seconds(before);}
   }
@@ -355,7 +398,7 @@ struct Model::Impl {
     auto* phase=profile?&phases[1][decoding]:nullptr;
     const auto before=phase?Phase::Clock::now():Phase::Clock::time_point{};
     queues[1].memcpy(stream[1],in,rows*sizeof(Streams)).wait_and_throw();
-    for(int i=20;i<40;++i) blocks[i]->forward(stream[1],position,rows,phase);
+    stage(1,position,rows,phase);
     // Device 1 can still have queued work when submission ends.
     if(phase){phase->rows+=rows;phase->elapsed+=Phase::seconds(before);}
   }
@@ -441,7 +484,7 @@ struct Model::Impl {
     predict((n-1)%batch);
   }
 };
-Model::Model(const std::string& dir,int context,int snapshots):impl(std::make_unique<Impl>(dir,context,snapshots)){}
+Model::Model(const std::string& dir,int context,int snapshots,bool graphs):impl(std::make_unique<Impl>(dir,context,snapshots,graphs)){}
 int Model::snap_capacity() const {return static_cast<int>(impl->cache.size());}
 bool Model::snap_live(int slot) const {return slot==0 && snap_capacity()>0 && impl->pos>0;}
 void Model::resume(int slot){ensure(snap_live(slot),"no live prefix");impl->best=-1;}

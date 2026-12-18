@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,7 +20,7 @@ int main(int argc,char** argv) try {
   if(!jobs||!filesystem::is_directory(out))throw invalid_argument("invalid job file or results directory");
   double start=now();
   printf("phase %.6f load\n",start);
-  xenithium::nemochonk::Model native(argv[1],ctx);
+  xenithium::nemochonk::Model native(argv[1],ctx,0,std::getenv("XEN_NEMO_GRAPHS") && string(std::getenv("XEN_NEMO_GRAPHS"))=="1");
   xenithium::core::StepModel &model=native;
   printf("loaded %.5f\n",now()-start);
   set<string> seen;

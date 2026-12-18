@@ -72,6 +72,11 @@ void Gdp::restore(const float* src,int pos) {
   next_=pos;
 }
 
+void Gdp::replay(int pos) {
+  if(pos!=next_ || pos>=owner_->ctx)throw std::logic_error("invalid GDP graph position");
+  ++next_;
+}
+
 void Gdp::step(Layer& l, const float* x, float* out, int pos, int rows) {
   if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx-rows)
     throw std::logic_error("GDP expects consecutive positions after reset");

@@ -8,7 +8,7 @@ class Model final : public core::StepModel {
   struct Impl;
   std::unique_ptr<Impl> impl;
  public:
-  Model(const std::string &dir,int context,int snapshots=0);
+  Model(const std::string &dir,int context,int snapshots=0,bool graphs=false);
   int snap_capacity() const override;
   int snap_save(int slot) override;
   void snap_restore(int slot,int id) override;

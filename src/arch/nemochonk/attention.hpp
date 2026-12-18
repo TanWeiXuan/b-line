@@ -10,6 +10,11 @@ namespace xenithium::nemochonk {
 struct Attention {
   explicit Attention(Layer& l);
   void reset(Layer& l);
+  // The engine invalidates snapshots on writes below their prefix.
+  void rewind(int pos) {
+    if(pos<0 || pos>next_) throw std::logic_error("attention rewind outside live prefix");
+    next_=pos;
+  }
   void step(Layer& l, const float* x, float* out, int pos, int rows=1);
 
  private:

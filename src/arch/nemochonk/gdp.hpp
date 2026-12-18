@@ -8,6 +8,9 @@ struct Layer;
 struct Gdp {
   explicit Gdp(Layer& l);
   void reset(Layer& l);
+  static constexpr int snapshot_floats=3*16896+24*128*64;
+  void save(float* dst) const;
+  void restore(const float* src,int pos);
   void step(Layer& l, const float* x, float* out, int pos, int rows=1);
 
  private:

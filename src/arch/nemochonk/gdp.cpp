@@ -61,6 +61,17 @@ void Gdp::reset(Layer& l) {
   next_ = 0;
 }
 
+static_assert(Gdp::snapshot_floats == state_size + history_size);
+void Gdp::save(float* dst) const {
+  owner_->q.memcpy(dst,history_,history_size*sizeof(float));
+  owner_->q.memcpy(dst+history_size,state_,state_size*sizeof(float));
+}
+void Gdp::restore(const float* src,int pos) {
+  owner_->q.memcpy(history_,src,history_size*sizeof(float));
+  owner_->q.memcpy(state_,src+history_size,state_size*sizeof(float));
+  next_=pos;
+}
+
 void Gdp::step(Layer& l, const float* x, float* out, int pos, int rows) {
   if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx-rows)
     throw std::logic_error("GDP expects consecutive positions after reset");

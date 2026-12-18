@@ -227,6 +227,12 @@ struct Block {
 };
 }
 struct Model::Impl {
+  // A single live KV prefix. Only recurrence and convolution need copying.
+  struct Snapshot {
+    int pos=0;
+    std::vector<float> data;
+  };
+  std::vector<Snapshot> cache;
   Mapping base;
   int ctx,pos=0;
   std::vector<sycl::queue> queues;
@@ -251,8 +257,10 @@ struct Model::Impl {
   const bool serial = std::getenv("XEN_NEMO_SERIAL") && std::string(std::getenv("XEN_NEMO_SERIAL"))=="1";
   std::vector<float> row;
   int best=-1;
-  Impl(const std::string& dir,int context):base(dir+"/base.gguf"),ctx(context),row(vocab_size){
+  Impl(const std::string& dir,int context,int snapshots):base(dir+"/base.gguf"),ctx(context),row(vocab_size){
     ensure(ctx>=1&&ctx<=32768,"expected 1..32768 context");
+    ensure(snapshots>=0 && snapshots<=32,"invalid snapshot capacity");
+    cache.resize(snapshots);
     Index idx=read_index(dir);
     auto dev=sycl::device::get_devices(sycl::info::device_type::gpu);
     ensure(dev.size()==2,"select exactly two B60s via ONEAPI_DEVICE_SELECTOR");
@@ -384,7 +392,46 @@ struct Model::Impl {
     predict((n-1)%batch);
   }
 };
-Model::Model(const std::string& dir,int context):impl(std::make_unique<Impl>(dir,context)){}
+Model::Model(const std::string& dir,int context,int snapshots):impl(std::make_unique<Impl>(dir,context,snapshots)){}
+int Model::snap_capacity() const {return static_cast<int>(impl->cache.size());}
+bool Model::snap_live(int slot) const {return slot==0 && snap_capacity()>0 && impl->pos>0;}
+void Model::resume(int slot){ensure(snap_live(slot),"no live prefix");impl->best=-1;}
+int Model::snap_save(int slot) {
+  ensure(slot==0 && impl->pos>0,"invalid snapshot position");
+  for(int id=0;id<snap_capacity();++id){
+    auto& snap=impl->cache[id];
+    if(snap.pos)continue;
+    snap.data.resize(32*Gdp::snapshot_floats);
+    auto* dst=snap.data.data();
+    for(const auto& block:impl->blocks)if(block->gdp){
+      block->gdp->save(dst);
+      dst+=Gdp::snapshot_floats;
+    }
+    for(auto& q:impl->queues)q.wait_and_throw();
+    snap.pos=impl->pos;
+    return id;
+  }
+  return -1;
+}
+void Model::snap_restore(int slot,int id) {
+  ensure(slot==0 && id>=0 && id<snap_capacity(),"invalid snapshot id");
+  const auto& snap=impl->cache[id];
+  ensure(snap.pos>0 && snap.pos<=impl->pos,"snapshot past live prefix");
+  const float* src=snap.data.data();
+  for(const auto& block:impl->blocks){
+    if(block->gdp){
+      block->gdp->restore(src,snap.pos);
+      src+=Gdp::snapshot_floats;
+    }else block->att->rewind(snap.pos);
+  }
+  for(auto& q:impl->queues)q.wait_and_throw();
+  impl->pos=snap.pos;
+  impl->best=-1;
+}
+void Model::snap_free(int id) {
+  ensure(id>=0 && id<snap_capacity(),"invalid snapshot id");
+  impl->cache[id].pos=0;
+}
 Model::~Model()=default;
 int64_t Model::capacity()const{return impl->ctx;}
 void Model::begin(int slot){ensure(slot==0,"slot");impl->reset();}

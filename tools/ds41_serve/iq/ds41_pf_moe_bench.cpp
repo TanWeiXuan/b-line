@@ -20,6 +20,7 @@
 #include "forward_ops.hpp"
 #include "ds41/iq_pf_tp.hpp"
 #include "iq_pf_exact.hpp"
+#include "ds41/iqk_body.hpp"
 
 namespace kd = xenithium::kernels::ds41;
 namespace ld = xenithium::arch::ds41;
@@ -142,6 +143,7 @@ int main(int argc, char **argv) {
   ld::ops::fq_fp8_rows_bf16(q, x, rmax, hidden);
   ld::ops::fq_fp8_rows_f32(q, actin, static_cast<int64_t>(rmax) * topk, inter);
   q.wait();
+  q.memcpy(xh.data(), x, xh.size() * 2).wait();  // c823: the fp8-faked rows (the host emulation of the int8 quantiser reads these)
   const size_t np_max = static_cast<size_t>(rmax) * topk;
   float *act_ref = sycl::malloc_device<float>(np_max * nc, q);
   float *act_new = sycl::malloc_device<float>(np_max * inter, q);  // as the server: 3 x np x nc of scratch above the output
@@ -236,6 +238,208 @@ int main(int argc, char **argv) {
                 R, iters, t_ref_gu, t_new_gu, t_ref_gu / t_new_gu, t_ref_dn, t_new_dn, t_ref_dn / t_new_dn, t_ref_gu + t_ref_dn, t_new_gu + t_new_dn);
     std::fflush(stdout);
     fails += !(ok && det_act == 0 && det_y == 0);
+  }
+
+  {  // c823: the int8 XMX grouped MoE (pf_tp_*_q8): rounding proof (card quantiser == host round-half-even emulation, per element), gate/up and down vs the exact
+     // c676 kernels, per-row determinism across call sizes, times, and a per-element host emulation of the gate/up dot (c770 VAR 3 arithmetic)
+    const int kmax = std::max(hidden, inter);
+    const int64_t qb = kd::pf_tp_q8_scratch_bytes(topk, E, rmax, kmax);
+    void *qscr = sycl::malloc_device(static_cast<size_t>(qb), q);
+    const kd::PfTpQ8 qa = kd::pf_tp_q8_bind(qscr, topk, E, rmax, kmax);
+    std::printf("Q8 scratch %.1f MiB (rows up to %d)\n", static_cast<double>(qb) / 1048576.0, rmax);
+    std::vector<float> keep_gq, keep_yq;
+    for (const int R : sorted_rows) {
+      const int64_t np = static_cast<int64_t>(R) * topk;
+      float *graw = act_new + np * nc, *uraw = act_new + 2 * np * nc;
+      double t_gu = 1e9, t_dn = 1e9;
+      auto now = [] { return std::chrono::steady_clock::now(); };
+      auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+      for (int it = 0; it < std::max(1, iters); ++it) {
+        q.wait();
+        auto t1 = now();
+        kd::pf_tp_sort(q, pb, R, idx);
+        kd::pf_tp_q8_quant_x(q, pb, qa, R, hidden, x);
+        kd::pf_tp_gate_up_q8(q, pb, qa, R, hidden, nc, tab.gate, tab.up, graw, uraw);
+        kd::pf_tp_act(q, R, topk, nc, idx, w, limit, graw, uraw, act_new);
+        q.wait();
+        auto t2 = now();
+        kd::pf_tp_q8_quant_act(q, pb, qa, R, inter, actin, nullptr);
+        kd::pf_tp_down_q8(q, pb, qa, R, inter, hc, idx, tab.down, tab.dfmt, part_new, y_new);
+        q.wait();
+        auto t3 = now();
+        t_gu = std::min(t_gu, ms(t1, t2));
+        t_dn = std::min(t_dn, ms(t2, t3));
+      }
+      if (R == rmax) {  // stage times (each stage waited: includes launch + sync), best of 3
+        double tq = 1e9, tg = 1e9, ta = 1e9, tqa = 1e9, td = 1e9, ts = 1e9;
+        auto now2 = [] { return std::chrono::steady_clock::now(); };
+        auto ms2 = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        for (int it = 0; it < 3; ++it) {
+          q.wait(); auto a0 = now2(); kd::pf_tp_sort(q, pb, R, idx); q.wait();
+          auto a1 = now2(); kd::pf_tp_q8_quant_x(q, pb, qa, R, hidden, x); q.wait();
+          auto a2 = now2(); kd::pf_tp_gate_up_q8(q, pb, qa, R, hidden, nc, tab.gate, tab.up, graw, uraw); q.wait();
+          auto a3 = now2(); kd::pf_tp_act(q, R, topk, nc, idx, w, limit, graw, uraw, act_new); q.wait();
+          auto a4 = now2(); kd::pf_tp_q8_quant_act(q, pb, qa, R, inter, actin, nullptr); q.wait();
+          auto a5 = now2(); kd::pf_tp_down_q8(q, pb, qa, R, inter, hc, idx, tab.down, tab.dfmt, part_new, y_new); q.wait();
+          auto a6 = now2();
+          ts = std::min(ts, ms2(a0, a1)); tq = std::min(tq, ms2(a1, a2)); tg = std::min(tg, ms2(a2, a3)); ta = std::min(ta, ms2(a3, a4)); tqa = std::min(tqa, ms2(a4, a5)); td = std::min(td, ms2(a5, a6));
+        }
+        std::printf("Q8 R=%4d stages (ms): sort %.3f | quant x %.3f | gate/up %.3f | act %.3f | quant act %.3f | down+combine %.3f\n", R, ts, tq, tg, ta, tqa, td);
+      }
+      // references: exact c676 gate/up act and y
+      c676::iq_gate_up(q, R, topk, hidden, nc, limit, x, idx, w, tab, act_ref);
+      c676::iq_down(q, R, topk, hc, inter, idx, tab, actin, part_ref, y_ref);
+      q.wait();
+      // gate/up again (sort + quant + gate_up) so graw / uraw / act_new are the q8 ones, quantiser planes of x are in qa
+      kd::pf_tp_sort(q, pb, R, idx);
+      kd::pf_tp_q8_quant_x(q, pb, qa, R, hidden, x);
+      kd::pf_tp_gate_up_q8(q, pb, qa, R, hidden, nc, tab.gate, tab.up, graw, uraw);
+      kd::pf_tp_act(q, R, topk, nc, idx, w, limit, graw, uraw, act_new);
+      q.wait();
+      std::vector<float> ar(static_cast<size_t>(np) * nc), an(ar.size()), graw_h(ar.size());
+      std::vector<int> ih(static_cast<size_t>(np));
+      q.memcpy(ar.data(), act_ref, ar.size() * 4);
+      q.memcpy(an.data(), act_new, an.size() * 4);
+      q.memcpy(graw_h.data(), graw, graw_h.size() * 4);
+      q.memcpy(ih.data(), idx, ih.size() * 4).wait();
+      for (size_t i = 0; i < ar.size(); ++i) if (ih[i / nc] < 0) ar[i] = an[i] = 0.f;
+      const Cmp ca = compare(ar, an);
+      // rounding proof: every plane element / scale / sum of the x planes vs the host emulation
+      long qbad = 0, qn = 0, trunc_differs = 0, ties = 0;
+      {
+        const int nsub = hidden / 32;
+        std::vector<int32_t> tiles(4 * kd::pf_tp_max_tiles(static_cast<int>(np), E)), src(np), nt(16);
+        q.memcpy(tiles.data(), pb.tiles, tiles.size() * 4);
+        q.memcpy(src.data(), pb.src, np * 4);
+        q.memcpy(nt.data(), pb.ntile, 16 * 4).wait();
+        std::vector<int8_t> q1(static_cast<size_t>(nt[0]) * 32 * hidden), q2(q1.size());
+        std::vector<float> d1(static_cast<size_t>(nt[0]) * 32 * nsub), d2(d1.size()), x1(d1.size()), x2(d1.size());
+        q.memcpy(q1.data(), qa.q1, q1.size());
+        q.memcpy(q2.data(), qa.q2, q2.size());
+        q.memcpy(d1.data(), qa.d1, d1.size() * 4);
+        q.memcpy(d2.data(), qa.d2, d2.size() * 4);
+        q.memcpy(x1.data(), qa.x1, x1.size() * 4);
+        q.memcpy(x2.data(), qa.x2, x2.size() * 4).wait();
+        for (int t = 0; t < nt[0]; ++t) {
+          const int s0 = tiles[t * 4 + 1], nr = tiles[t * 4 + 2];
+          for (int r = 0; r < nr; ++r) {
+            const int row = src[s0 + r] / topk;
+            for (int sb = 0; sb < nsub; ++sb) {
+              float xv[32];
+              for (int j = 0; j < 32; ++j) { uint32_t u = static_cast<uint32_t>(xh[static_cast<size_t>(row) * hidden + sb * 32 + j]) << 16; std::memcpy(&xv[j], &u, 4); }
+              float amax = 0.f;
+              for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xv[j]));
+              uint32_t au; std::memcpy(&au, &amax, 4);
+              int eb = static_cast<int>((au >> 23) & 0xFF); eb = eb < 20 ? 20 : eb;
+              auto mk = [](int e) { uint32_t u = static_cast<uint32_t>(e) << 23; float f; std::memcpy(&f, &u, 4); return f; };
+              const float D1 = mk(eb - 6), I1 = mk(260 - eb), D2 = mk(eb - 13), I2 = mk(267 - eb);
+              int s1 = 0, s2 = 0;
+              // slot layout: [tile][row / 8][nsub][8][32]
+              const size_t qo = ((static_cast<size_t>(t) * 4 + r / 8) * nsub + sb) * 256 + static_cast<size_t>(r % 8) * 32;
+              const size_t so = (static_cast<size_t>(t) * nsub + sb) * 32 + r;
+              for (int j = 0; j < 32; ++j) {
+                const float m1 = xv[j] * I1;
+                ties += std::fabs(m1 - std::trunc(m1)) == 0.5f;
+                int v1 = static_cast<int>(std::nearbyint(m1)); v1 = std::max(-127, std::min(127, v1));
+                trunc_differs += static_cast<int>(std::trunc(m1)) != v1;
+                const float res = xv[j] - static_cast<float>(v1) * D1;
+                int v2 = static_cast<int>(std::nearbyint(res * I2)); v2 = std::max(-127, std::min(127, v2));
+                s1 += v1; s2 += v2;
+                qbad += q1[qo + j] != v1; qbad += q2[qo + j] != v2;
+                ++qn;
+              }
+              qbad += d1[so] != D1 || d2[so] != D2 || x1[so] != static_cast<float>(s1) || x2[so] != static_cast<float>(s2);
+            }
+          }
+        }
+      }
+      // per-element host emulation of the gate dot (pair p, column c): sum over sub-blocks of plane 1 then plane 2 terms, sequential
+      double emu_worst = 0;
+      long emu_n = 0;
+      {
+        const kd::IqGrids gr = kd::iq_host_grids();
+        const int nsub = hidden / 32, nb = hidden / 256;
+        std::vector<int32_t> tiles(4 * kd::pf_tp_max_tiles(static_cast<int>(np), E)), src(np), nt(16);
+        q.memcpy(tiles.data(), pb.tiles, tiles.size() * 4);
+        q.memcpy(src.data(), pb.src, np * 4);
+        q.memcpy(nt.data(), pb.ntile, 16 * 4).wait();
+        std::mt19937_64 r2(seed + 77);
+        for (int trial = 0; trial < 48; ++trial) {
+          const int t = static_cast<int>(r2() % nt[0]);
+          const int rr = static_cast<int>(r2() % tiles[t * 4 + 2]);
+          const int pair = src[tiles[t * 4 + 1] + rr], e = idxh[pair], col = static_cast<int>(r2() % nc), row = pair / topk;
+          const uint8_t *wp = nullptr;
+          q.memcpy(&wp, tab.gate + e, sizeof wp).wait();
+          std::vector<uint8_t> wr(static_cast<size_t>(nb) * 46);
+          q.memcpy(wr.data(), wp + static_cast<size_t>(col) * nb * 46, wr.size()).wait();
+          float acc = 0.f, mag = 0.f;
+          for (int sb = 0; sb < nsub; ++sb) {
+            float xv[32];
+            for (int j = 0; j < 32; ++j) { uint32_t u = static_cast<uint32_t>(xh[static_cast<size_t>(row) * hidden + sb * 32 + j]) << 16; std::memcpy(&xv[j], &u, 4); }
+            float amax = 0.f;
+            for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(xv[j]));
+            uint32_t au; std::memcpy(&au, &amax, 4);
+            int eb = static_cast<int>((au >> 23) & 0xFF); eb = eb < 20 ? 20 : eb;
+            auto mk = [](int e2) { uint32_t u = static_cast<uint32_t>(e2) << 23; float f; std::memcpy(&f, &u, 4); return f; };
+            const float D1 = mk(eb - 6), I1 = mk(260 - eb), D2 = mk(eb - 13), I2 = mk(267 - eb);
+            int8_t p1[32], p2[32];
+            int s1 = 0, s2 = 0;
+            for (int j = 0; j < 32; ++j) {
+              int v1 = static_cast<int>(std::nearbyint(xv[j] * I1)); v1 = std::max(-127, std::min(127, v1));
+              const float res = xv[j] - static_cast<float>(v1) * D1;
+              int v2 = static_cast<int>(std::nearbyint(res * I2)); v2 = std::max(-127, std::min(127, v2));
+              p1[j] = static_cast<int8_t>(v1); p2[j] = static_cast<int8_t>(v2); s1 += v1; s2 += v2;
+            }
+            uint32_t w1[8], w2[8];
+            std::memcpy(w1, p1, 32); std::memcpy(w2, p2, 32);
+            int16_t g1[4] = {static_cast<int16_t>(s1), 0, 0, 0}, g2[4] = {static_cast<int16_t>(s2), 0, 0, 0};
+            const uint8_t *blk = wr.data() + static_cast<size_t>(sb >> 3) * 46;
+            const float t1 = kd::iq_sub_dot_q8(gr, kd::kIqXs, blk, sb & 7, w1, D1, g1);
+            const float t2 = kd::iq_sub_dot_q8(gr, kd::kIqXs, blk, sb & 7, w2, D2, g2);
+            acc += t1; acc += t2;
+            mag += std::fabs(t1) + std::fabs(t2);
+          }
+          const double dev = graw_h[static_cast<size_t>(pair) * nc + col];
+          emu_worst = std::max(emu_worst, std::fabs(dev - acc) / std::max(1e-30, static_cast<double>(mag)));
+          ++emu_n;
+        }
+      }
+      // down
+      std::vector<float> yr(static_cast<size_t>(R) * hc), yq(yr.size());
+      kd::pf_tp_q8_quant_act(q, pb, qa, R, inter, actin, nullptr);
+      kd::pf_tp_down_q8(q, pb, qa, R, inter, hc, idx, tab.down, tab.dfmt, part_new, y_new);
+      q.wait();
+      q.memcpy(yr.data(), y_ref, yr.size() * 4);
+      q.memcpy(yq.data(), y_new, yq.size() * 4).wait();
+      const Cmp cy = compare(yr, yq);
+      long det_g = 0, det_y = 0;
+      if (keep_gq.empty()) { keep_gq = an; keep_yq = yq; }
+      else {
+        for (size_t i = 0; i < an.size(); ++i) det_g += std::memcmp(&an[i], &keep_gq[i], 4) != 0;
+        for (size_t i = 0; i < yq.size(); ++i) det_y += std::memcmp(&yq[i], &keep_yq[i], 4) != 0;
+      }
+      const bool ok = qbad == 0 && trunc_differs > 0 && emu_worst <= 4e-6 && ca.nan == 0 && cy.nan == 0 && ca.rel_l2 <= 5e-3 && cy.rel_l2 <= 5e-3;
+      std::printf("Q8 R=%4d quantiser: %ld elements, %ld mismatches vs host round-half-even (must be 0); ties %ld, elements where truncation would differ %ld (must be > 0) | "
+                  "gate dot vs host emulation (48 elements): worst |dev-emu|/sum|terms| %.2e (<= 4e-6) | act vs exact relL2 %.3e | y vs exact relL2 %.3e | determinism vs R=%d: act %ld y %ld | %s\n",
+                  R, qn, qbad, ties, trunc_differs, emu_worst, ca.rel_l2, cy.rel_l2, sorted_rows[0], det_g, det_y, ok && det_g == 0 && det_y == 0 ? "PASS" : "FAIL");
+      std::printf("Q8 R=%4d times (best of %d, ms): quant+sort+gate/up+act %.3f, quant+down+combine %.3f = MoE/layer/card %.3f\n", R, iters, t_gu, t_dn, t_gu + t_dn);
+      std::fflush(stdout);
+      fails += !(ok && det_g == 0 && det_y == 0);
+    }
+    const auto qids = kd::pf_tp_q8_kernel_ids();
+    for (size_t k = 0; k < qids.size(); ++k) {
+      try {
+        auto b = sycl::get_kernel_bundle<sycl::bundle_state::executable>(q.get_context(), {qids[k]});
+        sycl::kernel kk = b.get_kernel(qids[k]);
+        auto zk = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(kk);
+        ze_kernel_properties_t pp{};
+        pp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        zeKernelGetProperties(zk, &pp);
+        std::printf("SPILL Q8 kernel %zu spillMemSize=%u privateMemSize=%u\n", k, pp.spillMemSize, pp.privateMemSize);
+        fails += pp.spillMemSize != 0;
+      } catch (std::exception &e) { std::printf("SPILL Q8 query failed: %s\n", e.what()); }
+    }
+    sycl::free(qscr, q);
   }
   {  // the bf16-wire down (pf_tp_down_bf16) on the same activations as bf16 bits must give the same y bits as the fp32 one
     const int R = rmax;

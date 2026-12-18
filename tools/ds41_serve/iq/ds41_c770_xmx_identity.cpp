@@ -101,7 +101,7 @@ void unit_iq2(const uint8_t *b, int ib, Unit &u) {
 }
 // host copies of the kernels' activation quantisers (fill_qa VAR 0..3): planes of int8 + scale + integer sum per 32-value unit
 constexpr int NVAR = 4;
-float rne_h(float v) { volatile float t = v + 12582912.f; return t - 12582912.f; }
+float rne_h(float v) { return std::nearbyint(v); }  // c823: true round-half-even (the device kernels use rnde)
 float pow2b(int b) { return std::bit_cast<float>(static_cast<uint32_t>(b) << 23); }
 struct QU { int q[2][32]; double d[2], s[2]; };
 void quant_var(int var, const float *xs, const float *x128, QU &u) {  // xs = the unit, x128 = its 128-group (VAR 2)

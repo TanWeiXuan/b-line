@@ -109,6 +109,21 @@
       "what": "trunk GEMMs of prompt chunks on XMX"
     },
     {
+      "name": "XEN_DS41_PF_MOE_Q8",
+      "value": "1",
+      "what": "int8 XMX grouped MoE for prompt chunks of 256+ rows (two int8 planes, rnde)"
+    },
+    {
+      "name": "XEN_DS41_PF_MOE_Q8_DEFAULT",
+      "value": "1",
+      "what": "requests without a pf field (the step bridge) take the int8 XMX grouped MoE"
+    },
+    {
+      "name": "XEN_DS41_IQ_FAST",
+      "value": "0",
+      "what": "multi-row expert kernel fast layout: off with the int8 XMX grouped MoE (the Q8 kernels read the c676 slice layout; decode then uses the c701 multi-row kernels; c797: IQ_FAST on = +0.5 % plain, +5-6 % drafted decode, prompt read unchanged)"
+    },
+    {
       "name": "XEN_DS41_TP4_PEER_BIG",
       "value": "1",
       "what": "prompt chunks over the direct card exchange too"
@@ -117,6 +132,11 @@
       "name": "XEN_DS41_TP4_QWEN",
       "value": "1",
       "what": "Qwen-style exchange between the cards: fewer collectives per call"
+    },
+    {
+      "name": "XEN_DS41_XCHG_ALL",
+      "value": "2",
+      "what": "batched-message exchange kernels on the attention-side gathers and the bf16 wire on the exact segments (wo_b y, rounded compressor kv)"
     }
   ],
   "not_in_release": [

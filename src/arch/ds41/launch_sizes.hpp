@@ -195,6 +195,11 @@ inline Range pf_tp_down(uint64_t rows, uint64_t topk, uint64_t E, uint64_t hc) {
   const uint64_t items = pf_tp_max_tiles(rows, topk, E) * (hc / 16);
   return r1("PfTpDownK", (items + 3) / 4 * 4, 4);
 }
+// c823: the int8 XMX copies (same tile geometry): quantiser = one work-item per (tile slot, 8 sub-blocks), rounded up to 8
+inline Range pf_q8_quant(uint64_t rows, uint64_t topk, uint64_t E, uint64_t K) { const uint64_t items = pf_tp_max_tiles(rows, topk, E) * 32 * (K / 256); return r1("PfQ8QuantK", (items + 7) / 8 * 8, 8); }
+inline Range pf_q8_gate_up(uint64_t rows, uint64_t topk, uint64_t E, uint64_t nc) { const uint64_t items = pf_tp_max_tiles(rows, topk, E) * (2 * nc / 16); return r1("PfQ8GateUpK", (items + 3) / 4 * 4, 4); }
+inline Range pf_q8_down(uint64_t rows, uint64_t topk, uint64_t E, uint64_t hc) { const uint64_t items = pf_tp_max_tiles(rows, topk, E) * (hc / 16); return r1("PfQ8DownK", (items + 3) / 4 * 4, 4); }
+inline Range pf_q8_combine(uint64_t rows, uint64_t hc) { return r1("PfQ8CombineK", rows * hc, 1); }
 // tools/ds41_serve/iq/inc/iq_pf_exact.hpp (c763 EXACT grouped MoE, KC = 8 columns per work-group, 16 lanes per column): nd_range of (tile x nc/KC) groups of KC*16 items
 inline Range pf_ex_gate_up(uint64_t rows, uint64_t topk, uint64_t E, uint64_t nc, uint64_t kc = 8) { return r1("PfExGateUpK", pf_tp_max_tiles(rows, topk, E) * (nc / kc) * kc * 16, kc * 16); }
 inline Range pf_ex_down(uint64_t rows, uint64_t topk, uint64_t E, uint64_t hc, uint64_t kc = 8) { return r1("PfExDownK", pf_tp_max_tiles(rows, topk, E) * (hc / kc) * kc * 16, kc * 16); }

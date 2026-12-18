@@ -138,10 +138,12 @@ int main() {
     t.check(L::pf_tp_down(R, s.topk, s.n_routed, hc).items() == (mt * (hc / 16) + 3) / 4 * 4, "PfTpDownK: (tile) x (16 output rows) threads");
     t.check(L::pf_ex_gate_up(R, s.topk, s.n_routed, nc).items() == mt * nc * 16 && L::pf_ex_gate_up(R, s.topk, s.n_routed, nc).items() < L::kIntMax, "PfExGateUpK: (tile) x (nc columns) x 16 lanes, fits int");
     t.check(L::pf_ex_down(R, s.topk, s.n_routed, hc).items() == mt * hc * 16 && L::pf_ex_down(R, s.topk, s.n_routed, hc).items() < L::kIntMax, "PfExDownK: (tile) x (hc columns) x 16 lanes, fits int");
+    t.check(L::pf_q8_gate_up(R, s.topk, s.n_routed, nc).items() == L::pf_tp_gate_up(R, s.topk, s.n_routed, nc).items() && L::pf_q8_down(R, s.topk, s.n_routed, hc).items() == L::pf_tp_down(R, s.topk, s.n_routed, hc).items(), "PfQ8: same tile geometry as PfTp");
+    t.check(L::pf_q8_quant(R, s.topk, s.n_routed, std::max<uint64_t>(s.hidden, s.moe_inter)).items() < L::kIntMax && L::pf_q8_combine(R, hc).items() < L::kIntMax, "PfQ8: quantiser and combine thread counts at 64k rows fit int");
     t.check(nc % 8 == 0 && hc % 8 == 0 && s.moe_inter % 256 == 0, "PfEx: slice widths are multiples of KC = 8 (the kernels throw otherwise)");
     t.check(L::trunk_xmx(R, s.q_dim() / 4).items() == (R / 32) * (s.q_dim() / 4 / 16), "TrunkGemmK: one thread per (32 rows, 16 columns)");
     for (const auto &r : {L::pf_tp_gate_up(R, s.topk, s.n_routed, nc), L::pf_tp_down(R, s.topk, s.n_routed, hc), L::pf_tp_act(R, s.topk, nc), L::pf_tp_combine(R, hc), L::pf_ex_gate_up(R, s.topk, s.n_routed, nc), L::pf_ex_down(R, s.topk, s.n_routed, hc), L::pf_ex_gate_up_fast(R, s.topk, s.n_routed, nc), L::pf_ex_down_fast(R, s.topk, s.n_routed, hc),
-                          L::trunk_xmx(R, s.q_dim() / 4)})
+                          L::trunk_xmx(R, s.q_dim() / 4), L::pf_q8_quant(R, s.topk, s.n_routed, std::max<uint64_t>(s.hidden, s.moe_inter)), L::pf_q8_gate_up(R, s.topk, s.n_routed, nc), L::pf_q8_down(R, s.topk, s.n_routed, hc), L::pf_q8_combine(R, hc)})
       if (r.items() > mx[r.kernel].items) mx[r.kernel] = {r.items(), r.g0, r.g1, r.groups0(), r.groups1(), "c763 tp4 prefill 64k rows"};
   }
   for (const auto &kv : mx) t.check(kv.second.items < (1ull << 50), kv.first + ": the item count fits 64 bits with room (" + commas(kv.second.items) + ")");

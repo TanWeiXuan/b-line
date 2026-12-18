@@ -32,6 +32,7 @@ class RemoteStepModel final : public StepModel {
   int max_rows() const override { return max_rows_; }
   int prefill_chunk() const override { return prefill_chunk_; }
   void begin(int slot) override;
+  void note_prompt(int slot, int64_t input_len, int64_t restored) override;  // c824: the prompt's length goes to the engine with each prefill call (PF_SKIP cone)
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   int32_t prefill_pick() override;
   void prefill_logits(std::vector<float> &row) override;
@@ -45,6 +46,10 @@ class RemoteStepModel final : public StepModel {
   void snap_fork(int dst, int src, int id) override;
   void snap_free(int id) override;
   int snap_align() const override { return snap_capacity_ > 0 ? snap_align_ : 1; }
+  // c829 PF_SKIP cone x prefix cache: the engine reports whether the bridge's prompt read skips rows (snap_min_len); each snapshot then remembers the
+  // prompt length of the run that made it, and continues only a prompt at least that long (the skipped rows' rings stay empty, as in the single path).
+  bool snap_continue_ok(int id, int64_t prompt_len) const override;
+  bool snap_min_len() const override { return snap_min_len_; }
   bool prefix_strict() const override { return false; }  // no drafter on this bridge
 
   // counters for logs / tests
@@ -59,6 +64,9 @@ class RemoteStepModel final : public StepModel {
   int slots_ = 0, max_rows_ = 0, prefill_chunk_ = 0, snap_capacity_ = 0, snap_align_ = 64;
   int64_t capacity_ = 0, vocab_ = 0;
   int32_t pf_pick_ = -1;
+  std::vector<int64_t> totals_;  // c824: per slot, the prompt length from note_prompt (0 = unknown)
+  std::vector<int64_t> snap_src_;  // c829: per snapshot id, the prompt length of the run that made it (0 = unconstrained)
+  bool snap_min_len_ = false;      // c829: the bridge's prefill uses the PF_SKIP cone
   std::vector<int32_t> picks_;
   int64_t calls_ = 0, steps_ = 0, step_rows_ = 0;
 };

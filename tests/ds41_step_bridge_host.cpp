@@ -78,6 +78,7 @@ class ToyEngine final : public c764::StepEngine {
     hist_.at(static_cast<size_t>(s)).clear();
     begun_.at(static_cast<size_t>(s)) = true;
   }
+  void prompt_total(int s, int64_t total) override { totals_seen_.at(static_cast<size_t>(s)) = total; }  // c824
   void prefill(int s, const int32_t *ids, int n, std::vector<float> &last) override {
     if (!begun_.at(static_cast<size_t>(s))) throw std::runtime_error("toy: prefill before begin");
     if (ids[0] == 66 && n == 3) throw std::runtime_error("toy engine fault");  // the 500 path
@@ -100,6 +101,7 @@ class ToyEngine final : public c764::StepEngine {
   }
   std::vector<std::vector<int32_t>> hist_;
   std::vector<bool> begun_;
+  std::vector<int64_t> totals_seen_ = std::vector<int64_t>(16, 0);  // c824: the prompt length the client sent with the last prefill of each slot
   int64_t prefills_ = 0, steps_ = 0, rows_ = 0;
   int max_step_rows_ = 0;
 };
@@ -107,7 +109,8 @@ class ToyEngine final : public c764::StepEngine {
 // c809: the toy with a prefix-cache store (a snapshot = the slot's history up to its position; a real engine keeps its small state there). Counts the prompt tokens it was asked to prefill.
 class ToySnapEngine final : public c764::StepEngine {
  public:
-  explicit ToySnapEngine(int cap) : inner_(), cap_(cap), snaps_(static_cast<size_t>(cap)), used_(static_cast<size_t>(cap), false) {}
+  explicit ToySnapEngine(int cap, bool min_len = false)
+      : inner_(), cap_(cap), snaps_(static_cast<size_t>(cap)), used_(static_cast<size_t>(cap), false), min_len_(min_len) {}
   int slots() const override { return inner_.slots(); }
   int64_t capacity() const override { return inner_.capacity(); }
   int64_t vocab() const override { return inner_.vocab(); }
@@ -144,10 +147,12 @@ class ToySnapEngine final : public c764::StepEngine {
     ++forks_;
   }
   void snap_free(int id) override { used_.at(static_cast<size_t>(id)) = false; }
+  bool snap_min_len() const override { return min_len_; }  // c829: the real engine reports this when its bridge prefill uses the PF_SKIP cone
   ToyEngine inner_;
   int cap_;
   std::vector<std::vector<int32_t>> snaps_;
   std::vector<bool> used_;
+  bool min_len_;
   int64_t prefilled_ = 0, saves_ = 0, restores_ = 0, forks_ = 0;
 };
 
@@ -310,7 +315,9 @@ void test_protocol() {
   }
   m.begin(1);
   const auto p = prompt_of(10, 3);
+  m.note_prompt(1, 25, 0);  // c824: the prompt length rides along with each prefill call
   m.prefill(1, p.data(), 10, -1);
+  expect(toy.totals_seen_.at(1) == 25, "c824: the engine sees the prompt's length (total) with the prefill call");
   std::vector<float> row(kVocab), mine(kVocab);
   toy_row(p, mine.data());
   int nf = 0;
@@ -466,12 +473,89 @@ void test_prefix() {
   expect(turn2_rows < static_cast<int64_t>(p2.size()) - 64, "turn 2 prefilled " + std::to_string(turn2_rows) + " of " + std::to_string(p2.size()) + " prompt tokens");
 }
 
+// c829: PF_SKIP cone x prefix cache. The engine reports snap_min_len (its bridge prefill skips rows), so a snapshot of a prompt of N tokens continues only
+// a prompt at least N long. A shorter prompt that shares a long prefix with turn 1 must read cold (and give the same tokens); a longer one still reuses.
+void test_prefix_min_len() {
+  const auto p1 = prompt_of(200, 4);
+  std::vector<int32_t> p_short = prompt_of(140, 4);  // the first 140 tokens of p1, then a different tail: 160 tokens < p1's 200
+  {
+    const auto tail = prompt_of(20, 9);
+    p_short.insert(p_short.end(), tail.begin(), tail.end());
+  }
+  // guard on (the real engine's setting)
+  {
+    ToySnapEngine eng(8, true);
+    c764::StepServer sv(eng);
+    Listener ls(sv);
+    core::RemoteStepConfig rc;
+    rc.port = ls.port();
+    core::RemoteStepModel m(rc);
+    expect(m.snap_min_len(), "info: snap_min_len reaches the client");
+    core::BatchConfig bc = cfg();
+    bc.prefix_min_tokens = 32;
+    bc.prefix_mark_min = 16;
+    core::BatchEngine e(m, bc);
+    Collect sink;
+    e.start(&sink);
+    e.submit(1, p1, params(0, 20));
+    const bool d1 = sink.wait_all({1});
+    const int64_t before = eng.prefilled_;
+    e.submit(2, p_short, params(0, 20));
+    const bool d2 = sink.wait_all({2});
+    const int64_t short_rows = eng.prefilled_ - before;
+    std::vector<int32_t> p2 = p1;
+    p2.insert(p2.end(), sink.by[1].toks.begin(), sink.by[1].toks.end());
+    const auto extra = prompt_of(40, 11);
+    p2.insert(p2.end(), extra.begin(), extra.end());
+    const int64_t before2 = eng.prefilled_;
+    e.submit(3, p2, params(0, 20));
+    const bool d3 = sink.wait_all({3});
+    const int64_t long_rows = eng.prefilled_ - before2;
+    e.stop();
+    expect(d1 && d2 && d3, "min_len: all turns finished");
+    expect(sink.by[2].toks == toy_greedy(p_short, 20), "min_len: the shorter prompt's tokens equal its cold continuation");
+    expect(short_rows == static_cast<int64_t>(p_short.size()), "min_len: the 160-token prompt read all " + std::to_string(p_short.size()) +
+                                                                 " tokens cold, not " + std::to_string(short_rows) + " (turn 1 was 200)");
+    expect(sink.by[3].toks == toy_greedy(p2, 20), "min_len: the longer prompt's tokens equal its cold continuation");
+    expect(long_rows < static_cast<int64_t>(p2.size()) - 64, "min_len: the longer prompt still reused (" + std::to_string(long_rows) + " of " +
+                                                                 std::to_string(p2.size()) + " prompt tokens prefilled)");
+  }
+  // control: without the flag the shorter prompt continues from turn 1's snapshot (the rule is what rejected it above)
+  {
+    ToySnapEngine eng(8, false);
+    c764::StepServer sv(eng);
+    Listener ls(sv);
+    core::RemoteStepConfig rc;
+    rc.port = ls.port();
+    core::RemoteStepModel m(rc);
+    expect(!m.snap_min_len(), "info: snap_min_len defaults off (an engine without row skipping)");
+    core::BatchConfig bc = cfg();
+    bc.prefix_min_tokens = 32;
+    bc.prefix_mark_min = 16;
+    core::BatchEngine e(m, bc);
+    Collect sink;
+    e.start(&sink);
+    e.submit(1, p1, params(0, 20));
+    const bool d1 = sink.wait_all({1});
+    const int64_t before = eng.prefilled_;
+    e.submit(2, p_short, params(0, 20));
+    const bool d2 = sink.wait_all({2});
+    const int64_t short_rows = eng.prefilled_ - before;
+    e.stop();
+    expect(d1 && d2, "control: both turns finished");
+    expect(sink.by[2].toks == toy_greedy(p_short, 20), "control: the shorter prompt's tokens equal its cold continuation");
+    expect(short_rows < static_cast<int64_t>(p_short.size()) - 64, "control: without snap_min_len the 160-token prompt reused turn 1 (" +
+                                                                       std::to_string(short_rows) + " of " + std::to_string(p_short.size()) + " prefilled)");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_protocol();
   test_scheduler();
   test_prefix();
+  test_prefix_min_len();
   std::printf("ds41 step bridge gate: %d failure(s)\n", g_failures);
   return g_failures ? 1 : 0;
 }

@@ -167,7 +167,7 @@ inline float iq_row_dot_ref(int fmt, const uint8_t *row, int nb, const T *x) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // FAST path ("q8"): activations quantised per 32 values to int8 (+ fp32 scale + int16 sums of each group of 8), integer dots (dp4a on device).
-// Quantiser (host == device, no fma): amax = max |x|; d = amax / 127; inv = 127 / amax; q = rne(x * inv) clamped to +-127 (rne by the 1.5*2^23 trick);
+// Quantiser (host == device, no fma): amax = max |x|; d = amax / 127; inv = 127 / amax; q = rne(x * inv) clamped to +-127 (rne by rint / nearbyint, c823; the 1.5*2^23 trick is folded away by the device compiler);
 // amax == 0 gives d = 0 and q = 0. Sub-block result (every format): fp32 ops in this order, integer parts exact:
 //   IQ1_XS / IQ1_S: t = float(sum grid.q) + delta * float(sum of the 4 group sums); r = (dl * dx) * t
 //   IQ1_M:          t1 = float(i0 + i1) + (delta0 * g0 + delta1 * g1); t2 likewise for groups 2,3; r = (dl1 * dx) * t1 + (dl2 * dx) * t2
@@ -183,7 +183,14 @@ inline int iq_dp4(int32_t a, int32_t b, int32_t c) {
   return c;
 #endif
 }
-inline float iq_rne(float v) { const float m = 12582912.0f; const float t = v + m; return t - m; }
+// c823: round half to even by the hardware rounding op. The old (v + 1.5*2^23) - 1.5*2^23 is folded to v by the device compiler (c770), i.e. TRUNCATION.
+inline float iq_rne(float v) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  return sycl::rint(v);
+#else
+  return std::nearbyint(v);
+#endif
+}
 
 struct IqQ8 { const int8_t *q; const float *d; const int16_t *gs; };  // q [rows][K], d [rows][K/32], gs [rows][K/8]
 

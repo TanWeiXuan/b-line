@@ -57,4 +57,29 @@ sycl::event pf_tp_down_bf16(sycl::queue &q, const PfTpBufs &b, int R, int inter,
 // The kernel ids of the ESIMD kernels above (gate/up, down fp32 act, down bf16 act), for a spill report (zeKernelGetProperties) in a bench.
 std::vector<sycl::kernel_id> pf_tp_kernel_ids();
 
+// ---- c823: int8 XMX variant of the same grouped MoE (XEN_DS41_PF_MOE_Q8 / request "pf" bit 32; NOT bit-identical, KL-2K gated); c831: >= 256 rows ---
+// A = the (fp8-faked) activations as TWO int8 planes with power-of-two scales per 32 values (c770 VAR 3: d1 = 2^(e(amax) - 6), d2 = d1 / 128, q = rnde, residual
+// plane exact), B = the IQ grid ints as int8 (the IQ1 delta enters through the plane sums), s8 x s8 -> s32 DPAS per sub-block and plane, fp32 combine
+// acc += (dl * d) * (float(isum) + delta * float(plane sum)) in k order over sub-blocks. Per row deterministic (never depends on the other rows / the chunk).
+// Rows are quantised in TILE-SLOT order (slot = tile * 32 + row-in-tile) so a tile's A operands are contiguous 256-byte loads. Gate/up FMT 0 (IQ1_XS) only;
+// down IQ1_XS or IQ2_XXS. Reads the c676 slice layout (not the IQ_FAST repack).
+struct PfTpQ8 {
+  int64_t S = 0;       // slots = max_tiles * 32
+  int kmax = 0;        // max K (hidden or inter), multiple of 32
+  int8_t *q1 = nullptr, *q2 = nullptr;           // [tile][row / 8][nsub][8][32]
+  float *d1 = nullptr, *d2 = nullptr, *x1 = nullptr, *x2 = nullptr;  // [tile][nsub][32]: scales and plane sums
+  int64_t bytes = 0;
+};
+int64_t pf_tp_q8_scratch_bytes(int topk, int E, int max_rows, int kmax);
+PfTpQ8 pf_tp_q8_bind(void *block, int topk, int E, int max_rows, int kmax);
+// x bf16 bits [R][K] (token rows; the pair's token = pair / topk) -> planes of the sorted tiles.
+sycl::event pf_tp_q8_quant_x(sycl::queue &q, const PfTpBufs &b, const PfTpQ8 &a, int R, int K, const uint16_t *x);
+// act [R * topk][K] fp32 (act16 null) or bf16 bits (act16 set) -> planes of the sorted tiles.
+sycl::event pf_tp_q8_quant_act(sycl::queue &q, const PfTpBufs &b, const PfTpQ8 &a, int R, int K, const float *act, const uint16_t *act16);
+sycl::event pf_tp_gate_up_q8(sycl::queue &q, const PfTpBufs &b, const PfTpQ8 &a, int R, int hidden, int nc, const uint8_t *const *gate, const uint8_t *const *up,
+                             float *graw, float *uraw);
+sycl::event pf_tp_down_q8(sycl::queue &q, const PfTpBufs &b, const PfTpQ8 &a, int R, int inter, int hc, const int *idx, const uint8_t *const *down, const uint8_t *dfmt,
+                          uint16_t *part, float *y);
+std::vector<sycl::kernel_id> pf_tp_q8_kernel_ids();
+
 }  // namespace xenithium::kernels::ds41

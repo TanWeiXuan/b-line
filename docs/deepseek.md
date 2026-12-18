@@ -186,8 +186,12 @@ Checks run on the final build (our harness, 17 Dec 2026): tools 21/22, 20/22 and
 | `XEN_DS41_PF_MOE` | 1 | grouped MoE for prompt chunks (prompt reading) |
 | `XEN_DS41_PF_XCHG` | 1 | bf16 exchange wire and parallel host interleave for prompt chunks |
 | `XEN_DS41_PF_TRUNK` | 1 | trunk GEMMs of prompt chunks on XMX |
+| `XEN_DS41_PF_MOE_Q8` | 1 | int8 XMX grouped MoE for prompt chunks of 256+ rows (two int8 planes, rnde) |
+| `XEN_DS41_PF_MOE_Q8_DEFAULT` | 1 | requests without a pf field (the step bridge) take the int8 XMX grouped MoE |
+| `XEN_DS41_IQ_FAST` | 0 | multi-row expert kernel fast layout: off with the int8 XMX grouped MoE (the Q8 kernels read the c676 slice layout; decode then uses the c701 multi-row kernels; c797: IQ_FAST on = +0.5 % plain, +5-6 % drafted decode, prompt read unchanged) |
 | `XEN_DS41_TP4_PEER_BIG` | 1 | prompt chunks over the direct card exchange too |
 | `XEN_DS41_TP4_QWEN` | 1 | Qwen-style exchange between the cards: fewer collectives per call |
+| `XEN_DS41_XCHG_ALL` | 2 | batched-message exchange kernels on the attention-side gathers and the bf16 wire on the exact segments (wo_b y, rounded compressor kv) |
 
 Engine flags (passed by `scripts/start-ds41.sh` when set): `XEN_DS41_SLOTS=8` (`--slots`), `XEN_CONTEXT=1048576` (`--ctx`), `XEN_DS41_MAX_ROWS=512` (`--max-rows`), `XEN_DS41_CARD_GIB=31.2` (`--card-gib`), `XEN_DS41_IDX_TILE=64` (`--idx-tile`), `XEN_DS41_PLAN_CTX=1048576` (`--plan-ctx`), `XEN_DS41_MTP_K=8` (`--mtp-k`), `XEN_DS41_FILL_THREADS=12` (`--fill-threads`), `XEN_DS41_LOOKUP_SPAN=14` (`--lookup-span`).
 Not in the release: `XEN_DS41_TP4_PEER_PROBE` (timing probe that gives wrong answers; scripts/start-ds41.sh refuses any value but 0); `XEN_DS41_TP4_STATS` (per-exchange counters in the log (the measured windows had it on; diagnostics only)).

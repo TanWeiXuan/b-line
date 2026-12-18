@@ -292,8 +292,8 @@ sycl::event iq_moe_prefill(sycl::queue &q, IqPrefillBufs *b, int T, const IqQ8 &
           if (amax != 0.f) {
             d = amax / 127.f;
             const float inv = 127.f / amax;
-            esimd::simd<float, 32> t = a * inv + 12582912.0f;
-            esimd::simd<float, 32> rr = esimd::min(esimd::max(t - 12582912.0f, -127.f), 127.f);
+            esimd::simd<float, 32> t = esimd::rnde<float, 32>(a * inv);  // c823: rnde (the 1.5*2^23 trick was folded to truncation by the device compiler, c770)
+            esimd::simd<float, 32> rr = esimd::min(esimd::max(t, -127.f), 127.f);
             qv = esimd::simd<int8_t, 32>(rr);
             gs = esimd::reduce<float>(rr, std::plus<>());
           }

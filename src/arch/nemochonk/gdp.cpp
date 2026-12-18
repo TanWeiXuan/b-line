@@ -88,7 +88,19 @@ void Gdp::replay(int pos) {
   ++next_;
 }
 
-void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows) {
+// The last row is already live. Keep only the three possible earlier
+// prefixes, including the rolling convolution, on the owning card.
+void Gdp::commit_prefix(int count, int end) {
+  if (!tape_ || count < 1 || count > 3 || end >= next_ || next_ - end + count > 4)
+    throw std::logic_error("invalid GDP partial commit");
+  restore(tape_ + (count - 1) * snapshot_floats, end);
+}
+void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool verify) {
+  if (verify && rows > 4)
+    throw std::logic_error("verify width");
+  if (verify && rows > 1 && !tape_)
+    tape_ = l.alloc<float>(3 * snapshot_floats);
+  auto *tape = verify ? tape_ : nullptr;
   if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx - rows)
     throw std::logic_error("GDP expects consecutive positions after reset");
   float *qkv = qkv_, *history = history_, *state = state_, *decay = decay_;
@@ -125,6 +137,12 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows) {
       x0 = x1;
       x1 = x2;
       x2 = x3;
+      if (tape && r + 1 < rows) {
+        auto *p = tape + r * snapshot_floats + i;
+        p[0] = x0;
+        p[channels] = x1;
+        p[2 * channels] = x2;
+      }
       if (i < heads * updates)
         beta[r * heads * updates + i] = sigmoid(beta[r * heads * updates + i]);
       if (i < heads) {
@@ -171,6 +189,9 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows) {
         dot += acc[i] * qkv[r * q_width + h * key + i * lanes + lane];
       }
       dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+      if (tape && r + 1 < rows)
+        for (int i = 0; i < span; ++i)
+          tape[r * snapshot_floats + history_size + row * key + lane + i * lanes] = acc[i];
       if (lane == 0)
         result[r * v_width + row] =
             (dot * 0.08838834764831845f) * (gate[r * v_width + row] * sigmoid(gate[r * v_width + row]));

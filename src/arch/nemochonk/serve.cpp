@@ -24,10 +24,12 @@ void check(const serve::Options &o) {
     throw serve::OptionError("NemoChonk Preview requires --kv fp16");
   if (o.slots != 1 || o.context < 128 || o.context > 32768)
     throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..32768");
-  if (o.drafter || o.vision || !o.mtp.empty() || !o.drafter_model.empty() || !o.kv_spill_dir.empty() ||
-      o.prefill_graphs || (o.prefill_chunk && o.prefill_chunk != 128))
-    throw serve::OptionError(
-        "NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128. No MTP, vision or KV spill.");
+  if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.prefix_cache || o.lookup))
+    throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --prefix-cache 0 --lookup 0");
+  if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
+      (o.prefill_chunk && o.prefill_chunk != 128))
+    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128. No external "
+                             "drafter, vision or KV spill.");
   if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context)
     throw serve::OptionError("NemoChonk has one fixed FP16 cache at --context");
 }
@@ -35,12 +37,13 @@ class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
 
 public:
-  explicit Backend(const serve::Options &o) : model_(o.model_dir, int(o.context), snapshots(o), o.graphs) {}
+  explicit Backend(const serve::Options &o)
+      : model_(o.model_dir, int(o.context), snapshots(o), o.graphs, o.mtp, o.mtp.empty() ? 0 : o.mtp_depth) {}
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 0.; }
   bool layer_split() const override { return true; }
-  std::string drafter() const override { return "none"; }
+  std::string drafter() const override { return model_.draft_depth(1) ? "mtp" : "none"; }
   std::vector<server::Device> devices() const override {
     std::vector<server::Device> result;
     for (auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
@@ -95,6 +98,14 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
   p.host_other_gib = 12.75 + 1.5 + 0.125;
+  if (!o.mtp.empty()) {
+    // Conservative maxima on card 1, plus three rollback prefixes per card.
+    p.weights_gib += (1872648192. - 2. * 855638016.) / gib;
+    p.kv_gib += 1280. * o.context / gib;
+    p.state_gib += 1.5 * snapshot_gib;
+    p.host_other_gib += 1872648192. / gib;
+    p.scratch_gib += 0.0625;
+  }
   p.prefix_gib = snapshots(o) * snapshot_gib;
   const auto host = util::host_mem();
   p.host_total_gib = host.total / gib;

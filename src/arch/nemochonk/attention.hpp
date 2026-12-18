@@ -16,6 +16,8 @@ struct Attention {
       throw std::logic_error("attention rewind outside live prefix");
     next_ = pos;
   }
+  // Prime the draft cache from known target pairs without computing queries.
+  void append(Layer &l, const float *x, int pos, int rows);
   void step(Layer &l, const float *x, float *out, int pos, int rows = 1);
 
 private:

@@ -13,10 +13,12 @@ struct Gdp {
   static constexpr int snapshot_floats = 3 * 16896 + 24 * 128 * 64;
   void save(float *dst) const;
   void restore(const float *src, int pos);
-  void step(Layer &l, const float *x, float *out, int pos, int rows = 1);
+  void step(Layer &l, const float *x, float *out, int pos, int rows = 1, bool verify = false);
+  void commit_prefix(int count, int end);
 
 private:
   const Layer *owner_;
+  float *tape_ = nullptr;
   int next_ = 0;
   float *history_, *state_, *qkv_, *decay_, *beta_, *gate_, *result_;
   const float *conv_, *a_, *dt_, *norm_;

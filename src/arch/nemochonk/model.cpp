@@ -62,16 +62,19 @@ struct Spec {
   size_t offset, bytes;
 };
 using Index = std::array<std::vector<Spec>, 41>;
-Index read_index(const std::string &dir) {
-  std::ifstream f(dir + "/tensors.tsv", std::ios::binary);
-  std::string text((std::istreambuf_iterator<char>(f)), {});
+std::string digest(const void *data, size_t bytes) {
   unsigned char md[32];
   unsigned int size = 0;
-  ensure(EVP_Digest(text.data(), text.size(), md, &size, EVP_sha256(), nullptr) == 1 && size == 32, "index digest");
+  ensure(EVP_Digest(data, bytes, md, &size, EVP_sha256(), nullptr) == 1 && size == 32, "index digest");
   char actual[65];
   for (int i = 0; i < 32; i++)
     std::sprintf(actual + 2 * i, "%02x", md[i]);
-  ensure(std::string(actual) == index_sha, "unsupported or damaged weight index");
+  return actual;
+}
+Index read_index(const std::string &dir) {
+  std::ifstream f(dir + "/tensors.tsv", std::ios::binary);
+  std::string text((std::istreambuf_iterator<char>(f)), {});
+  ensure(digest(text.data(), text.size()) == index_sha, "unsupported or damaged weight index");
   std::istringstream input(text);
   Index idx;
   Spec s;
@@ -285,36 +288,40 @@ struct Block {
     else
       att->reset(l);
   }
-  void forward(float *streams, int pos, int rows, Phase *profile) {
-    // The routed branch consumes the incoming residual, independent of
-    // attention. Start its host readback before scheduling attention, then
-    // wait only on that event after submitting the shared projections.
-    auto router = [&] {
-      l.mv("ffn_gate_inp.weight", skip, logits, rows);
-      route(l, logits, ids, weights, rows);
-      l.mv("ffn_latent_down.weight", skip, z, rows);
-    };
+  void router(int rows) {
+    l.mv("ffn_gate_inp.weight", skip, logits, rows);
+    route(l, logits, ids, weights, rows);
+    l.mv("ffn_latent_down.weight", skip, z, rows);
+  }
+  sycl::event readback(int rows) {
+    router(rows);
+    l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
+    l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
+    return l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
+  }
+  void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
+    // Start the host expert readback before scheduling attention.
     std::optional<sycl::event> ready;
     if (moe) {
       read_streams(l, streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", skip, rows);
-      if (!experts) {
-        router();
-        l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
-        l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
-        ready = l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
-      }
+      if (!experts)
+        ready = readback(rows);
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
     if (gdp)
-      gdp->step(l, x, y, pos, rows);
+      gdp->step(l, x, y, pos, rows, verify);
     else
       att->step(l, x, y, pos, rows);
     write_streams(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows);
     if (!ff)
       return;
     read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, rows);
+    feed(rows, profile, ready);
+    write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
+  }
+  void feed(int rows, Phase *profile, std::optional<sycl::event> ready) {
     if (experts) {
-      router();
+      router(rows);
       experts->step(z, ids, weights, reduced, rows);
     }
     l.mv(moe ? "ffn_up_shexp.weight" : "ffn_up.weight", x, hidden, rows);
@@ -346,7 +353,93 @@ struct Block {
       auto a = y, b = routed;
       l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { a[j] += b[j]; });
     }
-    write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
+  }
+};
+
+// One native NextN layer, with independent sparse KV and the target embedding
+// and output tables. Pair h[t] with token[t+1], never with token[t].
+struct Draft {
+  using BF = sycl::ext::oneapi::bfloat16;
+  std::vector<uint8_t> data;
+  std::unique_ptr<Block> block;
+  const uint16_t *table;
+  BF *emb;
+  float *concat, *residual, *recursive, *history;
+  std::vector<uint16_t> staging;
+  Draft(Layer &head, const std::string &dir) : staging(kRows * dim) {
+    std::ifstream f(dir + "/mtp.tsv", std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(f)), {});
+    ensure(digest(text.data(), text.size()) == "00b5f01de6e69769ec9372bf00ffacc7a45f29a8e2749c56f397d1b91ed94e87",
+           "unsupported MTP index");
+    std::istringstream input(text);
+    std::vector<Spec> tensors;
+    Spec s;
+    while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha)
+      tensors.push_back(s);
+    constexpr size_t bytes = 1872648192;
+    std::ifstream bin(dir + "/mtp.bin", std::ios::binary | std::ios::ate);
+    ensure(bin.tellg() == std::streampos(bytes), "MTP length");
+    data.resize(bytes);
+    bin.seekg(0);
+    ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
+               digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
+           "MTP digest");
+    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors);
+    auto &l = block->l;
+    table = static_cast<const uint16_t *>(head.tensors.at("token_embd.weight").data);
+    emb = l.alloc<BF>(kRows * dim);
+    concat = l.alloc<float>(2 * kRows * dim);
+    residual = l.alloc<float>(kRows * dim);
+    recursive = l.alloc<float>(dim);
+    history = l.alloc<float>((kRows + 1) * dim);
+  }
+  void project(const float *h, const int32_t *tokens, int rows) {
+    auto &b = *block;
+    auto &l = b.l;
+    for (int i = 0; i < rows; i++) {
+      ensure(unsigned(tokens[i]) < vocab_size, "MTP token");
+      std::memcpy(staging.data() + i * dim, table + size_t(tokens[i]) * dim, 2 * dim);
+    }
+    auto *e = emb;
+    auto *a = b.x, *u = b.y, *c = concat;
+    l.q.memcpy(e, staging.data(), 2 * rows * dim).wait_and_throw();
+    l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { a[j] = float(e[j]); });
+    l.rms(a, l.param("nextn.enorm.weight"), a, dim, epsilon, rows);
+    l.rms(h, l.param("nextn.hnorm.weight"), u, dim, epsilon, rows);
+    l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) {
+      int i = j[0] + (j[0] / dim) * dim;
+      c[i] = a[j];
+      c[i + dim] = u[j];
+    });
+    l.mv("nextn.eh_proj.weight", concat, residual, rows);
+    l.rms(residual, l.param("attn_norm.weight"), a, dim, epsilon, rows);
+  }
+  // history[0] carries the last committed target hidden across chunks.
+  // Rebuild accepted pairs from target h, discarding recursive predictions.
+  void prime(int pos, const int32_t *tokens, int rows) {
+    int skip = pos == 0;
+    auto &b = *block;
+    int start = pos - 1 + skip;
+    b.att->rewind(start);
+    if (rows > skip) {
+      project(history + skip * dim, tokens + skip, rows - skip);
+      b.att->append(b.l, b.x, start, rows - skip);
+    }
+    b.l.q.memcpy(history, history + rows * dim, dim * sizeof(float));
+  }
+  void propose(const float *h, int32_t token, int pos) {
+    project(h, &token, 1);
+    auto &b = *block;
+    auto &l = b.l;
+    auto *r = residual, *y = b.y;
+    l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+    auto ready = b.readback(1);
+    b.att->step(l, b.x, y, pos);
+    l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+    l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
+    b.feed(1, nullptr, ready);
+    l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+    l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
   }
 };
 } // namespace
@@ -361,6 +454,8 @@ struct Model::Impl {
   const bool profile = enabled("XEN_NEMO_PROFILE");
   Phase phases[2][2];
   bool decoding = false;
+  int depth = 0, verifying = 0;
+  std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
     for (auto &q : queues)
       q.wait();
@@ -374,6 +469,7 @@ struct Model::Impl {
   std::vector<sycl::queue> queues;
   std::array<std::unique_ptr<Block>, 40> blocks;
   std::unique_ptr<Layer> head;
+  std::unique_ptr<Draft> draft;
   using Graph = sx::command_graph<sx::graph_state::executable>;
   std::array<std::unique_ptr<Graph>, 40> graphs;
   bool use_graphs;
@@ -390,7 +486,7 @@ struct Model::Impl {
     auto &q = queues[card];
     for (int i = card * 20; i < end;) {
       if (!use_graphs || !decoding || rows != 1 || !eligible(i)) {
-        blocks[i++]->forward(x, position, rows, phase);
+        blocks[i++]->forward(x, position, rows, phase, verifying > 0);
         continue;
       }
       int j = i + 1;
@@ -491,6 +587,9 @@ struct Model::Impl {
       q.wait_and_throw();
   }
   void reset() {
+    verifying = 0;
+    if (draft)
+      draft->block->reset();
     pos = 0;
     best = pending = -1;
     for (auto &b : blocks)
@@ -518,11 +617,16 @@ struct Model::Impl {
       phase->elapsed += Phase::seconds(before);
     }
   }
-  void second_card(const Streams *in, int position, int rows) {
+  void second_card(const Streams *in, int position, int rows, const int32_t *tokens) {
     auto *phase = profile ? &phases[1][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
     stage(1, position, rows, phase);
+    if (depth) {
+      read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
+      if (!verifying)
+        draft->prime(position, tokens, rows);
+    }
     // Device 1 can still have queued work when submission ends.
     if (phase) {
       phase->rows += rows;
@@ -532,10 +636,12 @@ struct Model::Impl {
   void predict(int last) {
     read_streams(*head, stream[1] + last * 3 * dim, "hc_head_read.weight", "output_norm.weight", final_norm);
     head->mv("output.weight", final_norm, gpu_logits);
+    select(gpu_logits);
+  }
+  void select(const float *logits) {
     if (device_pick) {
       // Greedy requests need only the smallest index of the maximum. Reserve
       // -1 for any non-finite logit. Fetch the full row lazily for sampling.
-      auto *logits = gpu_logits;
       auto *picks = d_pick;
       queues[1].parallel_for(sycl::nd_range<1>(vocab_size, 256), [=](sycl::nd_item<1> it) {
         int i = it.get_global_id(0);
@@ -570,7 +676,7 @@ struct Model::Impl {
       ensure(unsigned(best) < vocab_size, "non-finite logit");
       return;
     }
-    queues[1].memcpy(row.data(), gpu_logits, vocab_size * 4).wait_and_throw();
+    queues[1].memcpy(row.data(), logits, vocab_size * 4).wait_and_throw();
     best = 0;
     for (int i = 0; i < vocab_size; i++) {
       if (!std::isfinite(row[i]))
@@ -593,7 +699,7 @@ struct Model::Impl {
       for (int i = 0; i < n; i += batch) {
         int count = std::min(batch, n - i);
         first_card(tokens + i, pos + i, transfer.data(), count);
-        second_card(transfer.data(), pos + i, count);
+        second_card(transfer.data(), pos + i, count, tokens + i);
       }
     } else {
       // One in-order queue and one set of recurrent states per stage. Move a
@@ -616,7 +722,7 @@ struct Model::Impl {
       });
       for (int i = 0; i < n; i += batch) {
         ready[i].get_future().get();
-        second_card(rows.data() + i, pos + i, std::min(batch, n - i));
+        second_card(rows.data() + i, pos + i, std::min(batch, n - i), tokens + i);
       }
       producer.get();
     }
@@ -630,6 +736,19 @@ struct Model::Impl {
     else
       queues[1].wait_and_throw();
   }
+  std::vector<int32_t> propose(int32_t token, int count) {
+    ensure(depth && pos > 0 && count >= 0 && count <= depth && !verifying, "invalid draft request");
+    std::vector<int32_t> result;
+    for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
+      draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i);
+      head->mv("output.weight", draft->recursive, gpu_logits);
+      select(gpu_logits);
+      token = best;
+      result.push_back(token);
+    }
+    best = -1;
+    return result;
+  }
   void resolve() {
     if (pending < 0)
       return;
@@ -637,8 +756,66 @@ struct Model::Impl {
     pending = -1;
   }
 };
-Model::Model(const std::string &dir, int context, int snapshots, bool graphs)
-    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs)) {}
+Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth)
+    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs)) {
+  if (!mtp.empty()) {
+    ensure(!snapshots && !graphs, "MTP requires eager execution without prefix cache");
+    impl->draft = std::make_unique<Draft>(*impl->head, mtp);
+  }
+  set_depth(depth);
+}
+int Model::max_rows() const {
+  return impl->depth ? 4 : 1;
+}
+int Model::draft_depth(int sequences) const {
+  return sequences == 1 ? impl->depth : 0;
+}
+void Model::set_depth(int depth) {
+  ensure(depth >= 0 && depth <= 3 && (!depth || impl->draft) && !impl->pos, "set depth after begin, before prefill");
+  impl->depth = depth;
+}
+std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
+  ensure(slot == 0 && sequences == 1, "single sequence required");
+  impl->resolve();
+  return impl->propose(first, depth);
+}
+void Model::verify(const std::vector<SpecSeg> &segments) {
+  auto &m = *impl;
+  ensure(segments.size() == 1 && m.depth && m.pos > 0 && !m.verifying, "single MTP segment required");
+  auto &s = segments.front();
+  ensure(!s.slot && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 && s.rows <= m.ctx - m.pos,
+         "invalid verify chain");
+  m.decoding = true;
+  m.verifying = s.rows;
+  std::copy_n(s.tokens, s.rows, m.inputs.begin());
+  m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
+  m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+  m.head->mv("output.weight", m.draft->history + dim, m.gpu_logits, s.rows);
+  for (int i = 0; i < s.rows; i++) {
+    m.select(m.gpu_logits + i * vocab_size);
+    m.picks[i] = m.best;
+  }
+  m.pending = m.best = -1;
+}
+std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &accepted) {
+  auto &m = *impl;
+  ensure(accepted.size() == 1 && m.verifying, "no verify pending");
+  auto &a = accepted.front();
+  ensure(!a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 && a.depth <= m.depth, "invalid prefix");
+  ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
+  if (a.n < m.verifying) {
+    for (auto &b : m.blocks) {
+      if (b->gdp)
+        b->gdp->commit_prefix(a.n, m.pos + a.n);
+      else
+        b->att->rewind(m.pos + a.n);
+    }
+  }
+  m.draft->prime(m.pos, m.inputs.data(), a.n);
+  m.pos += a.n;
+  m.verifying = 0;
+  return {m.propose(a.next[a.n - 1], a.depth)};
+}
 int Model::snap_capacity() const {
   return static_cast<int>(impl->cache.size());
 }
@@ -718,10 +895,21 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
   impl->forward(tokens, 1);
 }
 void Model::picks(int n, int32_t *out) {
+  if (impl->verifying) {
+    ensure(n == impl->verifying, "verify pick rows");
+    std::copy_n(impl->picks.data(), n, out);
+    return;
+  }
   ensure(n == 1, "pick rows");
   *out = prefill_pick();
 }
 void Model::logits(int n, std::vector<float> &out) {
+  if (impl->verifying) {
+    ensure(n == impl->verifying, "verify logit rows");
+    out.resize(n * vocab_size);
+    impl->queues[1].memcpy(out.data(), impl->gpu_logits, out.size() * sizeof(float)).wait_and_throw();
+    return;
+  }
   ensure(n == 1, "logit rows");
   prefill_logits(out);
 }

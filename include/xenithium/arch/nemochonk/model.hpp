@@ -9,7 +9,8 @@ class Model final : public core::StepModel {
   std::unique_ptr<Impl> impl;
 
 public:
-  Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false);
+  Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
+        int depth = 0);
   int snap_capacity() const override;
   int snap_save(int slot) override;
   void snap_restore(int slot, int id) override;
@@ -20,7 +21,12 @@ public:
   int slots() const override { return 1; }
   int64_t capacity() const override;
   int64_t vocab() const override { return 262144; }
-  int max_rows() const override { return 1; }
+  int max_rows() const override;
+  int draft_depth(int sequences) const override;
+  void set_depth(int depth);
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
+  void verify(const std::vector<SpecSeg> &segments) override;
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override;
   int prefill_chunk() const override { return 128; }
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;

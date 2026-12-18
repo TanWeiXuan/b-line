@@ -49,7 +49,7 @@ build/xenithium-server --host 127.0.0.1 --port 19184 --served-model-name nemocho
   --prefix-cache 0 --prefill-chunk 128 --warmup 1 --threads 8 --temperature 0
 ```
 
-Add `--plan` for a host-only estimate. The device selector must expose exactly the two B60s. The runtime uses a layer split with a host copy at the boundary. Prefill pipelines chunks of up to 128 tokens through the split. Within each stage, each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. Multiple simultaneous requests, TP sharding, speculative decoding and vision remain unsupported.
+Add `--plan` for a host-only estimate. The device selector must expose exactly the two B60s. The runtime uses a layer split with a host copy at the boundary. Prefill pipelines chunks of up to 128 tokens through the split. Within each stage, each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. Multiple simultaneous requests, TP sharding and vision remain unsupported.
 
 * `XEN_NEMO_BATCH=1` forces one-row projections. `XEN_NEMO_SERIAL=1` disables overlap. `XEN_NEMO_HOST_PICK=1` restores host greedy selection.
 * `--prefix-cache 1` enables reuse of the current slot’s common token prefix. K/V and index keys stay in place. Host snapshots save GDP state and convolution history. The smaller of 32 snapshots or the amount allowed by `--prefix-cache-gib` is used, at 30.19 MiB per snapshot. This cache is volatile.
@@ -69,6 +69,33 @@ for n in (2, 5, 9, 17, 28, 31, 32, 33, 63, 127, 128, 129, 2077):
 PYTHON
 build/xenithium-nemochonk "$MODEL" 32768 results-nemo/check.jobs results-nemo
 ```
+
+## Optional native multi-token prediction
+
+The v1 mixed download contains the target only. For MTP, use the original Mistral snapshot pinned above, including the prediction weights. Use the conversion environment from [llama.cpp revision 14e7c7a](https://github.com/ggml-org/llama.cpp/tree/14e7c7adc73efa66de842a1f89802fa03d6c34a6) with its bundled gguf-py. Set LLAMA to that checkout and SOURCE to the snapshot. Allow 7 GiB of temporary space in addition to the source and target. Keep the license with the local files.
+
+```bash
+export MTP="$HOME/models/nemo-b60-mtp"
+export PYTHONPATH="$LLAMA/gguf-py"
+HF_HUB_OFFLINE=1 python "$LLAMA/convert_hf_to_gguf.py" "$SOURCE" \
+  --mistral-format --mtp --outtype bf16 --outfile "$HOME/models/nano-mtp.gguf"
+python scripts/nemochonk/prepare_mtp.py "$HOME/models/nano-mtp.gguf" "$MTP"
+```
+
+The extractor keeps only the 27 tensors of block 40. The loader verifies the SHA-256 of both the index and the 1,872,648,192-byte payload. The intermediate GGUF can be removed after extraction. The native NextN block reuses the target's input embeddings and output head. Its routed experts use CPU MXFP4. Its projections and independent indexed attention run on the second GPU. The INT8 option applies to eligible draft projections as well as the target.
+
+For the server, add `--mtp "$MTP" --mtp-depth 2 --lookup 0` to the command above and export `XEN_NEMO_INT8=1` for the tested precision. Keep `--drafter 0 --prefix-cache 0 --graphs 0`. Omitting the MTP directory preserves direct decoding. Depths 1 through 3 propose a chain with one recursive prediction block. The scheduler can shorten drafts. The offline runner requests fixed depths until the output cap approaches.
+
+The target verifies the current token and up to three proposals together. It saves intermediate GDP states on each GPU. On rejection it restores the last committed state and rewinds the indexed attention cache. Draft KV is rebuilt from committed target hidden states paired with their following input tokens. The first prediction after a prompt comes from the target.
+
+```bash
+mkdir results-mtp
+python3 scripts/nemochonk/bench_jobs.py "$MODEL" --mtp --long > results-mtp/jobs
+XEN_NEMO_INT8=1 build/xenithium-nemochonk "$MODEL" 32768 results-mtp/jobs results-mtp "$MTP" > results-mtp/stdout.log
+python3 scripts/nemochonk/check_mtp.py results-mtp
+```
+
+The optional final argument enables one extra integer before the input IDs in each job. Depth 0 runs the target alone. Mode 4 forces commits of one through four rows and compares full target logits, the next step and freshly primed draft picks. The generated check crosses token 2,048. The `spec` line gives job, depth, target calls, proposed tokens, confirmed proposals and counts of one- through four-row commits. Decode includes drafting, verification and cache repair. It excludes the first token. Compare the saved token IDs as well as throughput. For fixed-budget runs, `to_eos` gives job, first EOS position, elapsed decode seconds and tokens/s through that EOS.
 
 ## Reproduce the timing jobs
 

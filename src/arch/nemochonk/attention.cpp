@@ -194,10 +194,9 @@ void Attention::reset(Layer &l) {
   next_ = 0;
 }
 
-void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
+void Attention::append(Layer &l, const float *x, int pos, int rows) {
   if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx - rows)
     throw std::out_of_range("attention position");
-  l.mv("attn_q.weight", x, query_, rows);
   l.mv("attn_k.weight", x, key_, rows);
   l.mv("attn_v.weight", x, value_, rows);
   auto *keys = keys_ + pos * kDim;
@@ -211,6 +210,11 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
   l.mv("indexer.attn_k.weight", x, index_key_, rows);
   layer_norm<kIndexDim>(l.q, index_key_, l.param("indexer.k_norm.weight"), l.param("indexer.k_norm.bias"),
                         index_keys_ + pos * kIndexDim, rows);
+  next_ += rows;
+}
+void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
+  append(l, x, pos, rows);
+  l.mv("attn_q.weight", x, query_, rows);
   if (pos + rows > kTop) {
     layer_norm<kChannels>(l.q, x, l.param("indexer.q_norm.weight"), l.param("indexer.q_norm.bias"), normal_, rows);
     l.mv("indexer.attn_q_b.weight", normal_, index_query_, rows);
@@ -233,7 +237,6 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     r += n;
   }
   l.mv("attn_output.weight", result_, out, rows);
-  next_ += rows;
 }
 
 } // namespace xenithium::nemochonk

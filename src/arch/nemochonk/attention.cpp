@@ -41,43 +41,48 @@ void layer_norm(sycl::queue& q, const float* x, const float* scale, const float*
 // One sub-group per live key. ReLU precedes the signed per-head weights.
 // Sortable uint32 keys allow reuse of B-Line's radix selector for signed scores.
 void index_scores(sycl::queue& q, const float* query, const sycl::half* keys,
-                  const float* weights, uint32_t* ranks, int count) {
+                  const float* weights, uint32_t* ranks, int pos, int rows, int stride) {
   constexpr int rows_per_group = kWG / kSG;
-  const size_t groups = (count + rows_per_group - 1) / rows_per_group;
-  q.parallel_for(sycl::nd_range<1>(groups * kWG, kWG),
+  const size_t groups = (pos + rows + rows_per_group - 1) / rows_per_group;
+  q.parallel_for(sycl::nd_range<1>(rows * groups * kWG, kWG),
                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
     const auto sg = it.get_sub_group();
-    const int token = it.get_group_linear_id() * rows_per_group + sg.get_group_linear_id();
+    const int r = it.get_group_linear_id()/groups;
+    const int count = pos+r+1;
+    const int token = (it.get_group_linear_id()%groups) * rows_per_group + sg.get_group_linear_id();
     if (token >= count) return;
     const int lane = sg.get_local_linear_id();
     float dots[kIndexHeads] = {};
     for (int j = lane; j < kIndexDim; j += kSG) {
       const float k = float(keys[token * kIndexDim + j]);
-      for (int h = 0; h < kIndexHeads; ++h) dots[h] += query[h * kIndexDim + j] * k;
+      for (int h = 0; h < kIndexHeads; ++h) dots[h] += query[(r*kIndexHeads+h) * kIndexDim + j] * k;
     }
     float score = 0;
     for (int h = 0; h < kIndexHeads; ++h) {
       const float dot = sycl::reduce_over_group(sg, dots[h], sycl::plus<float>());
-      score += sycl::fmax(dot, 0.f) * (weights[h] * (1.f / sycl::sqrt(float(kIndexDim * kIndexHeads))));
+      score += sycl::fmax(dot, 0.f) * (weights[r*kIndexHeads+h] * (1.f / sycl::sqrt(float(kIndexDim * kIndexHeads))));
     }
     if (lane == 0) {
       const auto bits = score == 0.f ? 0u : sycl::bit_cast<uint32_t>(score);
-      ranks[token] = (bits >> 31) ? ~bits : (bits ^ 0x80000000u);
+      ranks[r*stride+token] = (bits >> 31) ? ~bits : (bits ^ 0x80000000u);
     }
   });
 }
 
-void select_tokens(sycl::queue& q, const uint32_t* ranks, int32_t* selected, int count) {
+void select_tokens(sycl::queue& q, const uint32_t* ranks, int32_t* selected, int pos, int rows, int stride) {
   namespace tk = xenithium::kernels::topk;
   q.submit([&](sycl::handler& h) {
     sycl::local_accessor<uint32_t> hist(512, h);
     sycl::local_accessor<int32_t> scratch(8, h);
-    h.parallel_for(sycl::nd_range<1>(tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
+    h.parallel_for(sycl::nd_range<1>(rows*tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
+      const int r=it.get_group_linear_id();
+      const int count=pos+r+1;
+      auto* dst=selected+r*(kTop+1);
       // The wide scan handles even >32767 scores tied at the threshold.
       // Exactly kTop valid indices are emitted in ascending position order.
       tk::topk_wg<true>(it, {&hist[0], &scratch[0]}, count, [](int) { return true; },
-                        [=](int i) { return ranks[i]; }, [](int i) { return i; },
-                        kTop, selected, selected + kTop);
+                        [=](int i) { return ranks[r*stride+i]; }, [](int i) { return i; },
+                        kTop, dst, dst + kTop);
     });
   });
 }
@@ -86,22 +91,24 @@ void select_tokens(sycl::queue& q, const uint32_t* ranks, int32_t* selected, int
 // participate in either softmax or the value reduction. Segment maxima keep
 // both the local and cross-segment normalisation numerically stable.
 void attend(sycl::queue& q, const float* query, const sycl::half* keys, const sycl::half* values,
-            const int32_t* selected, int count, float* partials, float* result) {
-  const int segments = (count + kSegment - 1) / kSegment;
+            const int32_t* selected, int pos, int rows, float* partials, float* result) {
+  const int segments = selected ? kTop/kSegment : pos/kSegment+1;
   q.submit([&](sycl::handler& h) {
     sycl::local_accessor<float> scores(kSegment, h);
     sycl::local_accessor<int32_t> positions(kSegment, h);
-    h.parallel_for(sycl::nd_range<1>(kHeads * segments * kWG, kWG),
+    h.parallel_for(sycl::nd_range<1>(rows * kHeads * segments * kWG, kWG),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
       const int g = it.get_group_linear_id();
       const int head = g / segments, start = (g % segments) * kSegment;
+      const int row=head/kHeads;
+      const int count=selected?kTop:pos+row+1;
       const int n = sycl::min(count - start, kSegment);
       const int i = it.get_local_linear_id();
       const auto group = it.get_group();
       const auto sg = it.get_sub_group();
       const int lane = sg.get_local_linear_id();
       for (int r = sg.get_group_linear_id(); r < n; r += kWG / kSG) {
-        const int p = selected ? selected[start + r] : start + r;
+        const int p = selected ? selected[row*(kTop+1)+start+r] : start + r;
         float dot = 0;
         for (int j = lane; j < kDim; j += kSG) dot += query[head * kDim + j] * float(keys[p * kDim + j]);
         dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
@@ -132,7 +139,7 @@ void attend(sycl::queue& q, const float* query, const sycl::half* keys, const sy
     });
   });
   if (segments == 1) return;
-  q.parallel_for(sycl::range<1>(kHeads * kDim), [=](sycl::id<1> id) {
+  q.parallel_for(sycl::range<1>(rows * kHeads * kDim), [=](sycl::id<1> id) {
     const int i = id[0];
     const float* p = partials + (i / kDim) * segments * kPartial;
     float maximum = p[kDim];
@@ -160,13 +167,13 @@ Attention::Attention(Layer& l) : owner_(&l) {
   key_ = l.alloc<float>(kRows * kDim);
   value_ = l.alloc<float>(kRows * kDim);
   result_ = l.alloc<float>(kRows * kHeads * kDim);
-  partials_ = l.alloc<float>(kHeads * (kTop / kSegment) * kPartial);
+  partials_ = l.alloc<float>(kRows * kHeads * (kTop / kSegment) * kPartial);
   index_key_ = l.alloc<float>(kRows * kIndexDim);
   normal_ = l.alloc<float>(kRows * kChannels);
   index_query_ = l.alloc<float>(kRows * kIndexHeads * kIndexDim);
   head_weights_ = l.alloc<float>(kRows * kIndexHeads);
-  ranks_ = l.alloc<uint32_t>(l.ctx);
-  selected_ = l.alloc<int32_t>(kTop + 1);
+  ranks_ = l.alloc<uint32_t>(kRows*l.ctx);
+  selected_ = l.alloc<int32_t>(kRows*(kTop + 1));
 }
 
 void Attention::reset(Layer& l) {
@@ -198,16 +205,21 @@ void Attention::step(Layer& l, const float* x, float* out, int pos, int rows) {
     l.mv("indexer.attn_q_b.weight", normal_, index_query_, rows);
     l.mv("indexer.proj.weight", x, head_weights_, rows);
   }
-  // Every row sees only its own causal prefix. Reuse the rank and reduction
-  // scratch sequentially on the layer's in-order queue.
-  for(int r=0;r<rows;++r) {
-    const int count=pos+r+1;
-    if (count > kTop) {
-      index_scores(l.q, index_query_+r*kIndexHeads*kIndexDim, index_keys_, head_weights_+r*kIndexHeads, ranks_, count);
-      select_tokens(l.q, ranks_, selected_, count);
+  // Batch queries with the same number of causal reduction segments.
+  // At most one boundary can fall within a 32-row batch. Rows beyond
+  // kTop use a separate, chronological selection list for each query.
+  for(int r=0;r<rows;){
+    const int start=pos+r;
+    const bool sparse=start>=kTop;
+    const int n=sparse?rows-r:std::min(rows-r,kSegment-start%kSegment);
+    if(sparse){
+      index_scores(l.q,index_query_+r*kIndexHeads*kIndexDim,index_keys_,head_weights_+r*kIndexHeads,
+                   ranks_,start,n,l.ctx);
+      select_tokens(l.q,ranks_,selected_,start,n,l.ctx);
     }
-    attend(l.q, query_+r*kHeads*kDim, keys_, values_, count > kTop ? selected_ : nullptr,
-           std::min(count,kTop), partials_, result_+r*kHeads*kDim);
+    attend(l.q,query_+r*kHeads*kDim,keys_,values_,sparse?selected_:nullptr,
+           start,n,partials_,result_+r*kHeads*kDim);
+    r+=n;
   }
   l.mv("attn_output.weight", result_, out, rows);
   next_+=rows;

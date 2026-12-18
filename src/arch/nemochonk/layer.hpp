@@ -14,8 +14,8 @@ struct Tensor {
   void *data{};
   size_t bytes{};
   int k{}, n{}, experts{};
-  bool bf16{}; // source dtype
-  float* row_scale{}; // non-null for opt-in INT8 projection storage
+  bool bf16{};        // source dtype
+  float *row_scale{}; // non-null for opt-in INT8 projection storage
 };
 
 // Owns all per-layer USM including state. Input and output buffers are device
@@ -23,28 +23,31 @@ struct Tensor {
 struct Layer {
   sycl::queue &q;
   int id, ctx;
-  std::vector<void*> owned;
-  sycl::ext::oneapi::bfloat16* converted = nullptr;
-  std::unordered_map<std::string,Tensor> tensors;
+  std::vector<void *> owned;
+  sycl::ext::oneapi::bfloat16 *converted = nullptr;
+  std::unordered_map<std::string, Tensor> tensors;
   Layer(sycl::queue &queue, int index, int context) : q(queue), id(index), ctx(context) {}
-  Layer(const Layer&) = delete;
-  Layer& operator=(const Layer&) = delete;
+  Layer(const Layer &) = delete;
+  Layer &operator=(const Layer &) = delete;
   ~Layer() {
     q.wait();
-    for (auto p : owned) sycl::free(p,q);
+    for (auto p : owned)
+      sycl::free(p, q);
   }
-  template<class T> T* alloc(size_t count) {
-    auto p = sycl::aligned_alloc_device<T>(128,count,q);
-    if (!p) throw std::bad_alloc();
+  template <class T> T *alloc(size_t count) {
+    auto p = sycl::aligned_alloc_device<T>(128, count, q);
+    if (!p)
+      throw std::bad_alloc();
     owned.push_back(p);
     return p;
   }
-  const float* param(const std::string& key) const {
+  const float *param(const std::string &key) const {
     const auto &t = tensors.at(key);
-    if (t.bf16 || t.experts != 1) throw std::logic_error("expected fp32 vector: "+key);
-    return static_cast<const float*>(t.data);
+    if (t.bf16 || t.experts != 1)
+      throw std::logic_error("expected fp32 vector: " + key);
+    return static_cast<const float *>(t.data);
   }
-  void mv(const std::string& key, const float* input, float* output,int rows=1);
-  void rms(const float* x,const float* scale,float* out,int n,float eps,int rows=1);
+  void mv(const std::string &key, const float *input, float *output, int rows = 1);
+  void rms(const float *x, const float *scale, float *out, int n, float eps, int rows = 1);
 };
-}
+} // namespace xenithium::nemochonk

@@ -13,7 +13,8 @@
 using namespace xenithium;
 
 static void check(bool condition, const char *what) {
-  if (!condition) throw std::runtime_error(what);
+  if (!condition)
+    throw std::runtime_error(what);
 }
 
 // Five token rows per expert exercise a full bin and a singleton tail.
@@ -22,38 +23,45 @@ static void check(bool condition, const char *what) {
 static void check_cpu_routes() {
   constexpr int rows = 5, routes = 10, k = 768;
   std::vector<uint8_t> weights(routes * 4096 * 408);
-  for(size_t off=0;off<weights.size();off+=17){
-    weights[off]=119+off%4;
-    for(int j=1;j<17;++j)weights[off+j]=uint8_t((off>>9)+off*37+j*11);
+  for (size_t off = 0; off < weights.size(); off += 17) {
+    weights[off] = 119 + off % 4;
+    for (int j = 1; j < 17; ++j)
+      weights[off + j] = uint8_t((off >> 9) + off * 37 + j * 11);
   }
-  std::vector<float> x(rows*k), single(rows*k), grouped(rows*k), mass(rows*routes);
-  std::vector<int> ids(rows*routes);
-  for(int i=0;i<rows*k;++i)x[i]=float(i%23-11)/64;
-  for(int i=0;i<rows*routes;++i){
-    ids[i]=(i+i/routes)%routes;
-    mass[i]=float(1+i%routes)/64;
+  std::vector<float> x(rows * k), single(rows * k), grouped(rows * k), mass(rows * routes);
+  std::vector<int> ids(rows * routes);
+  for (int i = 0; i < rows * k; ++i)
+    x[i] = float(i % 23 - 11) / 64;
+  for (int i = 0; i < rows * routes; ++i) {
+    ids[i] = (i + i / routes) % routes;
+    mass[i] = float(1 + i % routes) / 64;
   }
-  for(int r=0;r<rows;++r)
-    nemochonk::host_moe(weights.data(),weights.data(),x.data()+r*k,ids.data()+r*routes,mass.data()+r*routes,single.data()+r*k);
-  check(std::any_of(single.begin(),single.end(),[](float v){return v!=0 && std::isfinite(v);}),"empty CPU result");
-  for(int n=2;n<=rows;++n){
-    nemochonk::host_moe(weights.data(),weights.data(),x.data(),ids.data(),mass.data(),grouped.data(),n);
-    check(std::equal(single.begin(),single.begin()+n*k,grouped.begin()),"grouped CPU routes differ from one row");
+  for (int r = 0; r < rows; ++r)
+    nemochonk::host_moe(weights.data(), weights.data(), x.data() + r * k, ids.data() + r * routes,
+                        mass.data() + r * routes, single.data() + r * k);
+  check(std::any_of(single.begin(), single.end(), [](float v) { return v != 0 && std::isfinite(v); }),
+        "empty CPU result");
+  for (int n = 2; n <= rows; ++n) {
+    nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), grouped.data(), n);
+    check(std::equal(single.begin(), single.begin() + n * k, grouped.begin()),
+          "grouped CPU routes differ from one row");
   }
-  ids[0]=-1;
-  bool rejected=false;
+  ids[0] = -1;
+  bool rejected = false;
   try {
-    nemochonk::host_moe(weights.data(),weights.data(),x.data(),ids.data(),mass.data(),grouped.data(),rows);
-  } catch(const std::runtime_error&){rejected=true;}
-  check(rejected,"invalid expert accepted");
+    nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), grouped.data(), rows);
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  check(rejected, "invalid expert accepted");
 }
 
 int main() try {
   check_cpu_routes();
   const auto &entries = model::arch_registry();
-  check(std::count_if(entries.begin(), entries.end(), [](const auto &a) {
-          return a.id == "nemochonk" && a.model_type == "nemochonk";
-        }) == 1, "missing or duplicate architecture");
+  check(std::count_if(entries.begin(), entries.end(),
+                      [](const auto &a) { return a.id == "nemochonk" && a.model_type == "nemochonk"; }) == 1,
+        "missing or duplicate architecture");
   auto f = text::open_chat_format("nemochonk");
   check(f && f->native_spans() && f->default_reasoning_effort() == "high", "chat defaults");
   json::Value messages, tools;
@@ -71,7 +79,8 @@ int main() try {
   for (size_t n = 1; n <= answer.size(); ++n) {
     auto parser = f->parser(false, &tools);
     std::vector<text::Delta> out;
-    for (size_t i = 0; i < answer.size(); i += n) parser->feed(answer.substr(i, n), out);
+    for (size_t i = 0; i < answer.size(); i += n)
+      parser->feed(answer.substr(i, n), out);
     parser->finish(out);
     parser->finish(out);
     check(parser->tool_calls() == 1 && out.size() == 3, "delta count");

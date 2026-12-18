@@ -16,6 +16,7 @@
 #include <future>
 #include <optional>
 #include <numeric>
+#include <limits>
 #include <chrono>
 #include <cstdlib>
 #include <bit>
@@ -29,52 +30,57 @@
 
 namespace xenithium::nemochonk {
 namespace {
-constexpr int dim=3072, vocab_size=262144, latent=768, width=4096, routes=10;
-constexpr float epsilon=1e-5f;
-constexpr size_t file_bytes=58024733888ull;
-constexpr char index_sha[]="5f84c829db94fa7f4cdf5acfd676e3fbbaffc64f641e28b152df76d65de4479a";
-void ensure(bool ok, const std::string &s){ if(!ok) throw std::runtime_error("NemoChonk: "+s); }
-bool enabled(const char* key){
-  const auto* value=std::getenv(key);
-  return value && std::string_view(value)=="1";
+constexpr int dim = 3072, vocab_size = 262144, latent = 768, width = 4096, routes = 10;
+constexpr float epsilon = 1e-5f;
+constexpr size_t file_bytes = 58024733888ull;
+constexpr char index_sha[] = "5f84c829db94fa7f4cdf5acfd676e3fbbaffc64f641e28b152df76d65de4479a";
+void ensure(bool ok, const std::string &s) {
+  if (!ok)
+    throw std::runtime_error("NemoChonk: " + s);
+}
+bool enabled(const char *key) {
+  const auto *value = std::getenv(key);
+  return value && std::string_view(value) == "1";
 }
 struct Mapping {
   const uint8_t *data;
-  explicit Mapping(const std::string& path) {
-    ensure(std::filesystem::file_size(path)==file_bytes,"unexpected GGUF length");
-    const int fd=open(path.c_str(),O_RDONLY|O_CLOEXEC);
-    ensure(fd>=0,"open "+path);
-    void* p=mmap(nullptr,file_bytes,PROT_READ,MAP_PRIVATE,fd,0);
+  explicit Mapping(const std::string &path) {
+    ensure(std::filesystem::file_size(path) == file_bytes, "unexpected GGUF length");
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    ensure(fd >= 0, "open " + path);
+    void *p = mmap(nullptr, file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    ensure(p!=MAP_FAILED,"mmap failed");
-    data=static_cast<const uint8_t*>(p);
-    ensure(!memcmp(data,"GGUF",4),"invalid GGUF");
+    ensure(p != MAP_FAILED, "mmap failed");
+    data = static_cast<const uint8_t *>(p);
+    ensure(!memcmp(data, "GGUF", 4), "invalid GGUF");
   }
-  ~Mapping(){munmap(const_cast<uint8_t*>(data),file_bytes);}
+  ~Mapping() { munmap(const_cast<uint8_t *>(data), file_bytes); }
 };
 struct Spec {
-  std::string key,type,sha;
-  int k,n,e;
-  size_t offset,bytes;
+  std::string key, type, sha;
+  int k, n, e;
+  size_t offset, bytes;
 };
-using Index=std::array<std::vector<Spec>,41>;
-Index read_index(const std::string& dir) {
-  std::ifstream f(dir+"/tensors.tsv",std::ios::binary);
-  std::string text((std::istreambuf_iterator<char>(f)),{});
-  unsigned char md[32]; unsigned int size=0;
-  ensure(EVP_Digest(text.data(),text.size(),md,&size,EVP_sha256(),nullptr)==1 && size==32,"index digest");
+using Index = std::array<std::vector<Spec>, 41>;
+Index read_index(const std::string &dir) {
+  std::ifstream f(dir + "/tensors.tsv", std::ios::binary);
+  std::string text((std::istreambuf_iterator<char>(f)), {});
+  unsigned char md[32];
+  unsigned int size = 0;
+  ensure(EVP_Digest(text.data(), text.size(), md, &size, EVP_sha256(), nullptr) == 1 && size == 32, "index digest");
   char actual[65];
-  for(int i=0;i<32;i++)std::sprintf(actual+2*i,"%02x",md[i]);
-  ensure(std::string(actual)==index_sha,"unsupported or damaged weight index");
+  for (int i = 0; i < 32; i++)
+    std::sprintf(actual + 2 * i, "%02x", md[i]);
+  ensure(std::string(actual) == index_sha, "unsupported or damaged weight index");
   std::istringstream input(text);
   Index idx;
   Spec s;
-  while(input>>s.key>>s.type>>s.k>>s.n>>s.e>>s.offset>>s.bytes>>s.sha) {
-    int layer=40;
-    if(s.key.starts_with("blk.")){
-      auto end=s.key.find('.',4);
-      layer=std::stoi(s.key.substr(4,end-4));
-      s.key.erase(0,end+1);
+  while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha) {
+    int layer = 40;
+    if (s.key.starts_with("blk.")) {
+      auto end = s.key.find('.', 4);
+      layer = std::stoi(s.key.substr(4, end - 4));
+      s.key.erase(0, end + 1);
     }
     idx.at(layer).push_back(s);
   }
@@ -82,91 +88,109 @@ Index read_index(const std::string& dir) {
 }
 // DPAS expects VNNI tiles. Stream the 1.5 GiB output projection by row slices
 // into the final packed allocation rather than retaining a second full head.
-void load_tensor(Layer& l,const Spec& s,const uint8_t* base) {
-  Tensor t{nullptr,s.bytes,s.k,s.n,s.e,s.type=="BF16"};
-  if(s.e>1||s.key=="token_embd.weight"){
-    t.data=const_cast<uint8_t*>(base+s.offset);
-  }else if(t.bf16 && s.n%16==0){
+void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
+  Tensor t{nullptr, s.bytes, s.k, s.n, s.e, s.type == "BF16"};
+  if (s.e > 1 || s.key == "token_embd.weight") {
+    t.data = const_cast<uint8_t *>(base + s.offset);
+  } else if (t.bf16 && s.n % 16 == 0) {
     // Experimental W8A16. Quantise only aligned BF16 projections. FP32
     // router parameters, indexer, embeddings, shared and routed experts
     // stay in the original representations. Limit host staging by tile.
-    const bool w8=enabled("XEN_NEMO_INT8") && !s.key.starts_with("indexer.") &&
-                  s.key.find("_shexp")==std::string::npos;
-    if(w8)t.row_scale=l.alloc<float>(s.n);
-    auto dst=l.alloc<uint8_t>(w8?s.bytes/2:s.bytes);
-    t.data=dst;
-    const uint16_t* src=reinterpret_cast<const uint16_t*>(base+s.offset);
-    constexpr int limit=4096;
-    const size_t elems=size_t(std::min(limit,s.n))*s.k;
-    std::vector<uint16_t> tile(w8?0:elems);
-    std::vector<int8_t> codes(w8?elems:0), packed(codes.size());
-    std::vector<float> scales(w8?limit:0);
-    for(int i=0;i<s.n;i+=limit){
-      int m=std::min(limit,s.n-i);
-      const auto* part=src+size_t(i)*s.k;
-      if(w8){
-        kernels::quantize_i8_rows(part,m,s.k,codes.data(),scales.data());
-        kernels::pack_dense_i8(codes.data(),m,s.k,packed.data());
-        l.q.memcpy(t.row_scale+i,scales.data(),m*sizeof(float));
-      }else kernels::pack_dense_bf16(part,m,s.k,tile.data());
+    const bool w8 =
+        enabled("XEN_NEMO_INT8") && !s.key.starts_with("indexer.") && s.key.find("_shexp") == std::string::npos;
+    if (w8)
+      t.row_scale = l.alloc<float>(s.n);
+    auto dst = l.alloc<uint8_t>(w8 ? s.bytes / 2 : s.bytes);
+    t.data = dst;
+    const uint16_t *src = reinterpret_cast<const uint16_t *>(base + s.offset);
+    constexpr int limit = 4096;
+    const size_t elems = size_t(std::min(limit, s.n)) * s.k;
+    std::vector<uint16_t> tile(w8 ? 0 : elems);
+    std::vector<int8_t> codes(w8 ? elems : 0), packed(codes.size());
+    std::vector<float> scales(w8 ? limit : 0);
+    for (int i = 0; i < s.n; i += limit) {
+      int m = std::min(limit, s.n - i);
+      const auto *part = src + size_t(i) * s.k;
+      if (w8) {
+        kernels::quantize_i8_rows(part, m, s.k, codes.data(), scales.data());
+        kernels::pack_dense_i8(codes.data(), m, s.k, packed.data());
+        l.q.memcpy(t.row_scale + i, scales.data(), m * sizeof(float));
+      } else
+        kernels::pack_dense_bf16(part, m, s.k, tile.data());
       // Full 128-column groups only. Reassemble independently packed N tiles.
-      const auto* bytes=w8?reinterpret_cast<const uint8_t*>(packed.data()):reinterpret_cast<const uint8_t*>(tile.data());
-      const size_t width=w8?1:2;
-      if(m==s.n)l.q.memcpy(dst,bytes,size_t(m)*s.k*width);
-      else for(int g=0;g<s.k/128;++g)
-        l.q.memcpy(dst+size_t(g*s.n+i)*128*width,bytes+size_t(g*m)*128*width,size_t(m)*128*width);
+      const auto *bytes =
+          w8 ? reinterpret_cast<const uint8_t *>(packed.data()) : reinterpret_cast<const uint8_t *>(tile.data());
+      const size_t width = w8 ? 1 : 2;
+      if (m == s.n)
+        l.q.memcpy(dst, bytes, size_t(m) * s.k * width);
+      else
+        for (int g = 0; g < s.k / 128; ++g)
+          l.q.memcpy(dst + size_t(g * s.n + i) * 128 * width, bytes + size_t(g * m) * 128 * width,
+                     size_t(m) * 128 * width);
       l.q.wait_and_throw();
     }
-  }else{
-    t.data=l.alloc<uint8_t>(s.bytes);
-    l.q.memcpy(t.data,base+s.offset,s.bytes);
+  } else {
+    t.data = l.alloc<uint8_t>(s.bytes);
+    l.q.memcpy(t.data, base + s.offset, s.bytes);
   }
-  l.tensors.emplace(s.key,t);
+  l.tensors.emplace(s.key, t);
 }
 
-void read_streams(Layer& l,const float* s,const char* read,const char* norm,float* x,int rows=1){
-  auto w=l.param(read);
-  l.q.parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> idx){
-    int i=idx[0]; x[i]=s[3*i]*w[0]+s[3*i+1]*w[1]+s[3*i+2]*w[2];
+void read_streams(Layer &l, const float *s, const char *read, const char *norm, float *x, int rows = 1) {
+  auto w = l.param(read);
+  l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> idx) {
+    int i = idx[0];
+    x[i] = s[3 * i] * w[0] + s[3 * i + 1] * w[1] + s[3 * i + 2] * w[2];
   });
-  l.rms(x,l.param(norm),x,dim,epsilon,rows);
+  l.rms(x, l.param(norm), x, dim, epsilon, rows);
 }
-void write_streams(Layer& l,float* s,const char* mix,const char* write,const float* x,int rows){
-  auto m=l.param(mix),w=l.param(write);
-  l.q.parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> idx){
-    int i=idx[0];
-    float a=s[i*3],b=s[i*3+1],c=s[i*3+2];
-    for(int j=0;j<3;++j)s[i*3+j]=m[3*j]*a+m[3*j+1]*b+m[3*j+2]*c+w[j]*x[i];
+void write_streams(Layer &l, float *s, const char *mix, const char *write, const float *x, int rows) {
+  auto m = l.param(mix), w = l.param(write);
+  l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> idx) {
+    int i = idx[0];
+    float a = s[i * 3], b = s[i * 3 + 1], c = s[i * 3 + 2];
+    for (int j = 0; j < 3; ++j)
+      s[i * 3 + j] = m[3 * j] * a + m[3 * j + 1] * b + m[3 * j + 2] * c + w[j] * x[i];
   });
 }
 // Bias adjusts selection only. Unbiased sigmoid scores receive normalized mass.
-void route(Layer& l,const float* all_logits,int* all_ids,float* all_weights,int rows) {
-  auto bias=l.param("exp_probs_b.bias");
-  l.q.submit([&](sycl::handler& h){
-    sycl::local_accessor<float,1> scores(512,h);
-    h.parallel_for(sycl::nd_range<1>(rows*256,256),[=](sycl::nd_item<1> it){
-      int j=it.get_local_id(0);
-      const auto row=it.get_group(0);
-      const auto* logits=all_logits+row*512;
-      auto* ids=all_ids+row*routes;
-      auto* weights=all_weights+row*routes;
-      float pa=1/(1+sycl::exp(-logits[j])),pb=1/(1+sycl::exp(-logits[j+256]));
-      scores[j]=pa+bias[j];scores[j+256]=pb+bias[j+256];
-      auto group=it.get_group();
-      for(int r=0;r<routes;r++){
+void route(Layer &l, const float *all_logits, int *all_ids, float *all_weights, int rows) {
+  auto bias = l.param("exp_probs_b.bias");
+  l.q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> scores(512, h);
+    h.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> it) {
+      int j = it.get_local_id(0);
+      const auto row = it.get_group(0);
+      const auto *logits = all_logits + row * 512;
+      auto *ids = all_ids + row * routes;
+      auto *weights = all_weights + row * routes;
+      float pa = 1 / (1 + sycl::exp(-logits[j])), pb = 1 / (1 + sycl::exp(-logits[j + 256]));
+      scores[j] = pa + bias[j];
+      scores[j + 256] = pb + bias[j + 256];
+      auto group = it.get_group();
+      for (int r = 0; r < routes; r++) {
         sycl::group_barrier(group);
-        float val=sycl::fmax(scores[j],scores[j+256]);
-        float mx=sycl::reduce_over_group(group,val,sycl::maximum<float>());
-        int best=sycl::reduce_over_group(group,scores[j]==mx?j:(scores[j+256]==mx?j+256:512),sycl::minimum<int>());
-        if(best<512 && j==best%256){
-          ids[r]=best;weights[r]=best<256?pa:pb;scores[best]=-INFINITY;
+        float val = sycl::fmax(scores[j], scores[j + 256]);
+        float mx = sycl::reduce_over_group(group, val, sycl::maximum<float>());
+        int best = sycl::reduce_over_group(group, scores[j] == mx ? j : (scores[j + 256] == mx ? j + 256 : 512),
+                                           sycl::minimum<int>());
+        if (best == 512 && j == 0) {
+          ids[r] = -1;
+          weights[r] = std::numeric_limits<float>::quiet_NaN();
+        }
+        if (best < 512 && j == best % 256) {
+          ids[r] = best;
+          weights[r] = best < 256 ? pa : pb;
+          scores[best] = -INFINITY;
         }
       }
       sycl::group_barrier(group);
-      if(j==0){
-        float sum=0;
-        for(int r=0;r<routes;r++)sum+=weights[r];
-        for(int r=0;r<routes;r++)weights[r]=weights[r]/sycl::fmax(sum,6.103515625e-5f)*3.16f;
+      if (j == 0) {
+        float sum = 0;
+        for (int r = 0; r < routes; r++)
+          sum += weights[r];
+        for (int r = 0; r < routes; r++)
+          weights[r] = weights[r] / sycl::fmax(sum, 6.103515625e-5f) * 3.16f;
       }
     });
   });
@@ -174,26 +198,28 @@ void route(Layer& l,const float* all_logits,int* all_ids,float* all_weights,int 
 // The two stages may overlap. Count host work per stage and phase without
 // injecting queue barriers or timing each GPU launch. No token IDs are logged.
 struct Phase {
-  using Clock=std::chrono::steady_clock;
-  int64_t rows=0;
-  double elapsed=0, host=0, readback=0;
-  std::array<std::array<int,512>,20> counts{};
-  static double seconds(Clock::time_point start) {
-    return std::chrono::duration<double>(Clock::now()-start).count();
-  }
-  void report(int card,const char* name) const {
-    if(!rows)return;
-    std::fprintf(stderr,"NemoChonk profile %s card=%d rows=%lld stage_ms=%.3f host_ms=%.3f readback_ms=%.3f\n",
-                 name,card,static_cast<long long>(rows),1000*elapsed,1000*host,1000*readback);
-    for(int i=0;i<20;++i) {
-      auto tally=counts[i];
-      if(!*std::max_element(tally.begin(),tally.end()))continue;
-      std::array<int,512> order;
-      std::iota(order.begin(),order.end(),0);
-      std::stable_sort(order.begin(),order.end(),[&](int a,int b){return tally[a]>tally[b];});
-      std::fprintf(stderr,"NemoChonk routes %s layer=%d",name,card*20+i);
-      for(int id:order)if(tally[id])std::fprintf(stderr," %d=%d",id,tally[id]);
-      std::fprintf(stderr,"\n");
+  using Clock = std::chrono::steady_clock;
+  int64_t rows = 0;
+  double elapsed = 0, host = 0, readback = 0;
+  std::array<std::array<int, 512>, 20> counts{};
+  static double seconds(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
+  void report(int card, const char *name) const {
+    if (!rows)
+      return;
+    std::fprintf(stderr, "NemoChonk profile %s card=%d rows=%lld stage_ms=%.3f host_ms=%.3f readback_ms=%.3f\n", name,
+                 card, static_cast<long long>(rows), 1000 * elapsed, 1000 * host, 1000 * readback);
+    for (int i = 0; i < 20; ++i) {
+      auto tally = counts[i];
+      if (!*std::max_element(tally.begin(), tally.end()))
+        continue;
+      std::array<int, 512> order;
+      std::iota(order.begin(), order.end(), 0);
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return tally[a] > tally[b]; });
+      std::fprintf(stderr, "NemoChonk routes %s layer=%d", name, card * 20 + i);
+      for (int id : order)
+        if (tally[id])
+          std::fprintf(stderr, " %d=%d", id, tally[id]);
+      std::fprintf(stderr, "\n");
     }
   }
 };
@@ -202,291 +228,372 @@ struct Block {
   std::unique_ptr<Gdp> gdp;
   std::unique_ptr<Attention> att;
   std::unique_ptr<Experts> experts;
-  float *x,*y,*skip,*hidden,*z,*logits,*weights,*reduced,*routed;
+  float *x, *y, *skip, *hidden, *z, *logits, *weights, *reduced, *routed;
   int *ids;
-  std::vector<float> h_in,h_out;
+  std::vector<float> h_in, h_out;
   std::vector<int> h_ids;
   std::vector<float> h_weights;
-  bool moe=false,ff=false;
-  Block(sycl::queue& q,int i,int ctx,const std::string& dir,const uint8_t* base,const std::vector<Spec>& tensors):l(q,i,ctx) {
-    std::string up,down;
-    for(const auto& s:tensors){
-      load_tensor(l,s,base);
-      if(s.key=="ffn_up_exps.weight")up=s.sha;
-      if(s.key=="ffn_down_exps.weight")down=s.sha;
+  bool moe = false, ff = false;
+  Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors)
+      : l(q, i, ctx) {
+    std::string up, down;
+    for (const auto &s : tensors) {
+      load_tensor(l, s, base);
+      if (s.key == "ffn_up_exps.weight")
+        up = s.sha;
+      if (s.key == "ffn_down_exps.weight")
+        down = s.sha;
     }
     q.wait_and_throw();
-    if(l.tensors.contains("ssm_a.weight"))gdp=std::make_unique<Gdp>(l);
-    else att=std::make_unique<Attention>(l);
-    x=l.alloc<float>(kRows*dim);y=l.alloc<float>(kRows*dim);
-    ff=l.tensors.contains("ffn_norm.weight");
-    moe=!up.empty();
-    if(ff)hidden=l.alloc<float>(kRows*(moe?width:12288));
-    if(!moe)return;
-    skip=l.alloc<float>(kRows*dim);
-    logits=l.alloc<float>(kRows*512);ids=l.alloc<int>(kRows*routes);weights=l.alloc<float>(kRows*routes);
-    z=l.alloc<float>(kRows*latent);reduced=l.alloc<float>(kRows*latent);routed=l.alloc<float>(kRows*dim);
-    if(up=="-"){
-      h_in.resize(kRows*latent);h_out.resize(kRows*latent);
-      h_ids.resize(kRows*routes);h_weights.resize(kRows*routes);
-    }else{
-      std::string prefix=dir+"/int4/blk."+std::to_string(i)+".ffn_";
-      experts=std::make_unique<Experts>(q,prefix+"up_exps.weight.i4",prefix+"down_exps.weight.i4",up,down);
+    if (l.tensors.contains("ssm_a.weight"))
+      gdp = std::make_unique<Gdp>(l);
+    else
+      att = std::make_unique<Attention>(l);
+    x = l.alloc<float>(kRows * dim);
+    y = l.alloc<float>(kRows * dim);
+    ff = l.tensors.contains("ffn_norm.weight");
+    moe = !up.empty();
+    if (ff)
+      hidden = l.alloc<float>(kRows * (moe ? width : 12288));
+    if (!moe)
+      return;
+    skip = l.alloc<float>(kRows * dim);
+    logits = l.alloc<float>(kRows * 512);
+    ids = l.alloc<int>(kRows * routes);
+    weights = l.alloc<float>(kRows * routes);
+    z = l.alloc<float>(kRows * latent);
+    reduced = l.alloc<float>(kRows * latent);
+    routed = l.alloc<float>(kRows * dim);
+    if (up == "-") {
+      h_in.resize(kRows * latent);
+      h_out.resize(kRows * latent);
+      h_ids.resize(kRows * routes);
+      h_weights.resize(kRows * routes);
+    } else {
+      std::string prefix = dir + "/int4/blk." + std::to_string(i) + ".ffn_";
+      experts = std::make_unique<Experts>(q, prefix + "up_exps.weight.i4", prefix + "down_exps.weight.i4", up, down);
     }
   }
-  void reset(){if(gdp)gdp->reset(l);else att->reset(l);}
-  void forward(float* streams,int pos,int rows,Phase* profile){
+  ~Block() {
+    // Host vectors must outlive queued readbacks, also on exceptions.
+    if (!h_in.empty())
+      l.q.wait();
+  }
+  void reset() {
+    if (gdp)
+      gdp->reset(l);
+    else
+      att->reset(l);
+  }
+  void forward(float *streams, int pos, int rows, Phase *profile) {
     // The routed branch consumes the incoming residual, independent of
     // attention. Start its host readback before scheduling attention, then
     // wait only on that event after submitting the shared projections.
-    auto router=[&]{
-      l.mv("ffn_gate_inp.weight",skip,logits,rows);
-      route(l,logits,ids,weights,rows);
-      l.mv("ffn_latent_down.weight",skip,z,rows);
+    auto router = [&] {
+      l.mv("ffn_gate_inp.weight", skip, logits, rows);
+      route(l, logits, ids, weights, rows);
+      l.mv("ffn_latent_down.weight", skip, z, rows);
     };
     std::optional<sycl::event> ready;
-    if(moe){
-      read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip,rows);
-      if(!experts){
+    if (moe) {
+      read_streams(l, streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", skip, rows);
+      if (!experts) {
         router();
-        l.q.memcpy(h_in.data(),z,rows*latent*sizeof(float));
-        l.q.memcpy(h_ids.data(),ids,rows*routes*sizeof(int));
-        ready=l.q.memcpy(h_weights.data(),weights,rows*routes*sizeof(float));
+        l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
+        l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
+        ready = l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
       }
     }
-    read_streams(l,streams,"hc_attn_read.weight","attn_norm.weight",x,rows);
-    if(gdp)gdp->step(l,x,y,pos,rows);else att->step(l,x,y,pos,rows);
-    write_streams(l,streams,"hc_attn_mix.weight","hc_attn_write.weight",y,rows);
-    if(!ff)return;
-    read_streams(l,streams,"hc_ffn_read.weight","ffn_norm.weight",x,rows);
-    if(experts){
+    read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
+    if (gdp)
+      gdp->step(l, x, y, pos, rows);
+    else
+      att->step(l, x, y, pos, rows);
+    write_streams(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows);
+    if (!ff)
+      return;
+    read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, rows);
+    if (experts) {
       router();
-      experts->step(z,ids,weights,reduced,rows);
+      experts->step(z, ids, weights, reduced, rows);
     }
-    l.mv(moe?"ffn_up_shexp.weight":"ffn_up.weight",x,hidden,rows);
-    auto h=hidden;
-    l.q.parallel_for(sycl::range<1>(rows*(moe?width:12288)),[=](sycl::id<1> j){
-      float u=16.f*sycl::tanh(sycl::fmax(0.f,h[j])*(1.f/16.f));
-      h[j]=u*u;
+    l.mv(moe ? "ffn_up_shexp.weight" : "ffn_up.weight", x, hidden, rows);
+    auto h = hidden;
+    l.q.parallel_for(sycl::range<1>(rows * (moe ? width : 12288)), [=](sycl::id<1> j) {
+      float u = 16.f * sycl::tanh(sycl::fmax(0.f, h[j]) * (1.f / 16.f));
+      h[j] = u * u;
     });
-    l.mv(moe?"ffn_down_shexp.weight":"ffn_down.weight",hidden,y,rows);
-    if(moe) {
-      if(!experts){
-        const auto wait_start=profile?Phase::Clock::now():Phase::Clock::time_point{};
+    l.mv(moe ? "ffn_down_shexp.weight" : "ffn_down.weight", hidden, y, rows);
+    if (moe) {
+      if (!experts) {
+        const auto wait_start = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
         ready->wait_and_throw();
-        if(profile) profile->readback+=Phase::seconds(wait_start);
-        auto host=[&](const char* name){return static_cast<const uint8_t*>(l.tensors.at(name).data);};
-        const auto before=profile?Phase::Clock::now():Phase::Clock::time_point{};
-        host_moe(host("ffn_up_exps.weight"),host("ffn_down_exps.weight"),h_in.data(),h_ids.data(),h_weights.data(),h_out.data(),rows);
-        if(profile) {
-          profile->host+=Phase::seconds(before);
-          for(int j=0;j<rows*routes;++j) ++profile->counts[l.id%20][h_ids[j]];
+        if (profile)
+          profile->readback += Phase::seconds(wait_start);
+        auto host = [&](const char *name) { return static_cast<const uint8_t *>(l.tensors.at(name).data); };
+        const auto before = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
+        host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
+                 h_out.data(), rows);
+        if (profile) {
+          profile->host += Phase::seconds(before);
+          for (int j = 0; j < rows * routes; ++j)
+            ++profile->counts[l.id % 20][h_ids[j]];
         }
-        l.q.memcpy(reduced,h_out.data(),rows*latent*sizeof(float));
+        l.q.memcpy(reduced, h_out.data(), rows * latent * sizeof(float));
       }
-      l.rms(reduced,l.param("ffn_routed_norm.weight"),reduced,latent,epsilon,rows);
-      l.mv("ffn_latent_up.weight",reduced,routed,rows);
-      auto a=y,b=routed;
-      l.q.parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> j){a[j]+=b[j];});
+      l.rms(reduced, l.param("ffn_routed_norm.weight"), reduced, latent, epsilon, rows);
+      l.mv("ffn_latent_up.weight", reduced, routed, rows);
+      auto a = y, b = routed;
+      l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { a[j] += b[j]; });
     }
-    write_streams(l,streams,"hc_ffn_mix.weight","hc_ffn_write.weight",y,rows);
+    write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
   }
 };
-}
+} // namespace
 namespace sx = sycl::ext::oneapi::experimental;
 struct Model::Impl {
   // A single live KV prefix. Only recurrence and convolution need copying.
   struct Snapshot {
-    int pos=0;
+    int pos = 0;
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
-  const bool profile=enabled("XEN_NEMO_PROFILE");
+  const bool profile = enabled("XEN_NEMO_PROFILE");
   Phase phases[2][2];
-  bool decoding=false;
+  bool decoding = false;
   ~Impl() {
-    if(profile)for(int c=0;c<2;++c)for(int d=0;d<2;++d)
-      phases[c][d].report(c,d?"decode":"prefill");
+    for (auto &q : queues)
+      q.wait();
+    if (profile)
+      for (int c = 0; c < 2; ++c)
+        for (int d = 0; d < 2; ++d)
+          phases[c][d].report(c, d ? "decode" : "prefill");
   }
   Mapping base;
-  int ctx,pos=0;
+  int ctx, pos = 0;
   std::vector<sycl::queue> queues;
-  std::array<std::unique_ptr<Block>,40> blocks;
+  std::array<std::unique_ptr<Block>, 40> blocks;
   std::unique_ptr<Layer> head;
-  using Graph=sx::command_graph<sx::graph_state::executable>;
-  std::array<std::unique_ptr<Graph>,40> graphs;
+  using Graph = sx::command_graph<sx::graph_state::executable>;
+  std::array<std::unique_ptr<Graph>, 40> graphs;
   bool use_graphs;
   // Decode only. Capture runs of GPU-only GDP blocks. All USM addresses
   // are fixed for the model lifetime. Attention consumes a dynamic position
   // and CPU experts synchronize with the host, so both are graph boundaries.
-  void stage(int card,int position,int rows,Phase* phase) {
-    float* x=stream[card];
-    const int end=(card+1)*20;
-    auto eligible=[&](int i){
-      const auto& b=blocks[i];
+  void stage(int card, int position, int rows, Phase *phase) {
+    float *x = stream[card];
+    const int end = (card + 1) * 20;
+    auto eligible = [&](int i) {
+      const auto &b = blocks[i];
       return b->gdp && (!b->moe || b->experts);
     };
-    auto& q=queues[card];
-    for(int i=card*20;i<end;){
-      if(!use_graphs || !decoding || rows!=1 || !eligible(i)){
-        blocks[i++]->forward(x,position,rows,phase);
+    auto &q = queues[card];
+    for (int i = card * 20; i < end;) {
+      if (!use_graphs || !decoding || rows != 1 || !eligible(i)) {
+        blocks[i++]->forward(x, position, rows, phase);
         continue;
       }
-      int j=i+1;
-      while(j<end && eligible(j))++j;
-      if(!graphs[i]){
-        sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(),q.get_device());
-        graph.begin_recording(q);
+      int j = i + 1;
+      while (j < end && eligible(j))
+        ++j;
+      if (!graphs[i]) {
         try {
-          for(int k=i;k<j;++k)blocks[k]->forward(x,position,1,phase);
-        }catch(...){
+          sx::command_graph<sx::graph_state::modifiable> graph(q.get_context(), q.get_device());
+          graph.begin_recording(q);
+          try {
+            for (int k = i; k < j; ++k)
+              blocks[k]->forward(x, position, 1, phase);
+          } catch (...) {
+            graph.end_recording();
+            throw;
+          }
           graph.end_recording();
-          throw;
+          graphs[i] = std::make_unique<Graph>(graph.finalize());
+        } catch (const sycl::exception &error) {
+          // A replay failure cannot be retried safely. Only recording and
+          // finalization have no device side effects to roll back.
+          if (q.ext_oneapi_get_state() != sx::queue_state::executing)
+            throw;
+          for (int k = i; k < j; ++k)
+            blocks[k]->gdp->cancel_recording(position);
+          use_graphs = false;
+          std::fprintf(stderr, "NemoChonk disabling command graphs: %s\n", error.what());
+          continue;
         }
-        graph.end_recording();
-        graphs[i]=std::make_unique<Graph>(graph.finalize());
-        if(profile)std::fprintf(stderr,"NemoChonk graph card=%d layers=%d..%d\n",card,i,j-1);
-      }else {
+        if (profile)
+          std::fprintf(stderr, "NemoChonk graph card=%d layers=%d..%d\n", card, i, j - 1);
+      } else {
         // Recording advanced these counters on the first call. Subsequent
         // graph submissions only execute device code.
-        for(int k=i;k<j;++k)blocks[k]->gdp->replay(position);
+        for (int k = i; k < j; ++k)
+          blocks[k]->gdp->replay(position);
       }
       q.ext_oneapi_graph(*graphs[i]);
-      i=j;
+      i = j;
     }
   }
-  float *stream[2], *final_norm,*gpu_logits;
-  sycl::ext::oneapi::bfloat16* emb;
-  using Streams = std::array<float,dim*3>;
-  static int batch_size(){
-    const char* val=std::getenv("XEN_NEMO_BATCH");
-    if(!val) return kRows;
-    char* end=nullptr;
-    const long n=std::strtol(val,&end,10);
-    ensure(!*end && n>=1 && n<=kRows,"XEN_NEMO_BATCH must be 1..32");
+  float *stream[2], *final_norm, *gpu_logits;
+  sycl::ext::oneapi::bfloat16 *emb;
+  using Streams = std::array<float, dim * 3>;
+  static int batch_size() {
+    const char *val = std::getenv("XEN_NEMO_BATCH");
+    if (!val)
+      return kRows;
+    char *end = nullptr;
+    const long n = std::strtol(val, &end, 10);
+    ensure(!*end && n >= 1 && n <= kRows, "XEN_NEMO_BATCH must be 1..32");
     return static_cast<int>(n);
   }
-  const int batch=batch_size();
-  std::array<Streams,kRows> transfer;
-  std::vector<uint16_t> embedding_rows=std::vector<uint16_t>(kRows*dim);
-  int *d_pick=nullptr;
-  bool device_pick=!enabled("XEN_NEMO_HOST_PICK");
+  const int batch = batch_size();
+  std::array<Streams, kRows> transfer;
+  std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(kRows * dim);
+  int *d_pick = nullptr;
+  bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
   const bool serial = enabled("XEN_NEMO_SERIAL");
   std::vector<float> row;
-  int best=-1, pending=-1;
-  Impl(const std::string& dir,int context,int snapshots,bool capture):base(dir+"/base.gguf"),ctx(context),use_graphs(capture),row(vocab_size){
-    ensure(ctx>=1&&ctx<=32768,"expected 1..32768 context");
-    ensure(snapshots>=0 && snapshots<=32,"invalid snapshot capacity");
+  int best = -1, pending = -1;
+  Impl(const std::string &dir, int context, int snapshots, bool capture)
+      : base(dir + "/base.gguf"), ctx(context), use_graphs(capture), row(vocab_size) {
+    ensure(ctx >= 1 && ctx <= 32768, "expected 1..32768 context");
+    ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
-    if(enabled("XEN_NEMO_INT8"))std::fprintf(stderr,"NemoChonk experimental INT8 projections and output head, BF16 activations\n");
-    Index idx=read_index(dir);
-    auto dev=sycl::device::get_devices(sycl::info::device_type::gpu);
-    ensure(dev.size()==2,"select exactly two B60s via ONEAPI_DEVICE_SELECTOR");
+    if (enabled("XEN_NEMO_INT8"))
+      std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 activations\n");
+    Index idx = read_index(dir);
+    auto dev = sycl::device::get_devices(sycl::info::device_type::gpu);
+    ensure(dev.size() == 2, "select exactly two B60s via ONEAPI_DEVICE_SELECTOR");
     queues.reserve(2);
-    for(auto& d:dev){
-      const auto name=d.get_info<sycl::info::device::name>();
-      ensure(name.find("B60")!=std::string::npos,"unsupported device "+name);
-      queues.emplace_back(d,sycl::property::queue::in_order{});
+    for (auto &d : dev) {
+      const auto name = d.get_info<sycl::info::device::name>();
+      ensure(name.find("B60") != std::string::npos, "unsupported device " + name);
+      queues.emplace_back(d, sycl::property::queue::in_order{});
     }
-    for(int i=0;i<40;i++){
-      auto& b=blocks[i];
-      b=std::make_unique<Block>(queues[i/20],i,ctx,dir,base.data,idx[i]);
-      std::fprintf(stderr,"NemoChonk layer %02d card %d %s %s\n",i,i/20,b->att?"DSA":"GDP",
-                   b->experts?"INT4":b->moe?"MXFP4-host":b->ff?"dense":"no-ffn");
+    for (int i = 0; i < 40; i++) {
+      auto &b = blocks[i];
+      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i]);
+      std::fprintf(stderr, "NemoChonk layer %02d card %d %s %s\n", i, i / 20, b->att ? "DSA" : "GDP",
+                   b->experts ? "INT4"
+                   : b->moe   ? "MXFP4-host"
+                   : b->ff    ? "dense"
+                              : "no-ffn");
     }
-    head=std::make_unique<Layer>(queues[1],40,ctx);
-    for(const auto& s:idx[40])load_tensor(*head,s,base.data);
-    stream[0]=blocks[0]->l.alloc<float>(kRows*dim*3);
-    stream[1]=head->alloc<float>(kRows*dim*3);
-    final_norm=head->alloc<float>(dim);
-    gpu_logits=head->alloc<float>(4*vocab_size);
-    emb=blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(kRows*dim);
-    d_pick=head->alloc<int>(1025);
-    std::fprintf(stderr,"NemoChonk rows=%d pick=%s\n",batch,device_pick?"device":"host");
-    for(auto& q:queues)q.wait_and_throw();
+    head = std::make_unique<Layer>(queues[1], 40, ctx);
+    for (const auto &s : idx[40])
+      load_tensor(*head, s, base.data);
+    stream[0] = blocks[0]->l.alloc<float>(kRows * dim * 3);
+    stream[1] = head->alloc<float>(kRows * dim * 3);
+    final_norm = head->alloc<float>(dim);
+    gpu_logits = head->alloc<float>(4 * vocab_size);
+    emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(kRows * dim);
+    d_pick = head->alloc<int>(1025);
+    std::fprintf(stderr, "NemoChonk rows=%d pick=%s\n", batch, device_pick ? "device" : "host");
+    for (auto &q : queues)
+      q.wait_and_throw();
   }
-  void reset(){
-    pos=0;best=pending=-1;
-    for(auto& b:blocks)b->reset();
+  void reset() {
+    pos = 0;
+    best = pending = -1;
+    for (auto &b : blocks)
+      b->reset();
   }
-  void first_card(const int32_t* tokens,int position,Streams* out,int rows){
-    auto* phase=profile?&phases[0][decoding]:nullptr;
-    const auto before=phase?Phase::Clock::now():Phase::Clock::time_point{};
-    const auto* table=static_cast<const uint16_t*>(head->tensors.at("token_embd.weight").data);
-    for(int i=0;i<rows;++i) {
-      ensure(unsigned(tokens[i])<vocab_size,"token outside vocabulary");
-      std::memcpy(embedding_rows.data()+i*dim,table+size_t(tokens[i])*dim,dim*2);
+  void first_card(const int32_t *tokens, int position, Streams *out, int rows) {
+    auto *phase = profile ? &phases[0][decoding] : nullptr;
+    const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+    const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
+    for (int i = 0; i < rows; ++i) {
+      ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
+      std::memcpy(embedding_rows.data() + i * dim, table + size_t(tokens[i]) * dim, dim * 2);
     }
-    auto* e=emb;
-    auto* first=stream[0];
-    queues[0].memcpy(e,embedding_rows.data(),rows*dim*2);
-    queues[0].parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> j){
-      int i=j[0];first[i*3]=first[i*3+1]=first[i*3+2]=float(e[i]);
+    auto *e = emb;
+    auto *first = stream[0];
+    queues[0].memcpy(e, embedding_rows.data(), rows * dim * 2);
+    queues[0].parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) {
+      int i = j[0];
+      first[i * 3] = first[i * 3 + 1] = first[i * 3 + 2] = float(e[i]);
     });
-    stage(0,position,rows,phase);
-    queues[0].memcpy(out,first,rows*sizeof(Streams)).wait_and_throw();
-    if(phase){phase->rows+=rows;phase->elapsed+=Phase::seconds(before);}
+    stage(0, position, rows, phase);
+    queues[0].memcpy(out, first, rows * sizeof(Streams)).wait_and_throw();
+    if (phase) {
+      phase->rows += rows;
+      phase->elapsed += Phase::seconds(before);
+    }
   }
-  void second_card(const Streams* in,int position,int rows){
-    auto* phase=profile?&phases[1][decoding]:nullptr;
-    const auto before=phase?Phase::Clock::now():Phase::Clock::time_point{};
-    queues[1].memcpy(stream[1],in,rows*sizeof(Streams)).wait_and_throw();
-    stage(1,position,rows,phase);
+  void second_card(const Streams *in, int position, int rows) {
+    auto *phase = profile ? &phases[1][decoding] : nullptr;
+    const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+    queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
+    stage(1, position, rows, phase);
     // Device 1 can still have queued work when submission ends.
-    if(phase){phase->rows+=rows;phase->elapsed+=Phase::seconds(before);}
+    if (phase) {
+      phase->rows += rows;
+      phase->elapsed += Phase::seconds(before);
+    }
   }
-  void predict(int last){
-    read_streams(*head,stream[1]+last*3*dim,"hc_head_read.weight","output_norm.weight",final_norm);
-    head->mv("output.weight",final_norm,gpu_logits);
-    if(device_pick){
+  void predict(int last) {
+    read_streams(*head, stream[1] + last * 3 * dim, "hc_head_read.weight", "output_norm.weight", final_norm);
+    head->mv("output.weight", final_norm, gpu_logits);
+    if (device_pick) {
       // Greedy requests need only the smallest index of the maximum. Reserve
       // -1 for any non-finite logit. Fetch the full row lazily for sampling.
-      auto* logits=gpu_logits;
-      auto* picks=d_pick;
-      queues[1].parallel_for(sycl::nd_range<1>(vocab_size,256),[=](sycl::nd_item<1> it){
-        int i=it.get_global_id(0);
-        float v=logits[i];
-        auto g=it.get_group();
-        float m=sycl::reduce_over_group(g,v,sycl::maximum<float>());
-        int j=sycl::reduce_over_group(g,!sycl::isfinite(v)?-1:v==m?i:vocab_size,sycl::minimum<int>());
-        if(!it.get_local_id(0))picks[it.get_group(0)]=j;
+      auto *logits = gpu_logits;
+      auto *picks = d_pick;
+      queues[1].parallel_for(sycl::nd_range<1>(vocab_size, 256), [=](sycl::nd_item<1> it) {
+        int i = it.get_global_id(0);
+        float v = logits[i];
+        auto g = it.get_group();
+        float m = sycl::reduce_over_group(g, v, sycl::maximum<float>());
+        int j = sycl::reduce_over_group(g, !sycl::isfinite(v) ? -1 : v == m ? i : vocab_size, sycl::minimum<int>());
+        if (!it.get_local_id(0))
+          picks[it.get_group(0)] = j;
       });
-      queues[1].parallel_for(sycl::nd_range<1>(256,256),[=](sycl::nd_item<1> it){
-        auto g=it.get_group();
-        int j=vocab_size;
-        float v=-INFINITY;
-        for(int i=it.get_local_id(0);i<1024;i+=256){
-          const int k=picks[i];
-          if(k<0){ j=-1;break; }
-          if(logits[k]>v){j=k;v=logits[k];}
+      queues[1].parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+        auto g = it.get_group();
+        int j = vocab_size;
+        float v = -INFINITY;
+        for (int i = it.get_local_id(0); i < 1024; i += 256) {
+          const int k = picks[i];
+          if (k < 0) {
+            j = -1;
+            break;
+          }
+          if (logits[k] > v) {
+            j = k;
+            v = logits[k];
+          }
         }
-        float m=sycl::reduce_over_group(g,v,sycl::maximum<float>());
-        int k=sycl::reduce_over_group(g,j<0?-1:v==m?j:vocab_size,sycl::minimum<int>());
-        if(!it.get_local_id(0))picks[1024]=k;
+        float m = sycl::reduce_over_group(g, v, sycl::maximum<float>());
+        int k = sycl::reduce_over_group(g, j < 0 ? -1 : v == m ? j : vocab_size, sycl::minimum<int>());
+        if (!it.get_local_id(0))
+          picks[1024] = k;
       });
-      queues[1].memcpy(&best,d_pick+1024,sizeof(best)).wait_and_throw();
-      ensure(unsigned(best)<vocab_size,"non-finite logit");
+      queues[1].memcpy(&best, d_pick + 1024, sizeof(best)).wait_and_throw();
+      ensure(unsigned(best) < vocab_size, "non-finite logit");
       return;
     }
-    queues[1].memcpy(row.data(),gpu_logits,vocab_size*4).wait_and_throw();
-    best=0;
-    for(int i=0;i<vocab_size;i++){
-      if(!std::isfinite(row[i])) throw std::runtime_error("non-finite logit");
-      if(row[i]>row[best])best=i;
+    queues[1].memcpy(row.data(), gpu_logits, vocab_size * 4).wait_and_throw();
+    best = 0;
+    for (int i = 0; i < vocab_size; i++) {
+      if (!std::isfinite(row[i]))
+        throw std::runtime_error("non-finite logit");
+      if (row[i] > row[best])
+        best = i;
     }
   }
-  void copy_logits(std::vector<float>& out){
-    if(!device_pick){out=row;return;}
+  void copy_logits(std::vector<float> &out) {
+    if (!device_pick) {
+      out = row;
+      return;
+    }
     out.resize(vocab_size);
-    queues[1].memcpy(out.data(),gpu_logits,vocab_size*4).wait_and_throw();
+    queues[1].memcpy(out.data(), gpu_logits, vocab_size * 4).wait_and_throw();
   }
-  void forward(const int32_t* tokens,int n) {
-    ensure(n>0 && n<=ctx-pos,"context exhausted");
-    if(n<=batch || serial) {
-      for(int i=0;i<n;i+=batch){
-        int count=std::min(batch,n-i);
-        first_card(tokens+i,pos+i,transfer.data(),count);
-        second_card(transfer.data(),pos+i,count);
+  void forward(const int32_t *tokens, int n) {
+    ensure(n > 0 && n <= ctx - pos, "context exhausted");
+    if (n <= batch || serial) {
+      for (int i = 0; i < n; i += batch) {
+        int count = std::min(batch, n - i);
+        first_card(tokens + i, pos + i, transfer.data(), count);
+        second_card(transfer.data(), pos + i, count);
       }
     } else {
       // One in-order queue and one set of recurrent states per stage. Move a
@@ -496,92 +603,126 @@ struct Model::Impl {
       // the async future joins before any storage or input is released.
       std::vector<Streams> rows(n);
       std::vector<std::promise<void>> ready(n);
-      auto producer=std::async(std::launch::async,[&,this]{
-        for(int i=0;i<n;i+=batch) {
+      auto producer = std::async(std::launch::async, [&, this] {
+        for (int i = 0; i < n; i += batch) {
           try {
-            first_card(tokens+i,pos+i,rows.data()+i,std::min(batch,n-i));
+            first_card(tokens + i, pos + i, rows.data() + i, std::min(batch, n - i));
             ready[i].set_value();
-          } catch(...) {
+          } catch (...) {
             ready[i].set_exception(std::current_exception());
             return;
           }
         }
       });
-      for(int i=0;i<n;i+=batch) {
+      for (int i = 0; i < n; i += batch) {
         ready[i].get_future().get();
-        second_card(rows.data()+i,pos+i,std::min(batch,n-i));
+        second_card(rows.data() + i, pos + i, std::min(batch, n - i));
       }
       producer.get();
     }
-    pos+=n;
+    pos += n;
     // A non-final prefill chunk needs only recurrent and attention state.
     // Keep its last residual live until the caller asks for a prediction.
-    best=-1;
-    pending=(n-1)%batch;
-    if(decoding) resolve();
-    else queues[1].wait_and_throw();
+    best = -1;
+    pending = (n - 1) % batch;
+    if (decoding)
+      resolve();
+    else
+      queues[1].wait_and_throw();
   }
-  void resolve(){
-    if(pending<0)return;
+  void resolve() {
+    if (pending < 0)
+      return;
     predict(pending);
-    pending=-1;
+    pending = -1;
   }
 };
-Model::Model(const std::string& dir,int context,int snapshots,bool graphs):impl(std::make_unique<Impl>(dir,context,snapshots,graphs)){}
-int Model::snap_capacity() const {return static_cast<int>(impl->cache.size());}
-bool Model::snap_live(int slot) const {return slot==0 && snap_capacity()>0 && impl->pos>0;}
-void Model::resume(int slot){ensure(snap_live(slot),"no live prefix");impl->best=impl->pending=-1;}
+Model::Model(const std::string &dir, int context, int snapshots, bool graphs)
+    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs)) {}
+int Model::snap_capacity() const {
+  return static_cast<int>(impl->cache.size());
+}
+bool Model::snap_live(int slot) const {
+  return slot == 0 && snap_capacity() > 0 && impl->pos > 0;
+}
+void Model::resume(int slot) {
+  ensure(snap_live(slot), "no live prefix");
+  impl->best = impl->pending = -1;
+}
 int Model::snap_save(int slot) {
-  ensure(slot==0 && impl->pos>0,"invalid snapshot position");
-  for(int id=0;id<snap_capacity();++id){
-    auto& snap=impl->cache[id];
-    if(snap.pos)continue;
-    snap.data.resize(32*Gdp::snapshot_floats);
-    auto* dst=snap.data.data();
-    for(const auto& block:impl->blocks)if(block->gdp){
-      block->gdp->save(dst);
-      dst+=Gdp::snapshot_floats;
-    }
-    for(auto& q:impl->queues)q.wait_and_throw();
-    snap.pos=impl->pos;
+  ensure(slot == 0 && impl->pos > 0, "invalid snapshot position");
+  for (int id = 0; id < snap_capacity(); ++id) {
+    auto &snap = impl->cache[id];
+    if (snap.pos)
+      continue;
+    snap.data.resize(32 * Gdp::snapshot_floats);
+    auto *dst = snap.data.data();
+    for (const auto &block : impl->blocks)
+      if (block->gdp) {
+        block->gdp->save(dst);
+        dst += Gdp::snapshot_floats;
+      }
+    for (auto &q : impl->queues)
+      q.wait_and_throw();
+    snap.pos = impl->pos;
     return id;
   }
   return -1;
 }
-void Model::snap_restore(int slot,int id) {
-  ensure(slot==0 && id>=0 && id<snap_capacity(),"invalid snapshot id");
-  const auto& snap=impl->cache[id];
-  ensure(snap.pos>0 && snap.pos<=impl->pos,"snapshot past live prefix");
-  const float* src=snap.data.data();
-  for(const auto& block:impl->blocks){
-    if(block->gdp){
-      block->gdp->restore(src,snap.pos);
-      src+=Gdp::snapshot_floats;
-    }else block->att->rewind(snap.pos);
+void Model::snap_restore(int slot, int id) {
+  ensure(slot == 0 && id >= 0 && id < snap_capacity(), "invalid snapshot id");
+  const auto &snap = impl->cache[id];
+  ensure(snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
+  const float *src = snap.data.data();
+  for (const auto &block : impl->blocks) {
+    if (block->gdp) {
+      block->gdp->restore(src, snap.pos);
+      src += Gdp::snapshot_floats;
+    } else
+      block->att->rewind(snap.pos);
   }
-  for(auto& q:impl->queues)q.wait_and_throw();
-  impl->pos=snap.pos;
-  impl->best=impl->pending=-1;
+  for (auto &q : impl->queues)
+    q.wait_and_throw();
+  impl->pos = snap.pos;
+  impl->best = impl->pending = -1;
 }
 void Model::snap_free(int id) {
-  ensure(id>=0 && id<snap_capacity(),"invalid snapshot id");
-  impl->cache[id].pos=0;
+  ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
+  impl->cache[id].pos = 0;
 }
-Model::~Model()=default;
-int64_t Model::capacity()const{return impl->ctx;}
-void Model::begin(int slot){ensure(slot==0,"slot");impl->reset();}
-void Model::prefill(int slot,const int32_t* tokens,int n,int32_t){
-  ensure(slot==0 && n>0 && n<=prefill_chunk() && n<=capacity()-impl->pos,"prefill limits");
-  impl->decoding=false;
-  impl->forward(tokens,n);
+Model::~Model() = default;
+int64_t Model::capacity() const {
+  return impl->ctx;
 }
-int32_t Model::prefill_pick(){impl->resolve();ensure(impl->best>=0,"no prediction");return impl->best;}
-void Model::prefill_logits(std::vector<float>& row){prefill_pick();impl->copy_logits(row);}
-void Model::step(const std::vector<int>& slots,const int32_t* tokens){
-  ensure(slots.size()==1&&slots[0]==0,"single sequence required");
-  impl->decoding=true;
-  impl->forward(tokens,1);
+void Model::begin(int slot) {
+  ensure(slot == 0, "slot");
+  impl->reset();
 }
-void Model::picks(int n,int32_t* out){ensure(n==1,"pick rows");*out=prefill_pick();}
-void Model::logits(int n,std::vector<float>& out){ensure(n==1,"logit rows");prefill_logits(out);}
+void Model::prefill(int slot, const int32_t *tokens, int n, int32_t) {
+  ensure(slot == 0 && n > 0 && n <= prefill_chunk() && n <= capacity() - impl->pos, "prefill limits");
+  impl->decoding = false;
+  impl->forward(tokens, n);
+}
+int32_t Model::prefill_pick() {
+  impl->resolve();
+  ensure(impl->best >= 0, "no prediction");
+  return impl->best;
+}
+void Model::prefill_logits(std::vector<float> &row) {
+  prefill_pick();
+  impl->copy_logits(row);
+}
+void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
+  ensure(slots.size() == 1 && slots[0] == 0, "single sequence required");
+  impl->decoding = true;
+  impl->forward(tokens, 1);
+}
+void Model::picks(int n, int32_t *out) {
+  ensure(n == 1, "pick rows");
+  *out = prefill_pick();
+}
+void Model::logits(int n, std::vector<float> &out) {
+  ensure(n == 1, "logit rows");
+  prefill_logits(out);
+}
 } // namespace xenithium::nemochonk

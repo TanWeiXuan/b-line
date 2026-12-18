@@ -1959,15 +1959,15 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
       csc_q = s_.as<float>("comp_score");
       const bool rb0 = comp_proj_round_bf16(role.ratio);
       ops::gemm_bf16<uint16_t, float>(q_, xn, a.comp_wkv, R, g.comp_slice(), D, ckv_q, rb0);
-      segs[ns++] = {ckv_q, ckv_q, g.comp_slice(), 4, R};
+      segs[ns++] = {ckv_q, ckv_q, g.comp_slice(), 4, R, rb0};  // c814: rb0 = the projection is rounded to bf16 on the card: exact on the bf16 wire (XEN_DS41_XCHG_ALL=2)
       if (role.has_gate) {
         ops::gemm_bf16<uint16_t, float>(q_, xn, a.comp_wgate, R, g.comp_slice(), D, csc_q, false);
         segs[ns++] = {csc_q, csc_q, g.comp_slice(), 4, R};
       }
     }
-    ex.gather_multi(rank, segs, ns);
+    ex.gather_multi(rank, segs, ns, false, ex.xchg_all() >= 1);  // c814: batched kernels (XEN_DS41_XCHG_ALL)
   } else {
-    ex.gather_rows(rank, qr, qr, R, g.q_lora_slice(), c.q_lora, 2);
+    ex.gather_rows(rank, qr, qr, R, g.q_lora_slice(), c.q_lora, 2, 0xffffffffu, false, ex.xchg_all() >= 1);
   }
   if (fine) tap(pre + ".attn.wq_a/out", qr, "bf16", R, c.q_lora);
   ops::rmsnorm<uint16_t>(q_, qr, a.q_norm, R, c.q_lora, eps, false, qr_n);
@@ -1987,7 +1987,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
   const Fp8Mat *fp8_wkv = lw.fp8_mat("attn.wkv");
   if (!q_gather) {
     qkv_gemm(fp8_wkv, a.wkv, xn_q, g.wkv_slice(), D, kv);
-    ex.gather_rows(rank, kv, kv, R, g.wkv_slice(), c.head_dim, 2);
+    ex.gather_rows(rank, kv, kv, R, g.wkv_slice(), c.head_dim, 2, 0xffffffffu, false, ex.xchg_all() >= 1);
   }
   if (fine) tap(pre + ".attn.wkv/out", kv, "bf16", R, c.head_dim);
   uint16_t *kv_lin = s_.as<uint16_t>("kv_lin");
@@ -2393,7 +2393,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     reduce_rows(ex, rank, part, y, R, D);
     ops::round_bf16_f32(q_, y, static_cast<int64_t>(R) * D);
   } else {
-    ex.gather_rows(rank, woa, woa, R, g.wo_a_slice(), c.o_groups * c.o_lora, 2);
+    ex.gather_rows(rank, woa, woa, R, g.wo_a_slice(), c.o_groups * c.o_lora, 2, 0xffffffffu, false, ex.xchg_all() >= 1);
     if (fine) tap(pre + ".attn/einsum_wo_a", woa, "bf16", R, c.o_groups * c.o_lora);
     ops::fq_fp8_rows_bf16(q_, woa, R, c.o_groups * c.o_lora);
   const int kob = c.o_groups * c.o_lora;
@@ -2414,8 +2414,8 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     wire_to_bf16(q_, y, ys, static_cast<int64_t>(R) * g.wo_b_slice());
     ex.gather_rows(rank, ys, yf, R, g.wo_b_slice(), D, 2);
     wire_from_bf16(q_, yf, y, static_cast<int64_t>(R) * D);
-  } else
-    ex.gather_rows(rank, y, y, R, g.wo_b_slice(), D, 4);
+  } else  // c814: y is rounded to bf16 on the card (round_out in every branch above): exact on the bf16 wire (XEN_DS41_XCHG_ALL=2)
+    ex.gather_rows(rank, y, y, R, g.wo_b_slice(), D, 4, 0xffffffffu, false, ex.xchg_all() >= 1, true);
   }
   tap(pre + ".attn/out", y, "f32", R, D);
   pmark(PhaseProfile::kWo);
@@ -2452,7 +2452,7 @@ void Forward::layer_tp4(const ModelWeights &w, const LayerWeights &lw, SeqState 
     const kd::RouterParams &rps = q_router ? rp_full : rp_local;
     if (rfast) kd::router_scores_fast<Bf, Bf>(q_, rps, D, R, bf(lw.gate_w), bf(xn), rscore);
     else kd::router_scores<Bf, Bf>(q_, rps, D, R, bf(lw.gate_w), bf(xn), rscore);
-    if (!q_router) ex.gather_rows(rank, rscore, rscore, R, g.router_slice(), c.n_routed, 4);
+    if (!q_router) ex.gather_rows(rank, rscore, rscore, R, g.router_slice(), c.n_routed, 4, 0xffffffffu, false, ex.xchg_all() >= 1);
   }
   if (rfast) kd::router_select_par(q_, rp_full, R, rscore, lw.gate_bias, ridx, rw);
   else kd::router_select(q_, rp_full, R, rscore, lw.gate_bias, ridx, rw);

@@ -2157,6 +2157,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
     if (!b && c.live >= 0 && live_usable(c.live) && better(c.live, 2)) best = {s, c.live, -1, 2};
     for (size_t k = c.snaps.size(); k-- > 0;)
       if (usable(c.snaps[k].pos)) {
+        if (!m_.snap_continue_ok(c.snaps[k].id, TN)) continue;  // c829: its prompt's row skipping leaves rings this prompt would read empty
         if (better(c.snaps[k].pos, b ? 0 : 1)) best = {s, c.snaps[k].pos, static_cast<int>(k), b ? 0 : 1};
         break;
       }
@@ -2194,6 +2195,7 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
     Req &b = *up;
     const int64_t TB = static_cast<int64_t>(b.prompt.size()), pb = static_cast<int64_t>(b.prefilled);
     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
+    if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
     const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out);
     const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;

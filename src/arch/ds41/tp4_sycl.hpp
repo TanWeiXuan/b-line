@@ -87,6 +87,10 @@ class Exchange {
       moe_xchg_ = std::atoi(e);
       if (moe_xchg_ < 0 || moe_xchg_ > 2) throw std::runtime_error("XEN_DS41_MOE_XCHG must be 0, 1 or 2");
     }  // c787: 0 off (default), 1 batched 128-word messages (send launch, then take launch; same regions, words and parity), 2 = 1 + the MoE act / combine rows travel as bf16 (RNE) pairs: half the link bytes (c787b)
+    if (const char *e = std::getenv("XEN_DS41_XCHG_ALL")) {  // c814: 0 off (default); 1 = the attention-side gathers (qkv, wo_a, wo_b, router, compressor) use the c787 batched-message kernels too; 2 = 1 + the segments the caller marks exact in bf16 (wo_b y, compressor kv when rounded) travel as bf16 pairs
+      xchg_all_ = std::atoi(e);
+      if (xchg_all_ < 0 || xchg_all_ > 2) throw std::runtime_error("XEN_DS41_XCHG_ALL must be 0, 1 or 2");
+    }
     if (const char *e = std::getenv("XEN_DS41_MOE_XCHG_THREADS")) {
       const int v = std::atoi(e);
       if (v < 16 || v > 4096 || v % 16) throw std::runtime_error("XEN_DS41_MOE_XCHG_THREADS must be 16..4096 and a multiple of 16");
@@ -127,6 +131,7 @@ class Exchange {
     take_threads_ = take_threads;
   }
   bool peer_on() const { return fab_ != nullptr; }
+  int xchg_all() const { return xchg_all_; }  // c814: callers pass fast = (xchg_all() >= 1) and w16 = (xchg_all() >= 2 && the rows are exact in bf16)
   bool moe_wire16() const { return moe_xchg_ >= 2; }  // every MoE segment (4-byte elements, even slice) then travels as bf16; the caller checks its slices are even  // c787b: the caller then fp8-round-trips its activation SLICES before the gather (blocks of 32 never straddle a slice) and skips the post-gather round trip
   ~Exchange() {
     if (fab_) {
@@ -217,14 +222,14 @@ class Exchange {
   // values per element; byte copies only.
   // c787: moe = true marks the two MoE exchanges (act gather, combine); with XEN_DS41_MOE_XCHG set they use the batched-message kernels (same layout and bits)
   void gather_rows(int rank, const void *src_dev, void *dst_dev, int rows, int64_t slice_elems, int64_t full_elems, int elem_bytes,
-                   uint32_t dst_mask = 0xffffffffu, bool moe = false) {
+                   uint32_t dst_mask = 0xffffffffu, bool moe = false, bool fast = false, bool w16 = false) {
     if (rows < 0 || slice_elems < 0 || full_elems != slice_elems * ranks_ || elem_bytes < 1) throw std::invalid_argument("tp4::Exchange::gather_rows: bad layout");
     if (rows == 0) return;
     const size_t slice_bytes = static_cast<size_t>(rows) * static_cast<size_t>(slice_elems) * static_cast<size_t>(elem_bytes);
     const size_t full_bytes = static_cast<size_t>(rows) * static_cast<size_t>(full_elems) * static_cast<size_t>(elem_bytes);
     layout_.check(slice_bytes, full_bytes);
     if (peer_ok(rows, slice_bytes, full_bytes)) {
-      peer_gather_rows(rank, src_dev, dst_dev, rows, slice_elems, elem_bytes, dst_mask, moe);
+      peer_gather_rows(rank, src_dev, dst_dev, rows, slice_elems, elem_bytes, dst_mask, moe, fast, w16);
       return;
     }
     wait_last_h2d(rank);
@@ -326,6 +331,7 @@ class Exchange {
     int64_t slice_elems;  // per row
     int elem_bytes;
     int rows;
+    bool w16 = false;  // c814: the caller guarantees every element is exactly representable in bf16 (fp32 payload, even slice): it may travel as bf16 pairs (XEN_DS41_XCHG_ALL=2)
   };
   struct BcastSeg {
     const void *src;
@@ -344,20 +350,20 @@ class Exchange {
   }
   // up to 4 gathers (each with its own row count) in one collective; host-staged fallback = one gather per segment (same numbers)
   // returns true when the collective ran on the peer path, false when it fell back to the host-staged gathers (the probe counts both)
-  bool gather_multi(int rank, const GatherSeg *segs, int nseg, bool moe = false) {
+  bool gather_multi(int rank, const GatherSeg *segs, int nseg, bool moe = false, bool fast = false) {
     if (nseg < 1 || nseg > 4) throw std::invalid_argument("tp4::Exchange::gather_multi: 1..4 segments");
     bool ok = fab_ && (peer_kinds_ & 1);
     int64_t words = 0;
     for (int i = 0; i < nseg && ok; ++i) {
       const int64_t sb = segs[i].slice_elems * segs[i].elem_bytes;
       ok = sb % 4 == 0 && segs[i].rows > 0 && (peer_big_ || segs[i].rows <= peer_rows_);  // c751: same row limit as gather_rows; c765 big mode: only the region bound below
-      words += static_cast<int64_t>(segs[i].rows) * pad32((moe && moe_xchg_ >= 2 && segs[i].elem_bytes == 4 && segs[i].slice_elems % 2 == 0) ? sb / 8 : sb / 4);
+      words += static_cast<int64_t>(segs[i].rows) * pad32(seg_w16(segs[i], moe) ? sb / 8 : sb / 4);
     }
     if (ok && static_cast<size_t>(words) * 4 <= region_bytes_) {
       // c750: the peer-vs-host choice above uses the shapes only (identical on every rank); a null source here is a caller bug and throws loudly on this rank (the other ranks' bounded spin then reports the timeout instead of a mixed peer / host hang)
       for (int i = 0; i < nseg; ++i)
         if (!segs[i].src) throw std::invalid_argument("tp4::Exchange::gather_multi: null source on the peer path (rank-uniform decision)");
-      peer_gather_segs(rank, segs, nseg, moe);
+      peer_gather_segs(rank, segs, nseg, moe, fast);
       return true;
     }
     for (int i = 0; i < nseg; ++i)
@@ -423,14 +429,18 @@ class Exchange {
     for (int k = 0; k < ranks_; ++k) d.p[k] = region(k, par, sender);
     return d;
   }
-  void peer_gather_rows(int rank, const void *src_dev, void *dst_dev, int rows, int64_t slice_elems, int elem_bytes, uint32_t dst_mask, bool moe = false) {
+  void peer_gather_rows(int rank, const void *src_dev, void *dst_dev, int rows, int64_t slice_elems, int elem_bytes, uint32_t dst_mask, bool moe = false, bool fast = false, bool w16 = false) {
     if (!src_dev) throw std::invalid_argument("tp4::Exchange::gather_rows: every rank contributes a slice (src_dev is null)");
     if ((dst_mask & (1u << rank)) && !dst_dev) throw std::invalid_argument("tp4::Exchange::gather_rows: this rank is a receiver but dst_dev is null");
-    GatherSeg sg{src_dev, (dst_mask & (1u << rank)) ? dst_dev : nullptr, slice_elems, elem_bytes, rows};
-    peer_gather_segs(rank, &sg, 1, moe);
+    GatherSeg sg{src_dev, (dst_mask & (1u << rank)) ? dst_dev : nullptr, slice_elems, elem_bytes, rows, w16};
+    peer_gather_segs(rank, &sg, 1, moe, fast);
   }
   // c726: up to 4 gathers in ONE collective (one send kernel, one take kernel): the segments go back to back in the sender's region.
-  void peer_gather_segs(int rank, const GatherSeg *segs, int nseg, bool moe = false) {
+  bool seg_w16(const GatherSeg &sg, bool moe) const {  // c787b MoE rule, or c814 caller-marked exact segment
+    if (sg.elem_bytes != 4 || sg.slice_elems % 2 != 0) return false;
+    return (moe && moe_xchg_ >= 2) || (sg.w16 && xchg_all_ >= 2);
+  }
+  void peer_gather_segs(int rank, const GatherSeg *segs, int nseg, bool moe = false, bool fast = false) {
     if (aborted_) throw std::runtime_error("tp4::Exchange: collective aborted after a rank failed");
     sycl::queue &q = *cards_[static_cast<size_t>(rank)].q;
     const uint32_t want = ++seq_[static_cast<size_t>(rank)], par = want & 1u;
@@ -443,7 +453,7 @@ class Exchange {
       px::GSeg &s = g.s[i];
       s.src = static_cast<const uint32_t *>(segs[i].src);
       s.dst = static_cast<uint32_t *>(segs[i].dst);
-      s.w16 = (moe && moe_xchg_ >= 2 && segs[i].elem_bytes == 4 && segs[i].slice_elems % 2 == 0) ? 1 : 0;  // c787b
+      s.w16 = seg_w16(segs[i], moe) ? 1 : 0;  // c787b / c814
       s.sw = segs[i].slice_elems * segs[i].elem_bytes / (s.w16 ? 8 : 4);
       s.pw = pad32(s.sw);
       s.cpr = static_cast<int32_t>(s.pw / px::kChunk);
@@ -466,7 +476,7 @@ class Exchange {
     // take + assemble (spin on the own region, assemble the full rows, empty the slots). Ranks that receive nothing still take (that bounds the run-ahead).
     // c757: gathers carry the same +1 bias as the broadcasts (xm = 1, exact for every 32-bit word except 0xFFFFFFFE, which is flagged as an error by the sender). With xm = 0 a payload word 0xFFFFFFFF (an int32 -1,
     // or an all-ones float / bf16-pair NaN) equals the empty pattern and was silently remapped to the canonical NaN 0x7fc00000 (audit 9e49c31: possible cause of the open prompt-size wrong-data case).
-    if (moe && moe_xchg_ >= 1 && peer_probe_ == 0) {  // c787: batched messages (same words, same regions, same parity)
+    if (((moe && moe_xchg_ >= 1) || (fast && xchg_all_ >= 1)) && peer_probe_ == 0) {  // c787: batched messages (same words, same regions, same parity)
       px::send_gather_fast(q, g, all_regions(par, rank), 1u, rw, err);
       px::take_gather_fast(q, g, region(rank, par, 0), stride_words(), ranks_, 1u, wait_cycles_, err, moe_threads_);
       if (sync_) finish(rank, "gather", want, what);
@@ -685,6 +695,7 @@ class Exchange {
   uint64_t wait_cycles_ = 1000000000ull;
   bool trace_ = false, sync_ = false, peer_big_ = false;
   int big_rows_ = 0;                          // c765: prompt-chunk rows the caller sized the regions for (big mode; informational)
+  int xchg_all_ = 0;                          // c814: XEN_DS41_XCHG_ALL (see enable_peer)
   int moe_xchg_ = 2;                          // c787 / c787b: XEN_DS41_MOE_XCHG (c786: default 2 = batched bf16 wire, identical output on cards, faster; 1 = batched fp32; 0 = old per-row messages)
   size_t moe_threads_ = 512;                  // c787: XEN_DS41_MOE_XCHG_THREADS
   size_t take_threads_ = px::kTakeThreads;    // c765: XEN_DS41_TP4_TAKE_THREADS

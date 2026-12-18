@@ -99,6 +99,8 @@ RemoteStepModel::RemoteStepModel(RemoteStepConfig cfg) : cfg_(std::move(cfg)) {
   prefill_chunk_ = static_cast<int>(int_field(v, "prefill_chunk"));
   if (const J::Value *sc = v.get("snap_capacity"); sc && sc->is_number()) snap_capacity_ = std::max(0, static_cast<int>(sc->num));  // c809: absent = an engine without a prefix cache
   if (const J::Value *sa = v.get("snap_align"); sa && sa->is_number() && sa->num >= 1) snap_align_ = static_cast<int>(sa->num);
+  if (const J::Value *ml = v.get("snap_min_len"); ml && ml->is_bool()) snap_min_len_ = ml->b;  // c829: absent = snapshots continue any prompt
+  snap_src_.assign(static_cast<size_t>(snap_capacity_), 0);
   if (slots_ < 1 || capacity_ < 2 || vocab_ < 2 || max_rows_ < 1 || max_rows_ > slots_ || prefill_chunk_ < 1)
     throw std::runtime_error("ds41 step bridge: /v1/sm/info out of range: " + body);
 }
@@ -144,13 +146,23 @@ void RemoteStepModel::begin(int slot) {
   if (slot < 0 || slot >= slots_) throw std::invalid_argument("ds41 step bridge: begin: slot outside 0 .. slots - 1");
   post("/v1/sm/begin", "{\"slot\":" + std::to_string(slot) + "}");
   pf_pick_ = -1;
+  if (totals_.size() < static_cast<size_t>(slots_)) totals_.assign(static_cast<size_t>(slots_), 0);
+  totals_[static_cast<size_t>(slot)] = 0;
+}
+
+void RemoteStepModel::note_prompt(int slot, int64_t input_len, int64_t restored) {
+  (void)restored;
+  if (slot < 0 || slot >= slots_) return;
+  if (totals_.size() < static_cast<size_t>(slots_)) totals_.assign(static_cast<size_t>(slots_), 0);
+  totals_[static_cast<size_t>(slot)] = input_len > 0 ? input_len : 0;
 }
 
 void RemoteStepModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
   (void)next;  // no drafter on this bridge
   if (n < 1 || n > prefill_chunk_) throw std::invalid_argument("ds41 step bridge: prefill takes 1 .. prefill_chunk tokens (n " + std::to_string(n) + ", chunk " + std::to_string(prefill_chunk_) + ")");
   pf_pick_ = -1;
-  const std::string body = post("/v1/sm/prefill", "{\"slot\":" + std::to_string(slot) + ",\"ids\":" + ids_json(tokens, static_cast<size_t>(n)) + "}");
+  const int64_t total = slot >= 0 && static_cast<size_t>(slot) < totals_.size() ? totals_[static_cast<size_t>(slot)] : 0;
+  const std::string body = post("/v1/sm/prefill", "{\"slot\":" + std::to_string(slot) + (total > 0 ? ",\"total\":" + std::to_string(total) : std::string()) + ",\"ids\":" + ids_json(tokens, static_cast<size_t>(n)) + "}");
   J::Value v;
   if (!J::parse(body, v) || !v.is_object()) throw std::runtime_error("ds41 step bridge: prefill answer is not JSON");
   const J::Value *p = v.get("pick");
@@ -191,11 +203,25 @@ int RemoteStepModel::snap_save(int slot) {
   if (!J::parse(body, v) || !v.is_object()) throw std::runtime_error("ds41 step bridge: snap_save answer is not JSON");
   const J::Value *p = v.get("id");
   if (!p || !p->is_number()) throw std::runtime_error("ds41 step bridge: snap_save answer has no id");
-  return static_cast<int>(p->num);
+  const int id = static_cast<int>(p->num);
+  // c829: the prompt length of this slot's run; the snapshot continues only prompts at least this long under the cone
+  if (id >= 0 && static_cast<size_t>(id) < snap_src_.size())
+    snap_src_[static_cast<size_t>(id)] = slot >= 0 && static_cast<size_t>(slot) < totals_.size() ? totals_[static_cast<size_t>(slot)] : 0;
+  return id;
 }
 void RemoteStepModel::snap_restore(int slot, int id) { post("/v1/sm/snap_restore", "{\"slot\":" + std::to_string(slot) + ",\"id\":" + std::to_string(id) + "}"); pf_pick_ = -1; }
 void RemoteStepModel::snap_fork(int dst, int src, int id) { post("/v1/sm/snap_fork", "{\"dst\":" + std::to_string(dst) + ",\"src\":" + std::to_string(src) + ",\"id\":" + std::to_string(id) + "}"); }
-void RemoteStepModel::snap_free(int id) { post("/v1/sm/snap_free", "{\"id\":" + std::to_string(id) + "}"); }
+void RemoteStepModel::snap_free(int id) {
+  post("/v1/sm/snap_free", "{\"id\":" + std::to_string(id) + "}");
+  if (id >= 0 && static_cast<size_t>(id) < snap_src_.size()) snap_src_[static_cast<size_t>(id)] = 0;
+}
+
+bool RemoteStepModel::snap_continue_ok(int id, int64_t prompt_len) const {
+  if (!snap_min_len_) return true;  // no row skipping: every snapshot is full-depth
+  if (id < 0 || static_cast<size_t>(id) >= snap_src_.size()) return true;
+  const int64_t src = snap_src_[static_cast<size_t>(id)];
+  return src <= 0 || prompt_len >= src;
+}
 
 void RemoteStepModel::picks(int rows, int32_t *out) {
   if (rows < 1 || rows > static_cast<int>(picks_.size())) throw std::logic_error("ds41 step bridge: picks for more rows than the last step");

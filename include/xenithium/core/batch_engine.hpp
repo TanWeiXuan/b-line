@@ -332,6 +332,12 @@ class StepModel {
   virtual int64_t rope_tier_limit(int t) const { (void)t; return capacity(); }
   virtual void set_rope_tier(int slot, int t) { (void)slot, (void)t; }
   virtual bool prefix_strict() const { return draft_depth(1) > 0; }
+  // c829: prompt-chunk row skipping (the DeepSeek bridge's PF_SKIP cone, c793) leaves the rings of the skipped rows empty in a snapshot, so a snapshot
+  // is safe to resume only when the continuation is at least as long as the prompt that made it (the single-user path's rule, c809 PfxMark::n_src).
+  // snap_continue_ok(id, prompt_len): may snapshot id continue a prompt of prompt_len tokens? snap_min_len(): the model's snapshots carry that
+  // constraint, so in-flight prefix sharing (pc_leader) must not hold a waiting prompt shorter than the leader (a shorter one cannot use its snapshot).
+  virtual bool snap_continue_ok(int id, int64_t prompt_len) const { (void)id, (void)prompt_len; return true; }
+  virtual bool snap_min_len() const { return false; }
   // Snapshots from inside a prefill call. snap_inside(): the model can; snap_arm(slot,
   // pos) before the slot's next prefill call (pos a multiple of snap_align strictly inside it): the call also captures the
   // state at pos; snap_take() right after the call stores it (an id; -1 = the store is full: free one and ask again; -2 =

@@ -43,6 +43,8 @@ struct StepEngine {
   virtual int prefill_chunk() const = 0;  // most prompt tokens per prefill call
   virtual int64_t position(int slot) const = 0;  // tokens the slot holds
   virtual void begin(int slot) = 0;
+  // c824: the whole prompt's length (tokens) of the sequence on the slot, sent with its prefill calls when the client knows it (0 = unknown): the PF_SKIP cone needs the prompt's end
+  virtual void prompt_total(int slot, int64_t total) { (void)slot, (void)total; }
   // n prompt tokens on the slot after what it holds; the logits row of the last of them -> last (vocab floats)
   virtual void prefill(int slot, const int32_t *ids, int n, std::vector<float> &last) = 0;
   // one decode row per slot (token ids[r] on slots[r]); logits [R][vocab] -> out
@@ -54,6 +56,9 @@ struct StepEngine {
   virtual void snap_restore(int slot, int id) { (void)slot, (void)id; }
   virtual void snap_fork(int dst, int src, int id) { (void)dst, (void)src, (void)id; }
   virtual void snap_free(int id) { (void)id; }
+  // c829: the engine's prompt read skips rows (the PF_SKIP cone): a snapshot continues only a prompt at least as long as the one that made it (a
+  // shorter one could read the ring rows the cone left empty). The client keeps each snapshot's source length and enforces it in its prefix matching.
+  virtual bool snap_min_len() const { return false; }
 };
 
 // The greedy rule of c673::sample_next_token(temperature 0): first index of the largest finite value.
@@ -99,6 +104,7 @@ class StepServer {
         v.set("prefill_chunk", J::Value::integer(e_.prefill_chunk()));
         v.set("snap_capacity", J::Value::integer(e_.snap_capacity()));  // c809
         v.set("snap_align", J::Value::integer(e_.snap_align()));
+        v.set("snap_min_len", J::Value::boolean(e_.snap_min_len()));  // c829
         out = J::dump(v);
         return true;
       }
@@ -118,6 +124,11 @@ class StepServer {
           return fail(400, "prefill: ids must be 1 .. prefill_chunk token ids inside the vocab", status, out);
         if (e_.position(s) + static_cast<int64_t>(ids.size()) > e_.capacity()) return fail(400, "prefill: the slot's capacity would be passed", status, out);
         clear();
+        {  // c824: the prompt's length, when the client sends it (older clients do not: PF_SKIP stays off for them)
+          int64_t total = 0;
+          if (const J::Value *tv = in.get("total"); tv && tv->is_number() && tv->num >= 1 && tv->num < 1e12) total = static_cast<int64_t>(tv->num);
+          e_.prompt_total(s, total);
+        }
         e_.prefill(s, ids.data(), static_cast<int>(ids.size()), pf_);
         if (static_cast<int64_t>(pf_.size()) != e_.vocab()) throw std::runtime_error("prefill: the engine returned " + std::to_string(pf_.size()) + " logits, not vocab");
         int nf = 0;

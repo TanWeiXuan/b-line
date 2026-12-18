@@ -585,7 +585,7 @@ bool parse_gen_req(const J::Value &obj, GenReq &out, std::string &err, int64_t m
   if (const J::Value *mk = obj.get("mtp_k"); mk && mk->is_number()) out.mtp_k = static_cast<int>(mk->num);  // c742
   if (const J::Value *c9 = obj.get("c749"); c9 && c9->is_number()) out.c749 = static_cast<int>(c9->num);  // c749
   if (const J::Value *pv = obj.get("pf"); pv && pv->is_bool()) out.pf = pv->b ? 11 : 0;  // c763: true = grouped MoE + wire + the EXACT kernels (bit 8); trunk XMX (4) fails KL-200 and stays opt-in
-  else if (pv && pv->is_number()) out.pf = std::max(0, std::min(31, static_cast<int>(pv->num)));  // c793: bit 16 = PF_SKIP
+  else if (pv && pv->is_number()) out.pf = std::max(0, std::min(63, static_cast<int>(pv->num)));  // c793: bit 16 = PF_SKIP; c823: bit 32 = int8 XMX grouped MoE
   if (const J::Value *lk = obj.get("lookup"); lk && lk->is_number()) out.lookup = static_cast<int>(lk->num), out.lookup_set = true;  // c749
   if (const J::Value *ta = obj.get("tree_auto"); ta && ta->is_number()) out.tree_auto = static_cast<int>(ta->num);  // c796
   if (const J::Value *ls = obj.get("lookup_span"); ls && ls->is_number()) out.lookup_span = static_cast<int>(ls->num);  // c760
@@ -782,6 +782,7 @@ int main(int argc, char **argv) {
   const bool use_tp4 = env_or("XEN_DS41_TP4") == "1";
   const bool pf_xchg_env = env_or("XEN_DS41_PF_XCHG") == "1";  // c763: the bf16 wire + parallel host interleave for prompt chunks (per request: "pf")
   const bool pf_trunk_env = env_or("XEN_DS41_PF_TRUNK") == "1";  // c763: trunk GEMMs of prompt chunks on XMX (per request: "pf"; fails KL-200, keep off)
+  const bool pf_q8_env = env_or("XEN_DS41_PF_MOE_Q8_DEFAULT") == "1";  // c823: requests without "pf" take the int8 XMX grouped MoE (needs XEN_DS41_PF_MOE_Q8=1)
   const bool pf_exact_env = env_or("XEN_DS41_PF_MOE_EXACT") != "0";  // c763: requests without "pf" take the EXACT grouped MoE (bit-identical); "0" = the DPAS one (fails KL-200)
   const bool pf_skip_env = env_or("XEN_DS41_PF_SKIP") != "0";  // c786: default ON (k3 identity at 8K / 32K + 32K needle held, window c771-c786-rc; multi-user prefill with it not card-tested); "0" = off.  // c793: prompt chunks skip the layers no later work reads (bit-identical for every row the decode can read; request "pf" bit 16, or no "pf" field)
   const std::string tapdir = env_or("XEN_DS41_TAPDIR");
@@ -1307,6 +1308,18 @@ int main(int argc, char **argv) {
             s.iq.pft = xenithium::kernels::ds41::pf_tp_bind(blk, mcfg.topk, mcfg.n_routed, cfg_cli.max_rows);
             s.iq.pft_on = true;
             s.iq.pft_active = true;
+            if (env_or("XEN_DS41_PF_MOE_Q8") == "1") {  // c823: int8 XMX grouped MoE (two pow2 int8 planes), per request with "pf" bit 32; reads the c676 slice layout
+              if (fast) throw std::runtime_error("XEN_DS41_PF_MOE_Q8=1 reads the c676 slice layout: not with XEN_DS41_IQ_FAST=1");
+              const int kmax = std::max(mcfg.hidden, mcfg.moe_inter);
+              const int64_t qb = xenithium::kernels::ds41::pf_tp_q8_scratch_bytes(mcfg.topk, mcfg.n_routed, cfg_cli.max_rows, kmax);
+              void *qblk = s.budget->alloc(static_cast<size_t>(qb), 256);
+              s.iq.owned.push_back(qblk);
+              s.iq.pfq8 = xenithium::kernels::ds41::pf_tp_q8_bind(qblk, mcfg.topk, mcfg.n_routed, cfg_cli.max_rows, kmax);
+              s.iq.pfq8_on = true;
+              if (const std::string e = env_or("XEN_DS41_PF_MOE_Q8_MIN"); !e.empty()) s.iq.pfq8_min = std::max(1, std::atoi(e.c_str()));  // c831: rows threshold (default 256)
+              std::printf("stage %d: c823 XEN_DS41_PF_MOE_Q8 on: int8 XMX grouped MoE for requests with pf bit 32, chunks of >= %d rows (scratch %.1f MiB)\n", s.index, s.iq.pfq8_min,
+                          static_cast<double>(qb) / 1048576.0);
+            }
             s.iq.pft_exact = env_or("XEN_DS41_PF_MOE_EXACT") != "0";  // c763: default for calls outside run_single_tp4 (batch paths)
             if (const std::string e = env_or("XEN_DS41_PF_MOE_MIN"); !e.empty()) s.iq.pft_min = std::max(9, std::atoi(e.c_str()));
             std::printf("stage %d: c763 XEN_DS41_PF_MOE on: grouped MoE (%s kernels) for TP4 calls of >= %d rows (sort scratch %.1f KiB)\n", s.index, s.iq.pft_exact ? "EXACT" : "DPAS", s.iq.pft_min,
@@ -1433,14 +1446,21 @@ int main(int argc, char **argv) {
                   sp->iq.cur_w = w_dev;
                   sp->iq.cur_layer = layer;
                   sp->iq.cur_prefill = false;
+                  sp->iq.cur_q8 = false;  // c831: only a grouped call sets it (below)
                   if (sp->iq.pft_active && rows >= sp->iq.pft_min) {  // c763: grouped DPAS MoE; raw dots into the upper part of act (it holds np x inter floats, we need 3 x np x nc)
                     namespace kd = xenithium::kernels::ds41;
                     const int64_t np = static_cast<int64_t>(rows) * topk;
                     float *graw = sp->iq.act + np * nc, *uraw = sp->iq.act + 2 * np * nc;
                     ::xenithium::arch::ds41::note_launch(4);
                     kd::pf_tp_sort(*qp, sp->iq.pft, rows, idx_dev);
-                    sp->iq.cur_exact = sp->iq.pft_exact || sp->iq.fast;  // c784: the repacked slices only have exact kernels
-                    if (sp->iq.cur_exact) {  // c763: exact grouped (c701 bodies over the sorted tiles): bit-identical to c676
+                    // c831: the int8 XMX grouped kernels only for chunks of >= pfq8_min rows (c823 bench: R=64 is 3.3x slower on Q8, R=512 1.9x faster); smaller chunks / the last call stay exact
+                    sp->iq.cur_q8 = sp->iq.pfq8_active && rows >= sp->iq.pfq8_min;
+                    sp->iq.cur_exact = !sp->iq.cur_q8 && (sp->iq.pft_exact || sp->iq.fast);  // c784: the repacked slices only have exact kernels
+                    if (sp->iq.cur_q8) {  // c823: int8 XMX (A = two pow2 int8 planes of the layer input), raw dots, then the same c676 SwiGLU epilogue
+                      kd::pf_tp_q8_quant_x(*qp, sp->iq.pft, sp->iq.pfq8, rows, hid, x_dev);
+                      kd::pf_tp_gate_up_q8(*qp, sp->iq.pft, sp->iq.pfq8, rows, hid, nc, le.tab.gate, le.tab.up, graw, uraw);
+                      kd::pf_tp_act(*qp, rows, topk, nc, idx_dev, w_dev, lim, graw, uraw, sp->iq.act);
+                    } else if (sp->iq.cur_exact) {  // c763: exact grouped (c701 bodies over the sorted tiles): bit-identical to c676
                       if (sp->iq.fast) c763::pf_exact_gate_up_fast<8>(*qp, sp->iq.pft, rows, topk, hid, nc, lim, x_dev, w_dev, le.tab, sp->iq.act, sp->iq.lut);
                       else if (sp->iq.lut) c763::pf_exact_gate_up<8, true>(*qp, sp->iq.pft, rows, topk, hid, nc, lim, x_dev, w_dev, le.tab, sp->iq.act, sp->iq.lut);
                       else c763::pf_exact_gate_up<8, false>(*qp, sp->iq.pft, rows, topk, hid, nc, lim, x_dev, w_dev, le.tab, sp->iq.act, nullptr);
@@ -1499,6 +1519,12 @@ int main(int argc, char **argv) {
                   } perturb{qp, out_local, static_cast<size_t>(rows) * hc, moe_perturb && (perturb_layer < 0 || perturb_layer == sp->iq.cur_layer), perturb_f};
                   if (sp->iq.cur_prefill) {  // c763: the grouped down over the gathered, fp8-round-tripped act [np][inter] + the ascending-expert combine
                     ::xenithium::arch::ds41::note_launch(2);
+                    if (sp->iq.cur_q8) {  // c831: the gate/up of this call took the int8 XMX grouped kernels
+                      namespace kd = xenithium::kernels::ds41;
+                      kd::pf_tp_q8_quant_act(*qp, sp->iq.pft, sp->iq.pfq8, rows, inter, sp->iq.act, nullptr);
+                      kd::pf_tp_down_q8(*qp, sp->iq.pft, sp->iq.pfq8, rows, inter, hc, sp->iq.cur_idx, le.tab.down, le.tab.dfmt, sp->iq.part, out_local);
+                      return;
+                    }
                     if (sp->iq.cur_exact) {
                       if (sp->iq.fast) c763::pf_exact_down_fast<8, float>(*qp, sp->iq.pft, rows, topk, hc, inter, sp->iq.cur_idx, le.tab, sp->iq.act, sp->iq.part, out_local, sp->iq.lut);
                       else if (sp->iq.lut) c763::pf_exact_down<8, true, float>(*qp, sp->iq.pft, rows, topk, hc, inter, sp->iq.cur_idx, le.tab, sp->iq.act, sp->iq.part, out_local, sp->iq.lut);
@@ -1545,6 +1571,12 @@ int main(int argc, char **argv) {
                     if (!sp->iq.cur_prefill) throw std::runtime_error("c763: bf16-wire down for a call that did not take the grouped gate/up (thresholds differ)");
                     const c676::IqLayer &le = sp->iq.L.at(sp->iq.cur_layer);
                     ::xenithium::arch::ds41::note_launch(2);
+                    if (sp->iq.cur_q8) {  // c831: the gate/up of this call took the int8 XMX grouped kernels; the wire's bf16 act quantises to the same two planes
+                      namespace kd = xenithium::kernels::ds41;
+                      kd::pf_tp_q8_quant_act(*qp, sp->iq.pft, sp->iq.pfq8, rows, inter, nullptr, act16);
+                      kd::pf_tp_down_q8(*qp, sp->iq.pft, sp->iq.pfq8, rows, inter, hc, sp->iq.cur_idx, le.tab.down, le.tab.dfmt, sp->iq.part, out_local);
+                      return;
+                    }
                     if (sp->iq.cur_exact) {
                       if (sp->iq.fast) c763::pf_exact_down_fast<8, uint16_t>(*qp, sp->iq.pft, rows, topk, hc, inter, sp->iq.cur_idx, le.tab, act16, sp->iq.part, out_local, sp->iq.lut);
                       else if (sp->iq.lut) c763::pf_exact_down<8, true, uint16_t>(*qp, sp->iq.pft, rows, topk, hc, inter, sp->iq.cur_idx, le.tab, act16, sp->iq.part, out_local, sp->iq.lut);
@@ -2140,6 +2172,7 @@ int main(int argc, char **argv) {
         {  // c763: the prefill paths of this request (only where the server loaded them: XEN_DS41_PF_MOE=1 / XEN_DS41_PF_XCHG=1)
           for (auto &s : S) {
             s->iq.pft_active = req.pf < 0 ? s->iq.pft_on : ((req.pf & 1) && s->iq.pft_on);
+            s->iq.pfq8_active = s->iq.pfq8_on && s->iq.pft_active && s->iq.n_gate_iq2 == 0 && (req.pf < 0 ? pf_q8_env : (req.pf & 32) != 0);  // c823: int8 XMX grouped MoE (default off; the env makes it the default of requests without "pf")
             s->iq.pft_exact = s->iq.fast || s->iq.n_gate_iq2 > 0 || (req.pf < 0 ? pf_exact_env : (req.pf & 8) != 0);  // c784: the repacked slices only have exact kernels. c794: IQ2_XXS gate/up (iq-v2 pack) only exist in the exact grouped kernels. c763: no "pf" field -> the EXACT kernels unless XEN_DS41_PF_MOE_EXACT=0 (the DPAS ones fail KL-200)
             s->fwd->set_pf_wire((req.pf < 0 ? pf_xchg_env : ((req.pf & 2) && pf_xchg_env)) && s->iq.pft_active);  // the bf16-wire down is the grouped one: wire only with the grouped MoE
             s->fwd->set_pf_trunk(req.pf < 0 ? pf_trunk_env : ((req.pf & 4) && pf_trunk_env));
@@ -3216,8 +3249,12 @@ int main(int argc, char **argv) {
         int prefill_chunk() const override { return pc; }
         int64_t position(int slot) const override { return pos_fn(slot); }
         void begin(int slot) override { begin_fn(slot); }
+        std::function<void(int, int64_t)> total_fn;
+        void prompt_total(int slot, int64_t total) override { total_fn(slot, total); }
         void prefill(int slot, const int32_t *ids, int n, std::vector<float> &last) override { prefill_fn(slot, ids, n, last); }
         void step(const std::vector<int> &sl, const std::vector<int32_t> &ids, std::vector<float> &out) override { step_fn(sl, ids, out); }
+        bool snap_min_len_flag = false;  // c829: the bridge's prefill uses the PF_SKIP cone (see c829 below)
+        bool snap_min_len() const override { return snap_min_len_flag; }
       };
       std::vector<std::unique_ptr<E::HashState>> sm_hs(static_cast<size_t>(cfg_cli.slots));
       FnStepEngine sm_engine;
@@ -3227,7 +3264,15 @@ int main(int argc, char **argv) {
       sm_engine.cap = cfg_cli.max_ctx;
       sm_engine.V = mcfg.vocab;
       sm_engine.pos_fn = [&](int slot) -> int64_t { return S[0]->sts.at(static_cast<size_t>(slot))->pos; };
+      // c824 XEN_DS41_SM_PF: "all" (default) = PF_SKIP cone + the /v1/generate release prefill flags per chunk; "skip" = the PF_SKIP cone only; "0" = the old bridge (nothing set)
+      const int sm_pf_mode = env_or("XEN_DS41_SM_PF") == "0" ? 0 : env_or("XEN_DS41_SM_PF") == "skip" ? 1 : 2;
+      // c829: the cone leaves the skipped rows' rings empty, so a snapshot continues only a prompt at least as long as the one that made it (the
+      // single-user path's c809 rule). The client keeps each snapshot's source prompt length and drops shorter continuations from its prefix match.
+      sm_engine.snap_min_len_flag = sm_pf_mode >= 1 && pf_skip_env;
+      std::vector<int64_t> sm_total(static_cast<size_t>(cfg_cli.slots), 0);  // c824: the prompt length the client sent with the slot's prefill calls (0 = unknown)
+      sm_engine.total_fn = [&](int slot, int64_t total) { sm_total.at(static_cast<size_t>(slot)) = total; };
       sm_engine.begin_fn = [&](int slot) {
+        sm_total.at(static_cast<size_t>(slot)) = 0;
         if (tp4_ex) tp4_ex->begin_request();
         if (slot == 0) pfx.ok = false;  // c809: the single path's session lives on slot 0 (its marks); another slot's sequence never writes slot 0's pool rows or rings
         for (auto &s : S) {
@@ -3245,6 +3290,35 @@ int main(int argc, char **argv) {
         if (slot == 0) pfx.ok = false;  // c809
         c749_mask = 0;
         hs->push_tokens(ids, n);
+        // c824: the same prefill paths as /v1/generate without a "pf" field (the release defaults), set per call so a /v1/generate request's leftovers never leak in:
+        // grouped MoE (exact unless XEN_DS41_PF_MOE_EXACT=0), bf16 wire + parallel host, XMX trunk, and the PF_SKIP cone (needs the prompt's end: the client's "total").
+        // IDX_SHARD lives in the Forward (every prompt chunk of >= 64 rows) and needs nothing here. Decode steps run as before: the flags go back to off after the chunk.
+        const int64_t total = sm_total.at(static_cast<size_t>(slot));
+        const int64_t pos0 = S[0]->sts.at(static_cast<size_t>(slot))->pos;
+        for (auto &s : S) {
+          if (sm_pf_mode >= 2) {  // "all" (default): the /v1/generate release prefill paths
+            s->iq.pft_active = s->iq.pft_on;
+            s->iq.pft_exact = s->iq.fast || s->iq.n_gate_iq2 > 0 || pf_exact_env;
+            s->iq.pfq8_active = s->iq.pfq8_on && s->iq.pft_active && s->iq.n_gate_iq2 == 0 && pf_q8_env;  // c831: int8 XMX grouped MoE on the bridge too (the rows threshold is in the MoE dispatch); pf_q8_env = XEN_DS41_PF_MOE_Q8_DEFAULT
+            s->fwd->set_pf_wire(pf_xchg_env && s->iq.pft_active);
+            s->fwd->set_pf_trunk(pf_trunk_env);
+          }
+          s->fwd->set_pf_skip_end(sm_pf_mode >= 1 && pf_skip_env && total >= pos0 + n ? total : 0);
+        }
+        if (tp4_ex && sm_pf_mode >= 2) tp4_ex->set_par_host(pf_xchg_env);
+        struct PfReset {
+          std::vector<std::unique_ptr<Stage>> &S;
+          xenithium::tp4::Exchange *ex;
+          ~PfReset() {
+            for (auto &s : S) {
+              s->fwd->set_pf_skip_end(0);
+              s->fwd->set_pf_wire(false);
+              s->fwd->set_pf_trunk(false);
+              s->iq.pfq8_active = false;  // c831: decode steps after the chunk run the exact path
+            }
+            if (ex) ex->set_par_host(false);
+          }
+        } pf_reset{S, tp4_ex.get()};
         last = tp4_call(ids, n, *hs, nullptr, false, false, 0, nullptr, slot);
         if (tp4_ex) tp4_ex->check_peer();
       };

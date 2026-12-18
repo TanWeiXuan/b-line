@@ -175,6 +175,9 @@ target_include_directories(xenithium-test-ds41-head-q8-layout PRIVATE ${PROJECT_
 # c793 XEN_DS41_PF_SKIP: the prompt-chunk layer skipping never leaves a read row depending on an uncomputed one (host only).
 xenithium_test(ds41-pf-skip SOURCE host/ds41_pf_skip.cpp)
 target_include_directories(xenithium-test-ds41-pf-skip PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
+# c829: the bridge's PF_SKIP cone x prefix cache: a snapshot of a prompt of length N continues only prompts at least N long (host only).
+xenithium_test(ds41-bridge-snap SOURCE host/ds41_bridge_snap.cpp)
+target_include_directories(xenithium-test-ds41-bridge-snap PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41)
 xenithium_test(ds41-launch-sizes SOURCE host/ds41_launch_sizes.cpp LIBS xenithium_model)
 target_include_directories(xenithium-test-ds41-launch-sizes PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
 target_compile_definitions(xenithium-test-ds41-launch-sizes PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")

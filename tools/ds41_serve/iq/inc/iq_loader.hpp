@@ -74,6 +74,12 @@ struct IqStage {
   bool cur_exact = false;
   bool pft_active = false;  // c763: this request uses it (pft_on and the request's "pf")
   int pft_min = 64;
+  // c823 (XEN_DS41_PF_MOE_Q8=1, default off; needs XEN_DS41_PF_MOE=1 and XEN_DS41_IQ_FAST=0): int8 XMX grouped MoE for prompt chunks, request "pf" bit 32
+  xenithium::kernels::ds41::PfTpQ8 pfq8;
+  bool pfq8_on = false;      // loaded (scratch allocated)
+  bool pfq8_active = false;  // this request takes it
+  int pfq8_min = 256;        // c831: the int8 XMX grouped kernels only for chunks of >= this many rows (c823 bench: R=64 is 3.3x slower on Q8, R=512 1.9x faster)
+  bool cur_q8 = false;       // c831: the grouped gate/up of this call took the int8 XMX kernels; the down callbacks follow it (like cur_exact / cur_prefill)
 };
 
 // c686 EP4 (XEN_DS41_EP4=1): with rank / ranks set (ranks > 1), only this card's slice of every expert is loaded: gate/up rows

@@ -9,7 +9,7 @@
 namespace c722q {
 using namespace c722;
 inline int dp4(int a, int b, int c) { return sycl::ext::oneapi::dot_acc(a, b, c); }
-inline float rne_(float v) { const float m = 12582912.0f; const float t = v + m; return t - m; }
+inline float rne_(float v) { return sycl::rint(v); }  // c823: the 1.5*2^23 trick is folded to v (truncation) by the device compiler
 
 // quantise rows of K values (bf16 bits if BF16 else float) -> q[row][K] int8, d[row][K/32], s[row][K/32] (sum of q)
 

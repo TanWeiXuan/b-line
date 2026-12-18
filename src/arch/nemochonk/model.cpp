@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <array>
 #include <future>
+#include <numeric>
+#include <chrono>
 #include <cstdlib>
 #include <bit>
 #include <cstdio>
@@ -148,6 +150,32 @@ void route(Layer& l,const float* all_logits,int* all_ids,float* all_weights,int 
     });
   });
 }
+// The two stages may overlap. Count host work per stage and phase without
+// injecting queue barriers or timing each GPU launch. No token IDs are logged.
+struct Phase {
+  using Clock=std::chrono::steady_clock;
+  int64_t rows=0;
+  double elapsed=0, host=0, readback=0;
+  std::array<std::array<int,512>,20> counts{};
+  static double seconds(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now()-start).count();
+  }
+  void report(int card,const char* name) const {
+    if(!rows)return;
+    std::fprintf(stderr,"NemoChonk profile %s card=%d rows=%lld stage_ms=%.3f host_ms=%.3f readback_ms=%.3f\n",
+                 name,card,static_cast<long long>(rows),1000*elapsed,1000*host,1000*readback);
+    for(int i=0;i<20;++i) {
+      auto tally=counts[i];
+      if(!*std::max_element(tally.begin(),tally.end()))continue;
+      std::array<int,512> order;
+      std::iota(order.begin(),order.end(),0);
+      std::stable_sort(order.begin(),order.end(),[&](int a,int b){return tally[a]>tally[b];});
+      std::fprintf(stderr,"NemoChonk routes %s layer=%d",name,card*20+i);
+      for(int id:order)if(tally[id])std::fprintf(stderr," %d=%d",id,tally[id]);
+      std::fprintf(stderr,"\n");
+    }
+  }
+};
 struct Block {
   Layer l;
   std::unique_ptr<Gdp> gdp;
@@ -186,7 +214,7 @@ struct Block {
     }
   }
   void reset(){if(gdp)gdp->reset(l);else att->reset(l);}
-  void forward(float* streams,int pos,int rows){
+  void forward(float* streams,int pos,int rows,Phase* profile){
     read_streams(l,streams,"hc_attn_read.weight","attn_norm.weight",x,rows);
     if(moe)read_streams(l,streams,"hc_moe_read.weight","ffn_pre_exp_norm.weight",skip,rows);
     if(gdp)gdp->step(l,x,y,pos,rows);else att->step(l,x,y,pos,rows);
@@ -199,9 +227,11 @@ struct Block {
       l.mv("ffn_latent_down.weight",skip,z,rows);
       if(experts)experts->step(z,ids,weights,reduced,rows);
       else {
+        const auto before=profile?Phase::Clock::now():Phase::Clock::time_point{};
         l.q.memcpy(h_in.data(),z,rows*latent*sizeof(float));
         l.q.memcpy(h_ids.data(),ids,rows*routes*sizeof(int));
         l.q.memcpy(h_weights.data(),weights,rows*routes*sizeof(float)).wait_and_throw();
+        if(profile) profile->readback+=Phase::seconds(before);
       }
     }
     l.mv(moe?"ffn_up_shexp.weight":"ffn_up.weight",x,hidden,rows);
@@ -214,7 +244,12 @@ struct Block {
     if(moe) {
       if(!experts){
         auto host=[&](const char* name){return static_cast<const uint8_t*>(l.tensors.at(name).data);};
+        const auto before=profile?Phase::Clock::now():Phase::Clock::time_point{};
         host_moe(host("ffn_up_exps.weight"),host("ffn_down_exps.weight"),h_in.data(),h_ids.data(),h_weights.data(),h_out.data(),rows);
+        if(profile) {
+          profile->host+=Phase::seconds(before);
+          for(int j=0;j<rows*routes;++j) ++profile->counts[l.id%20][h_ids[j]];
+        }
         l.q.memcpy(reduced,h_out.data(),rows*latent*sizeof(float));
       }
       l.rms(reduced,l.param("ffn_routed_norm.weight"),reduced,latent,epsilon,rows);
@@ -233,6 +268,13 @@ struct Model::Impl {
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
+  const bool profile=std::getenv("XEN_NEMO_PROFILE")!=nullptr;
+  Phase phases[2][2];
+  bool decoding=false;
+  ~Impl() {
+    if(profile)for(int c=0;c<2;++c)for(int d=0;d<2;++d)
+      phases[c][d].report(c,d?"decode":"prefill");
+  }
   Mapping base;
   int ctx,pos=0;
   std::vector<sycl::queue> queues;
@@ -292,6 +334,8 @@ struct Model::Impl {
     for(auto& b:blocks)b->reset();
   }
   void first_card(const int32_t* tokens,int position,Streams* out,int rows){
+    auto* phase=profile?&phases[0][decoding]:nullptr;
+    const auto before=phase?Phase::Clock::now():Phase::Clock::time_point{};
     const auto* table=static_cast<const uint16_t*>(head->tensors.at("token_embd.weight").data);
     for(int i=0;i<rows;++i) {
       ensure(unsigned(tokens[i])<vocab_size,"token outside vocabulary");
@@ -303,12 +347,17 @@ struct Model::Impl {
     queues[0].parallel_for(sycl::range<1>(rows*dim),[=](sycl::id<1> j){
       int i=j[0];first[i*3]=first[i*3+1]=first[i*3+2]=float(e[i]);
     });
-    for(int i=0;i<20;++i) blocks[i]->forward(first,position,rows);
+    for(int i=0;i<20;++i) blocks[i]->forward(first,position,rows,phase);
     queues[0].memcpy(out,first,rows*sizeof(Streams)).wait_and_throw();
+    if(phase){phase->rows+=rows;phase->elapsed+=Phase::seconds(before);}
   }
   void second_card(const Streams* in,int position,int rows){
+    auto* phase=profile?&phases[1][decoding]:nullptr;
+    const auto before=phase?Phase::Clock::now():Phase::Clock::time_point{};
     queues[1].memcpy(stream[1],in,rows*sizeof(Streams)).wait_and_throw();
-    for(int i=20;i<40;++i) blocks[i]->forward(stream[1],position,rows);
+    for(int i=20;i<40;++i) blocks[i]->forward(stream[1],position,rows,phase);
+    // Device 1 can still have queued work when submission ends.
+    if(phase){phase->rows+=rows;phase->elapsed+=Phase::seconds(before);}
   }
   void predict(int last){
     read_streams(*head,stream[1]+last*3*dim,"hc_head_read.weight","output_norm.weight",final_norm);
@@ -437,12 +486,14 @@ int64_t Model::capacity()const{return impl->ctx;}
 void Model::begin(int slot){ensure(slot==0,"slot");impl->reset();}
 void Model::prefill(int slot,const int32_t* tokens,int n,int32_t){
   ensure(slot==0 && n>0 && n<=prefill_chunk() && n<=capacity()-impl->pos,"prefill limits");
+  impl->decoding=false;
   impl->forward(tokens,n);
 }
 int32_t Model::prefill_pick(){ensure(impl->best>=0,"no prediction");return impl->best;}
 void Model::prefill_logits(std::vector<float>& row){prefill_pick();impl->copy_logits(row);}
 void Model::step(const std::vector<int>& slots,const int32_t* tokens){
   ensure(slots.size()==1&&slots[0]==0,"single sequence required");
+  impl->decoding=true;
   impl->forward(tokens,1);
 }
 void Model::picks(int n,int32_t* out){ensure(n==1,"pick rows");*out=prefill_pick();}

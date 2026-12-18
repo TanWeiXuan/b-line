@@ -260,10 +260,15 @@ void Experts::step(const float* latent, const int* ids, const float* weights, fl
   s.q.parallel_for(sycl::range<1>(rows*kLatent), [=](sycl::id<1> j) {
     float y = 0;
     const int base=(j[0]/kLatent)*kRoutes;
-    for (int i=base; i<base+kRoutes; ++i)
-      y+=unsigned(ids[i])<kExperts ? weights[i]*values[i*kLatent+j[0]%kLatent]
-                                  : std::numeric_limits<float>::quiet_NaN();
-    out[j] = y;
+    // Keep the original multiply-add chain. A predicate on the product
+    // changes contraction and can eventually change the greedy trajectory.
+    bool valid=true;
+    for(int r=0;r<kRoutes;++r){
+      const int i=base+r;
+      valid=valid && unsigned(ids[i])<kExperts;
+      y+=weights[i]*values[i*kLatent+j[0]%kLatent];
+    }
+    out[j]=valid ? y : std::numeric_limits<float>::quiet_NaN();
   });
 }
 

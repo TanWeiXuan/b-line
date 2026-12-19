@@ -1,0 +1,95 @@
+// Optional two-device test. Load one real INT4 stack pair rather than the
+// entire trunk. Force repeated routes across both halves of the ID space.
+#include "../src/arch/nemochonk/experts.hpp"
+#include "../src/arch/nemochonk/layer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+
+using namespace xenithium::nemochonk;
+
+int main() try {
+  const char *dir = std::getenv("XEN_NEMO_TEST_MODEL");
+  if (!dir || !*dir)
+    return 77;
+  std::ifstream index(std::string(dir) + "/tensors.tsv");
+  std::string prefix, up, down;
+  for (std::string line; std::getline(index, line);) {
+    std::istringstream row(line);
+    std::string key, sha;
+    row >> key;
+    for (int i = 0; i < 7; ++i)
+      row >> sha;
+    if (sha.size() != 64)
+      continue;
+    if (prefix.empty() && key.ends_with("ffn_up_exps.weight")) {
+      prefix = key.substr(0, key.find("ffn_up_exps.weight"));
+      up = sha;
+    } else if (!prefix.empty() && key == prefix + "ffn_down_exps.weight") {
+      down = sha;
+      break;
+    }
+  }
+  if (up.empty() || down.empty())
+    throw std::runtime_error("missing INT4 expert pair");
+  const std::string path = std::string(dir) + "/int4/" + prefix + "ffn_";
+  auto devices = sycl::device::get_devices(sycl::info::device_type::gpu);
+  if (devices.size() != 2)
+    throw std::runtime_error("select two GPUs via ONEAPI_DEVICE_SELECTOR");
+  sycl::context context(devices);
+  sycl::queue q(context, devices[0], sycl::property::queue::in_order{});
+  sycl::queue peer(context, devices[1], sycl::property::queue::in_order{});
+  Layer storage(q, 0, kMaxRows);
+  constexpr int routes = 10, latent = 768;
+  std::vector<float> input(kMaxRows * latent), mass(kMaxRows * routes);
+  std::vector<int> ids(mass.size());
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = (int(i * 43 % 193) - 96) / 128.f;
+  for (int r = 0; r < kMaxRows; ++r) {
+    for (int j = 0; j < routes; ++j) {
+      // Runs of 1, 3, 5, ..., 19 exercise every tier and partial bins.
+      ids[r * routes + j] = (j % 2) * 256 + j + 10 * ((r / (2 * j + 1)) % 24);
+      mass[r * routes + j] = (j + 1) / 64.f;
+    }
+  }
+  auto *x = storage.alloc<float>(input.size());
+  auto *weights = storage.alloc<float>(mass.size());
+  auto *indices = storage.alloc<int>(ids.size());
+  auto *y = storage.alloc<float>(input.size());
+  q.memcpy(x, input.data(), input.size() * sizeof(float));
+  q.memcpy(weights, mass.data(), mass.size() * sizeof(float));
+  q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
+
+  std::vector<float> ref(input.size()), out(input.size());
+  for (auto width : {"4", "8", "16"}) {
+    if (setenv("XEN_NEMO_BIN_ROWS", width, 1))
+      throw std::runtime_error("cannot configure bin rows");
+    for (int mode = 0; mode < 3; ++mode) {
+      StageScratch local(q, kMaxRows), remote(peer, kMaxRows);
+      Experts experts(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down,
+                      mode ? &peer : nullptr, mode == 2, &local, mode ? &remote : nullptr);
+      for (int n : {kMaxRows, kMaxRows - 1, 33, 4, 1}) {
+        q.memset(y, 0xff, out.size() * sizeof(float));
+        experts.step(x, indices, weights, y, n);
+        q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
+        if (*width == '4' && !mode && n == kMaxRows) {
+          if (!std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("non-finite reference output");
+          ref = out;
+        }
+        if (!std::equal(out.begin(), out.begin() + n * latent, ref.begin()))
+          throw std::runtime_error("expert result mismatch at width " + std::string(width) +
+                                   ", layout " + std::to_string(mode) + ", rows " + std::to_string(n));
+      }
+    }
+    std::cout << "expert bin width " << width << " OK" << std::endl;
+  }
+  return 0;
+} catch (const std::exception &e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

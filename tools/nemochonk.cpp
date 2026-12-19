@@ -1,5 +1,5 @@
 // Offline single-sequence correctness and throughput runner. Job rows:
-// name, input token count, output cap, mode (0 EOS, 1 fixed, 2 score, 3 check prefill, 4 check commits),
+// name, input token count, output cap, mode (0 EOS, 1 fixed, 2 score, 3 check prefill, 4 check commits, 5 final prompt logits),
 // depth (only with an MTP directory), token IDs.
 #include "xenithium/arch/nemochonk/model.hpp"
 #include <algorithm>
@@ -41,7 +41,7 @@ int main(int argc, char **argv) try {
     int n, cap, mode;
     if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != string::npos ||
         !seen.insert(name).second || !(jobs >> n >> cap >> mode) || n < 1 || n > ctx || cap < 1 || cap > ctx - n ||
-        mode < 0 || mode > 4)
+        mode < 0 || mode > 5)
       throw invalid_argument("invalid request " + name);
     // With an MTP directory each job includes depth before token IDs.
     // Mode 4 exercises all four commit lengths against serial target logits.
@@ -54,7 +54,7 @@ int main(int argc, char **argv) try {
     for (auto &id : ids)
       if (!(jobs >> id) || id < 0 || id >= model.vocab())
         throw invalid_argument("bad token");
-    auto path = out / (name + (mode == 2 ? ".logits" : ".tokens"));
+    auto path = out / (name + ((mode == 2 || mode == 5) ? ".logits" : ".tokens"));
     if (filesystem::exists(path))
       throw invalid_argument("refusing to overwrite " + path.string());
     ofstream reply(path, ios::binary);
@@ -109,6 +109,16 @@ int main(int argc, char **argv) try {
           printf("progress %s %d %.4f\n", name.c_str(), j + b, now() - t);
       }
     };
+    if (mode == 5) {
+      // Keep the actual batched prefill path, including a partial final tile.
+      fill();
+      vector<float> row;
+      model.prefill_logits(row);
+      reply.write(reinterpret_cast<const char *>(row.data()), row.size() * sizeof(float));
+      reply.close();
+      printf("batched %s %d\n", name.c_str(), n);
+      continue;
+    }
     if (mode == 4) {
       vector<vector<float>> ref(5);
       int32_t chain[6];

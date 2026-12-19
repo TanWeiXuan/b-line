@@ -22,6 +22,38 @@ void Layer::mv(const std::string &key, const float *x, float *y, int rows) {
   const float *w = static_cast<const float *>(t.data);
   const bf *h = static_cast<const bf *>(t.data);
   const bool half = t.bf16;
+  if (tile_router && !half && rows > 1 && key == "ffn_gate_inp.weight") {
+    // Keep the scalar kernel's 128 lanes and FMA order for each score.
+    // Only the weight load is shared across input rows. Zero padding
+    // belongs in registers, never past the last input row.
+    auto project = [&]<int M>() {
+      const size_t groups = size_t(n) * ((rows + M - 1) / M);
+      return q.parallel_for(sycl::nd_range<1>(groups * 128, 128), [=](sycl::nd_item<1> it) {
+        const int index = it.get_group(0), row = index % n, base = index / n * M;
+        float sum[M] = {};
+        for (int j = it.get_local_id(0); j < k; j += 128) {
+          const float wij = w[row * k + j];
+#pragma unroll
+          for (int r = 0; r < M; ++r)
+            if (base + r < rows)
+              sum[r] = sycl::fma(x[(base + r) * k + j], wij, sum[r]);
+        }
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+          float v = sycl::reduce_over_group(it.get_group(), sum[r], sycl::plus<float>());
+          if (it.get_local_id(0) == 0 && base + r < rows)
+            y[(base + r) * n + row] = v;
+        }
+      });
+    };
+    auto ev = rows == 2 ? project.template operator()<2>()
+              : rows == 3 ? project.template operator()<3>()
+              : rows <= 4 ? project.template operator()<4>()
+                          : project.template operator()<8>();
+    if (events)
+      events->add(ev, key);
+    return;
+  }
   auto gemm = q.parallel_for(sycl::nd_range<1>(size_t(n) * rows * 128, 128), [=](sycl::nd_item<1> it) {
     const int index = it.get_group(0), row = index % n, input = index / n;
     float v = 0;

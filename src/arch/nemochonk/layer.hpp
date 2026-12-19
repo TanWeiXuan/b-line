@@ -23,6 +23,7 @@ struct Tensor {
 struct Layer {
   sycl::queue &q;
   int id, ctx;
+  bool tile_router = false;
   KernelTimes *events = nullptr;
   void record(const sycl::event &ev, const char *op) const {
     if (events)

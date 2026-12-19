@@ -254,6 +254,7 @@ struct Block {
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
         bool device_draft = false, bool v4 = false)
       : l(q, i, ctx) {
+    l.tile_router = enabled("XEN_NEMO_ROUTER_ROWS");
     std::string up, down;
     for (const auto &s : tensors) {
       load_tensor(l, s, base);

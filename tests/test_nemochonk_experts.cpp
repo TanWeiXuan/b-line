@@ -71,10 +71,14 @@ int main() try {
     if (setenv("XEN_NEMO_BIN_ROWS", width, 1))
       throw std::runtime_error("cannot configure bin rows");
     for (int mode = 0; mode < 3; ++mode) {
+      // Compare direct EP at narrow widths to both the single-card reference
+      // and the binned prompt path on the same queues and route IDs.
+      if (setenv("XEN_NEMO_DIRECT_EP", mode == 2 ? "1" : "0", 1))
+        throw std::runtime_error("cannot configure direct EP");
       StageScratch local(q, kMaxRows), remote(peer, kMaxRows);
       Experts experts(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down,
                       mode ? &peer : nullptr, mode == 2, &local, mode ? &remote : nullptr);
-      for (int n : {kMaxRows, kMaxRows - 1, 33, 4, 1}) {
+      for (int n : {kMaxRows, kMaxRows - 1, 33, 4, 3, 2, 1}) {
         q.memset(y, 0xff, out.size() * sizeof(float));
         experts.step(x, indices, weights, y, n);
         q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();

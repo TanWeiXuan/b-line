@@ -264,6 +264,7 @@ The following experiments are independent and off by default. Set the environmen
 | Switch | Behavior |
 | --- | --- |
 | `XEN_NEMO_BATCH=64` | Physical rows per stage, 1–128, default 32. Above 32, each in-order queue shares transient buffers across layers. KV, recurrence, snapshot state and the two stages remain independent. With 128 physical rows the default 128-token window has only one batch. Use a larger outer chunk for overlap. |
+| `XEN_NEMO_DIRECT_EP=1` | For whole experts (`XEN_NEMO_EP=1` with `XEN_NEMO_TP_EXPERTS=1`), dispatch one INT4 projection tile per route and output tile on 1–4 decode rows. This skips bin formation on both ranks, trading reuse on repeated IDs for smaller accumulators. Prefill, bin statistics and detailed event profiling keep grouped execution. |
 | `XEN_NEMO_BIN_ROWS=8` | Up to 4 (default), 8 or 16 routes to the same GPU expert share packed weight loads. Small groups use smaller DPAS tiles. Verification and batches of at most four rows retain the old grouping. |
 | `XEN_NEMO_BIN_STATS=1` | Print counts of bins by number of live routes on shutdown. Each GPU expert layer prints narrow and wide histograms. Use this in a diagnostic pass, then unset for timing. |
 | `XEN_NEMO_FUSE_STREAMS=1` | Read the updated attention residual streams for the FFN in the same kernel that writes them. Keeps the original RMS normalization. |

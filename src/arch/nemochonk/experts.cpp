@@ -101,14 +101,17 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
 // One dispatch for all ten routes. Each ESIMD group owns one (route,16
 // output columns) tile. Match the one-row W4A16 B-Line DPAS body, including
 // the deterministic group split and the order of the FP32 partial sums.
-template <bool Up>
-sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *latent, const bf16 *hidden, float *out) {
+// With whole experts the rank check is uniform across the work-group.
+// Narrow batches can skip sorting and use one accumulator per route.
+template <bool Up, bool Whole = false>
+sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *latent, const bf16 *hidden, float *out,
+                    int rows = 1, int side = 0) {
   constexpr int n = Up ? kHidden : kLatent;
   constexpr int k = Up ? kLatent : kHidden;
   constexpr int tiles = n / kWidth, groups = k / kGroup;
   constexpr int split = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
   return q.parallel_for(
-      sycl::nd_range<1>(kRoutes * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      sycl::nd_range<1>(rows * kRoutes * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
         esimd::slm_init<split * kWidth * sizeof(float)>();
         const int index = static_cast<int>(it.get_group(0));
         const int route = index / tiles, tile = index % tiles;
@@ -116,7 +119,11 @@ sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *laten
         const int expert = ids[route];
         // Never index beyond a stack if the upstream router is corrupt.
         const bool valid = static_cast<unsigned>(expert) < kExperts;
-        const size_t e = valid ? expert : 0;
+        if constexpr (Whole) {
+          if (!valid || expert / (kExperts / 2) != side)
+            return;
+        }
+        const size_t e = valid ? (Whole ? expert % (kExperts / 2) : expert) : 0;
         esimd::simd<float, kWidth> acc(0.f);
         for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
           const auto raw = kernels::w4::load_block(w.codes + e * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
@@ -124,7 +131,8 @@ sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *laten
               esimd::block_load<sycl::half, kWidth>(w.scales + e * kScales + g * n + tile * kWidth);
           esimd::simd<bf16, kGroup> x;
           if constexpr (Up) {
-            x = esimd::simd<bf16, kGroup>(esimd::block_load<float, kGroup>(latent + g * kGroup));
+            const int row = Whole ? route / kRoutes : 0;
+            x = esimd::simd<bf16, kGroup>(esimd::block_load<float, kGroup>(latent + row * k + g * kGroup));
           } else {
             x = esimd::block_load<bf16, kGroup>(hidden + route * k + g * kGroup);
           }
@@ -403,6 +411,8 @@ struct Experts::Impl {
   unsigned *occupancy = nullptr;
   static constexpr size_t counters = 2 * kExperts * max_bin;
   const int bin_rows = configured_bin_rows();
+  const bool direct_ep = std::getenv("XEN_NEMO_DIRECT_EP") &&
+                         std::string_view(std::getenv("XEN_NEMO_DIRECT_EP")) == "1";
   const bool bin_stats = std::getenv("XEN_NEMO_BIN_STATS") &&
                          std::string_view(std::getenv("XEN_NEMO_BIN_STATS")) == "1";
   const bool tiered = [] {
@@ -510,7 +520,9 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
   auto *hidden = s.hidden;
   auto *values = s.values;
   const int bin_rows = rows > 4 ? s.bin_rows : 4;
-  if (rows > 1 || peer_) {
+  // Retain the original path for prompt tails and occupancy diagnostics.
+  const bool direct = whole_ && s.direct_ep && !prefill && rows <= 4 && !s.bin_stats && !events && !peer_events;
+  if (!direct && (rows > 1 || peer_)) {
     if ((events || s.bin_stats) && !s.occupancy) {
       s.occupancy = s.allocate<unsigned>(Impl::counters);
       s.q.memset(s.occupancy, 0, Impl::counters * sizeof(unsigned));
@@ -532,9 +544,11 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
       p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
     }
-    auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr, bin_rows, whole_ ? 1 : -1);
-    if (peer_events)
-      peer_events->add(peer_bins, "expert_bins");
+    if (!direct) {
+      auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr, bin_rows, whole_ ? 1 : -1);
+      if (peer_events)
+        peer_events->add(peer_bins, "expert_bins");
+    }
   }
   const bool a8 = prefill && rows > 4 && s.a8.codes;
   auto prompt = [&]<bool Up>(Impl &t, const int *route_ids, const float *input, int side, KernelTimes *stats) {
@@ -545,7 +559,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     // Each rank holds both projections of its 256 experts. Bins retain
     // original route slots so no host routing or partial sum is needed.
     auto run = [&](Impl &rank, int side, const int *route_ids, const float *input, KernelTimes *stats) {
-      auto up = a8 ? prompt.template operator()<true>(rank, route_ids, input, side, stats)
+      auto up = direct ? project<true, true>(rank.q, rank.up, route_ids, input, nullptr, rank.pre, rows, side)
+                : a8 ? prompt.template operator()<true>(rank, route_ids, input, side, stats)
                    : project_bins<true, true, false, true>(bin_rows, rank.q, rank.up, route_ids, rank.bins, rows, input, nullptr,
                                                       rank.pre);
       auto *src = rank.pre;
@@ -558,7 +573,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
           dst[j] = bf16(z * z);
         }
       });
-      auto down = a8 ? prompt.template operator()<false>(rank, route_ids, nullptr, side, stats)
+      auto down = direct ? project<false, true>(rank.q, rank.down, route_ids, nullptr, rank.hidden, rank.values, rows, side)
+                  : a8 ? prompt.template operator()<false>(rank, route_ids, nullptr, side, stats)
                      : project_bins<false, true, false, true>(bin_rows, rank.q, rank.down, route_ids, rank.bins, rows, nullptr,
                                                          rank.hidden, rank.values);
       if (stats) {

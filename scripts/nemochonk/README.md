@@ -302,8 +302,12 @@ The following independent arithmetic switches apply only to target prompt batche
 | Switch | Prompt operation |
 | --- | --- |
 | `XEN_NEMO_DENSE_A8=1` | With `XEN_NEMO_INT8=1`, use B-Line W8A8 GEMM for eligible packed INT8 projections. BF16 projections keep their original path. |
-| `XEN_NEMO_EXPERT_A8=1` | Group routes by expert, unpack INT4 codes into signed INT8 DPAS operands in registers and quantize activations per 128 values. No checkpoint conversion. |
+| `XEN_NEMO_EXPERT_A8=1` | Use guarded two-pass INT8 DPAS on eligible expert groups during prefill. Other groups retain BF16 activations. This experimental path has no checkpoint conversion or measured speed advantage. |
 | `XEN_NEMO_GDP_CHUNK=1` | Solve three ordered updates per token in four-token blocks with a shared causal Gram matrix. Carries FP32 state across partial blocks. |
+
+The grouped expert option keeps packed INT4 weights. For each group of 128 inputs, it checks whether the BF16 values can be reconstructed exactly using a power-of-two scale and two signed digits per input, `256 * high + low`. It also bounds the absolute integer dot product by 2²⁴ before conversion to FP32. When every routed row in the tile satisfies both checks, two signed INT8 products share the expanded weight operand. Otherwise the tile uses the BF16 group dot. The control and both branches share the K splits and scale accumulation order. Batches of four rows or fewer and decode keep the original operators.
+
+This replaces the old lossy single-byte activation experiment. Many groups can fall back to BF16. A matching output from this mode does not establish the quality or speed of single-pass W8A8. The planner allocates two bytes per activation plus one FP32 scale per group in the expert scratch budget.
 
 For a numerical smoke test use offline job mode 5 with a fresh output directory per setting. It saves just the final batched prompt logit vector as 262,144 native FP32 values in `NAME.logits`. For example, use `probe 5 1 5 1000 1001 1002 1003 1004` with the direct runner. Compare the same prompt IDs, physical batch and window against the control. Mode 3 remains a strict single-row parity check for scheduling changes. Use mode 4 with MTP for rollback checks. A matching top token alone does not establish coding quality.
 

@@ -48,6 +48,17 @@ class PrefixPlanTest(unittest.TestCase):
         for key in ("kv_gib", "state_gib", "hot_gib", "prefix_gib"):
             self.assertEqual(hybrid[key], tp[key])
 
+    def test_expert_a8_buffers(self):
+        def wide(enabled):
+            return self.plan(chunk=4096, XEN_NEMO_BATCH="512", XEN_NEMO_TP_EXPERTS="0",
+                             XEN_NEMO_EP="0", XEN_NEMO_OVERLAP_EP="0", XEN_NEMO_SWITCH_EP="0",
+                             XEN_NEMO_EXPERT_A8=enabled)
+
+        control, guarded = wide("0"), wide("1")
+        expected = 512 * 10 * (2 * 4096 + 32 * 4) / 2**30
+        self.assertAlmostEqual(guarded["scratch_gib"] - control["scratch_gib"], expected, delta=0.002)
+        self.assertEqual(guarded["weights_gib"], control["weights_gib"])
+
     def test_staging_buffers(self):
         def wide(stage, keep="0"):
             return self.plan(chunk=4096, XEN_NEMO_BATCH="1024", XEN_NEMO_STAGE=stage,

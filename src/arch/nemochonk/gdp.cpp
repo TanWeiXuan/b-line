@@ -2,6 +2,10 @@
 #include "layer.hpp"
 
 #include <stdexcept>
+#include <cstdlib>
+#include <string_view>
+#include <sycl/ext/intel/esimd.hpp>
+#include "xenithium/kernels/gemm/dense.hpp"
 
 namespace xenithium::nemochonk {
 namespace {
@@ -27,6 +31,75 @@ const float *vector_param(const Layer &l, const char *name, size_t count) {
   return p;
 }
 
+// These projections have the same input but different K-splits. Concatenating
+// the weights into one ordinary GEMM changes the FP32 reduction tree. Schedule
+// a fixed eight work-items per group, dividing them between tiles according to
+// the original projection's split. No extra weight allocation or repacking.
+struct Plane {
+  const int8_t *w;
+  const float *scale;
+  float *out;
+};
+namespace esimd = sycl::ext::intel::esimd;
+template <int M>
+sycl::event project_gdp(sycl::queue &q, const Layer::bf *x, Plane query, Plane keys, Plane values, Plane gate) {
+  using bf = Layer::bf;
+  constexpr int wg = 8, width = 16, group = 128, groups = q_width / group, span = M * width;
+  constexpr int end_q = q_width / width * 4 / wg;
+  constexpr int end_k = end_q + updates * q_width / width / wg;
+  constexpr int end_v = end_k + updates * v_width / width * 2 / wg;
+  constexpr int end_gate = end_v + v_width / width * 8 / wg;
+  return q.parallel_for(sycl::nd_range<1>(end_gate * wg, wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    esimd::slm_init<wg * span * sizeof(float)>();
+    const int block = it.get_group(0), lid = it.get_local_id(0);
+    auto plane = [&]<int N, int KS>(Plane p, int base) SYCL_ESIMD_FUNCTION {
+      const int tile = ((block - base) * wg + lid) / KS;
+      const int part = lid % KS;
+      esimd::simd<float, span> acc(0.f);
+      for (int g = part * groups / KS; g < (part + 1) * groups / KS; ++g) {
+        esimd::simd<bf, M * group> a;
+#pragma unroll
+        for (int r = 0; r < M; ++r)
+          a.template select<group, 1>(r * group) = esimd::block_load<bf, group>(x + r * q_width + g * group);
+#pragma unroll
+        for (int j = 0; j < group / width; ++j) {
+          esimd::simd<bf, span> at;
+#pragma unroll
+          for (int r = 0; r < M; ++r)
+            at.template select<width, 1>(r * width) = a.template select<width, 1>(r * group + j * width);
+          const auto *src = p.w + (g * N + tile * width) * group + j * width * width;
+          esimd::simd<float, 256> codes = esimd::block_load<int8_t, 256>(src);
+          acc = esimd::xmx::dpas<8, M, float, float, bf, bf>(acc, esimd::simd<bf, 256>(codes), at);
+        }
+      }
+      if constexpr (KS > 1) {
+        esimd::slm_block_store<float, span>(lid * span * sizeof(float), acc);
+        esimd::barrier();
+      }
+      for (int r = part; r < M; r += KS) {
+        esimd::simd<float, width> sum(0.f);
+        if constexpr (KS == 1)
+          sum = acc.template select<width, 1>(r * width);
+        else {
+#pragma unroll
+          for (int j = 0; j < KS; ++j)
+            sum += esimd::slm_block_load<float, width>(((lid - part + j) * span + r * width) * sizeof(float));
+        }
+        sum *= esimd::block_load<float, width>(p.scale + tile * width);
+        sum.copy_to(p.out + r * N + tile * width);
+      }
+    };
+    if (block < end_q)
+      plane.template operator()<q_width, 4>(query, 0);
+    else if (block < end_k)
+      plane.template operator()<updates * q_width, 1>(keys, end_q);
+    else if (block < end_v)
+      plane.template operator()<updates * v_width, 2>(values, end_k);
+    else
+      plane.template operator()<v_width, 8>(gate, end_v);
+  });
+}
+
 inline float sigmoid(float x) {
   return 1.0f / (1.0f + sycl::exp(-x));
 }
@@ -42,6 +115,13 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
   check_dims(l, "ssm_alpha.weight", 3072, heads);
   check_dims(l, "ssm_beta.weight", 3072, heads * updates);
   check_dims(l, "attn_output.weight", v_width, 3072);
+  const char *flag = std::getenv("XEN_NEMO_FUSE_GDP");
+  auto matches = [&](const char *name, int split) {
+    const auto &t = l.tensors.at(name);
+    return t.row_scale && kernels::dense_auto_ksplit(t.n, t.k) == split;
+  };
+  fuse_ = flag && std::string_view(flag) == "1" && matches("attn_q.weight", 4) && matches("attn_k.weight", 1) &&
+          matches("attn_v.weight", 2) && matches("attn_gate.weight", 8);
   conv_ = vector_param(l, "ssm_conv1d.weight", 4 * channels);
   a_ = vector_param(l, "ssm_a.weight", heads);
   dt_ = vector_param(l, "ssm_dt.bias", heads);
@@ -107,12 +187,36 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   float *beta = beta_, *gate = gate_, *result = result_;
   const float *conv = conv_, *a = a_, *dt = dt_, *norm = norm_;
 
-  l.mv("attn_q.weight", x, qkv, rows);
-  l.mv("attn_k.weight", x, qkv + rows * q_width, rows);
-  l.mv("attn_v.weight", x, qkv + rows * v_offset, rows);
+  if (fuse_) {
+    const auto *input = l.cast_input(x, rows, q_width);
+    if (rows <= 4) {
+      auto plane = [&](const char *key, float *dst) {
+        const auto &t = l.tensors.at(key);
+        return Plane{static_cast<const int8_t *>(t.data), t.row_scale, dst};
+      };
+      const auto q = plane("attn_q.weight", qkv), k = plane("attn_k.weight", qkv + rows * q_width);
+      const auto v = plane("attn_v.weight", qkv + rows * v_offset), z = plane("attn_gate.weight", gate);
+      auto launch = [&]<int M>() { return project_gdp<M>(l.q, input, q, k, v, z); };
+      auto ev = rows == 1 ? launch.template operator()<1>()
+                : rows == 2 ? launch.template operator()<2>()
+                : rows == 3 ? launch.template operator()<3>()
+                            : launch.template operator()<4>();
+      l.record(ev, "attn_qkv_gate");
+    } else {
+      // Keep the wide prompt GEMMs, but share their input conversion.
+      l.project("attn_q.weight", input, qkv, rows);
+      l.project("attn_k.weight", input, qkv + rows * q_width, rows);
+      l.project("attn_v.weight", input, qkv + rows * v_offset, rows);
+      l.project("attn_gate.weight", input, gate, rows);
+    }
+  } else {
+    l.mv("attn_q.weight", x, qkv, rows);
+    l.mv("attn_k.weight", x, qkv + rows * q_width, rows);
+    l.mv("attn_v.weight", x, qkv + rows * v_offset, rows);
+    l.mv("attn_gate.weight", x, gate, rows);
+  }
   l.mv("ssm_alpha.weight", x, decay, rows);
   l.mv("ssm_beta.weight", x, beta, rows);
-  l.mv("attn_gate.weight", x, gate, rows);
 
   // Three raw samples per channel. The newest sample uses tap 3. Each
   // Q/K group spans one head, so the normalization is entirely local.

@@ -53,6 +53,9 @@ struct Layer {
       throw std::logic_error("expected fp32 vector: " + key);
     return static_cast<const float *>(t.data);
   }
+  using bf = sycl::ext::oneapi::bfloat16;
+  bf *cast_input(const float *input, int rows, int k);
+  void project(const std::string &key, const bf *input, float *output, int rows);
   void mv(const std::string &key, const float *input, float *output, int rows = 1);
   void rms(const float *x, const float *scale, float *out, int n, float eps, int rows = 1);
 };

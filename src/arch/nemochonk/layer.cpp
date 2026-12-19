@@ -3,19 +3,25 @@
 
 namespace xenithium::nemochonk {
 using bf = sycl::ext::oneapi::bfloat16;
+bf *Layer::cast_input(const float *x, int rows, int k) {
+  if (!converted)
+    converted = alloc<bf>((id == 40 ? 4 : kRows) * 12288);
+  auto a = converted;
+  record(q.parallel_for(sycl::range<1>(rows * k), [=](sycl::id<1> i) { a[i] = bf(x[i]); }), "cast");
+  return a;
+}
+void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
+  const auto &t = tensors.at(key);
+  auto gemm = kernels::dense_gemm(
+      q, rows, a, {t.data, t.row_scale, t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, t.n, t.k}, y);
+  if (events)
+    events->add(gemm, key);
+}
 void Layer::mv(const std::string &key, const float *x, float *y, int rows) {
   const auto &t = tensors.at(key);
   const int n = t.n, k = t.k;
   if (t.bf16 && n % 16 == 0) {
-    if (!converted)
-      converted = alloc<bf>((id == 40 ? 4 : kRows) * 12288);
-    auto a = converted;
-    auto cast = q.parallel_for(sycl::range<1>(rows * k), [=](sycl::id<1> i) { a[i] = bf(x[i]); });
-    record(cast, "cast");
-    auto gemm = kernels::dense_gemm(
-        q, rows, a, {t.data, t.row_scale, t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, n, k}, y);
-    if (events)
-      events->add(gemm, key);
+    project(key, cast_input(x, rows, k), y, rows);
     return;
   }
   // Route scores and the small projections with <16 or unaligned outputs.

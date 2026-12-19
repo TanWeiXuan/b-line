@@ -20,6 +20,7 @@ private:
   const Layer *owner_;
   float *tape_ = nullptr;
   int next_ = 0;
+  bool fuse_ = false;
   float *history_, *state_, *qkv_, *decay_, *beta_, *gate_, *result_;
   const float *conv_, *a_, *dt_, *norm_;
 };

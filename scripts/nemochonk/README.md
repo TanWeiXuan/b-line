@@ -212,8 +212,8 @@ These switches are off by default. Set them in the environment of both the launc
 | `XEN_NEMO_ROUTER_ROWS=wide` | Reuse FP32 weights for up to eight prompt rows when the batch exceeds four rows. Use `1` to include two-, three- and four-row batches. |
 | `XEN_NEMO_FUSE_GDP=1` | Group the Q, K, V and gate projections in one dispatch for one to four rows under `XEN_NEMO_INT8=1`. Wider batches share the input cast. Requires the original K splits and unsharded projections. |
 | `XEN_NEMO_TP_HEAD=1` | Each card holds half the shared vocabulary. Both score the full set of hidden rows, returning one FP32 winner per shard and row. Greedy ties prefer the lower global token ID. Full logits are gathered on demand. Requires device picks. |
-| `XEN_NEMO_TP_BACKBONE=1` | Shard large aligned attention, dense and shared expert projections by output row. Keep recurrent and attention state local to the original layer owner. Supersedes GDP fusion. |
-| `XEN_NEMO_TP_EXPERTS=1` | Shard both matrices of GPU INT4 routed experts. Exchange hidden halves before down projection. Always use row tiers on this path. |
+| `XEN_NEMO_TP_BACKBONE=1` | Shard large aligned attention, dense and shared expert projections by output row. Keep recurrent and attention state local to the original layer owner. Use `XEN_NEMO_TP_GDP` for fusion on this path. |
+| `XEN_NEMO_TP_EXPERTS=1` | By default, shard both matrices of GPU INT4 routed experts and exchange hidden halves before down projection. See `XEN_NEMO_EP` below for whole experts. Always use row tiers on this path. |
 | `XEN_NEMO_HOT_MAP=FILE` | Load selected experts from CPU MXFP4 layers on their owning GPU. Each line is a zero-based layer ID and expert ID. Each pair of matrices costs 3.1875 MiB before scratch. **Can change outputs** due to activation and reduction rounding. |
 | `XEN_NEMO_HOT_CPU_ACT=1` | With a hot map, use host tanh and final reduction and exchange additional intermediate activations. Compare greedy output with the host-only reference. |
 | `XEN_NEMO_DRAFT_IDS=FILE` | Gather an additional MTP-only head on GPU 1. Supply distinct IDs in [0, 262144) and a count divisible by 256 and smaller than the vocabulary. Requires device picks. The target still scores the entire vocabulary. |
@@ -238,3 +238,18 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0,1 ./probe_links
 ```
 
 Check the printed device names against the intended pair. Run the offline MTP rollback jobs and the `nemochonk-` CTest cases before using a candidate. Run speed measurements with host and event profiling disabled.
+
+### Testing the three optional paths together
+
+Use the same INT8 target and `int8-v4` KV for both arms. Keep `--graphs 0`, the model directory, draft settings, context and inputs fixed. No new weights are needed. These switches affect the native CLI and server. Set them before running `--plan` too.
+
+```bash
+export XEN_NEMO_INT8=1 XEN_NEMO_KV=int8-v4 XEN_NEMO_TP_BACKBONE=1 XEN_NEMO_TP_EXPERTS=1
+export XEN_NEMO_TP_GDP=1 XEN_NEMO_EP=1 XEN_NEMO_ATTN_HEADS=auto
+```
+
+* `XEN_NEMO_TP_GDP=1` shares one activation cast, one peer input copy and one return copy across Q, K, V and gate. Each rank fuses the four INT8 projections for one to four rows. Wider batches keep separate GEMMs. The original K-splits preserve the reduction order. The extra scratch is 18 MiB per card. Requires INT8 and the TP backbone.
+* `XEN_NEMO_EP=1` changes the layout used by `XEN_NEMO_TP_EXPERTS=1`. In each GPU expert layer, IDs 0–255 run both projections on the owner and 256–511 on its peer. Only the latent rows, route IDs and a full set of result slots cross devices. The owner selects the correct slot for each route and accumulates in the original order. This avoids the hidden activation exchange. The extra scratch is about 66 MiB per card for 24 GPU layers. Uneven routing can reduce utilisation.
+* `XEN_NEMO_ATTN_HEADS=auto` shares packed KV reads across two heads before indexed attention starts. For indexed attention, one or two query rows use four heads per work group and larger batches use all 16. Each head keeps independent scores, normalisation and outputs. Use `2` for fixed pairs or `1` for the single-head default. This applies to `int8-v4` including the MTP layer. FP16 keeps its existing kernel.
+
+For the server, set `--kv int8-v4` explicitly. Unset the three switches in the second export for the control. Enable them individually before combining them. Compare the emitted token files against the control and check the rollback results from the same `bench_jobs.py --mtp` input. The `nemochonk-kv` GPU test compares paired and adaptive outputs with single-head outputs without a checkpoint. Use the real-model `nemochonk-prefix` test above for cache restoration.

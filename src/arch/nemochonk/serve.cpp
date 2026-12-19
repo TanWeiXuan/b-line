@@ -102,7 +102,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.experts_total = 28 * 512;
   p.moe_layers = 28;
   p.hot_gib = 2. * gpu * 792. / 1024 + std::max(placement.hot[0], placement.hot[1]) * (1632. / 512 / 1024);
-  const double layer_kv = double(cache_bytes(o.kv == "int8-v4")) * o.context / gib;
+  const int slots = ::xenithium::nemochonk::configured_kv_slots(o.context, o.kv == "int8-v4");
+  double layer_kv = double(cache_bytes(o.kv == "int8-v4")) * o.context / gib;
+  if (slots) {
+    constexpr auto packed = cache_bytes(true) - 128 * 2; // full FP16 index stays resident
+    layer_kv -= (o.context - slots) * packed / gib;
+    // Logical -> physical, owner, busy flags, miss list, count and eviction cursor.
+    layer_kv += (o.context + 3 * slots + 2) * sizeof(int) / gib;
+    p.cold_gib += (o.mtp.empty() ? 8 : 9) * o.context * packed / gib;
+  }
   p.kv_gib = 4 * layer_kv;
   p.state_gib = 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
   const int rows = std::max(kPrefillRows, ::xenithium::nemochonk::configured_prefill_rows());

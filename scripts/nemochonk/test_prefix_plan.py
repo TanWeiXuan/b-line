@@ -43,6 +43,20 @@ class PrefixPlanTest(unittest.TestCase):
             self.plan(kv="bf16")
         self.assertIn("NemoChonk Preview supports --kv", error.exception.stderr)
 
+    def test_streamed_kv(self):
+        control = self.plan()
+        for value in ("0", "32768"):
+            self.assertEqual(self.plan(XEN_NEMO_KV_SLOTS=value)["kv_gib"], control["kv_gib"])
+        streamed = self.plan(XEN_NEMO_KV_SLOTS="16384")
+        maps = 4 * (32768 + 3 * 16384 + 2)
+        self.assertAlmostEqual(control["kv_gib"] - streamed["kv_gib"], 4 * (16384 * 404 - maps) / 2**30, delta=.001)
+        self.assertAlmostEqual(streamed["pinned_gib"] - control["pinned_gib"], 8 * 32768 * 404 / 2**30, delta=.001)
+        self.assertEqual(streamed["kv_tokens"], control["kv_tokens"])
+        for kv, value in (("fp16", "16384"), ("int8-v4", "8192"), ("int8-v4", "16384x")):
+            with self.subTest(kv=kv, slots=value), self.assertRaises(subprocess.CalledProcessError) as error:
+                self.plan(kv=kv, XEN_NEMO_KV_SLOTS=value)
+            self.assertIn("XEN_NEMO_KV_SLOTS", error.exception.stderr)
+
     def test_pipelined(self):
         self.check_cache(chunk=1024)
         self.check_cache(chunk=4096)

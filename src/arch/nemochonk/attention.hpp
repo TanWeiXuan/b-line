@@ -19,7 +19,7 @@ struct PackedKV {
   uint8_t *values{};
   float *ks{};
   bf16 *vs{};
-  void allocate(Layer &l);
+  void allocate(Layer &l, int rows = 0, bool host = false);
   sycl::event append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const;
   // One causal segment batch, or a separate ordered sparse selection per query.
   void attend(sycl::queue &q, const float *query, const int32_t *selected, int pos, int rows,
@@ -31,6 +31,19 @@ struct PackedKV {
   }
 };
 
+// Above the working set the host copy is authoritative. Each in-order queue
+// resolves one bounded selection at a time, without a CPU readback.
+struct StreamKV {
+  int slots{};
+  PackedKV host;
+  int *location{}, *owner{}, *busy{}, *misses{};
+  unsigned *cursor{};
+  void allocate(Layer &l, int capacity);
+  void spill(Layer &l, const PackedKV &gpu, int pos) const;
+  void rewind(Layer &l, const PackedKV &gpu, int pos, int end) const;
+  void resolve(Layer &l, const PackedKV &gpu, int32_t *selected, int rows) const;
+};
+
 // NemoChonk Nano Preview, one causal sequence. The owning Layer supplies the
 // in-order queue and owns all allocations. No KV is shared between layers.
 struct Attention {
@@ -40,6 +53,8 @@ struct Attention {
   void rewind(int pos) {
     if (pos < 0 || pos > next_)
       throw std::logic_error("attention rewind outside live prefix");
+    if (stream_.slots && next_ > stream_.slots && pos != next_)
+      stream_.rewind(*owner_, packed_, pos, next_);
     next_ = pos;
   }
   // Prime the draft cache from known target pairs without computing queries.
@@ -51,6 +66,7 @@ private:
   int next_ = 0;
   HalfKV half_;
   PackedKV packed_;
+  StreamKV stream_;
   PackedKV::HeadMode head_mode_ = PackedKV::HeadMode::single;
   sycl::half *index_keys_;
   float *query_, *key_, *value_, *result_, *partials_;

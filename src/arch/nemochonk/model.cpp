@@ -955,6 +955,8 @@ struct Model::Impl {
     if (int8)
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 decode activations\n");
     std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
+    if (int slots = configured_kv_slots(ctx, v4))
+      std::fprintf(stderr, "NemoChonk KV streaming: %d GPU rows per attention layer, pinned host history\n", slots);
     int gpu_blocks = 0;
     Index idx = read_index(dir, gpu_blocks);
     auto dev = sycl::device::get_devices(sycl::info::device_type::gpu);

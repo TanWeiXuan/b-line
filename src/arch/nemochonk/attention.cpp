@@ -209,11 +209,141 @@ void PackedKV::attend(sycl::queue &q, const float *query, const int32_t *selecte
     attend_heads<1>(q, query, *this, selected, pos, rows, partials, result, events);
 }
 
-void PackedKV::allocate(Layer &l) {
-  keys = l.alloc<int8_t>(l.ctx * kDim);
-  values = l.alloc<uint8_t>(l.ctx * kDim / 2);
-  ks = l.alloc<float>(l.ctx);
-  vs = l.alloc<bf16>(l.ctx * kDim / 32);
+void PackedKV::allocate(Layer &l, int rows, bool host) {
+  if (!rows)
+    rows = l.ctx;
+  auto buffer = [&]<class T>(T *&dst, size_t n) {
+    if (!host) {
+      dst = l.alloc<T>(n);
+      return;
+    }
+    dst = sycl::aligned_alloc_host<T>(128, n, l.q);
+    if (!dst)
+      throw std::bad_alloc();
+    l.owned.push_back(dst);
+  };
+  buffer(keys, rows * kDim);
+  buffer(values, rows * kDim / 2);
+  buffer(ks, rows);
+  buffer(vs, rows * kDim / 32);
+}
+
+void StreamKV::allocate(Layer &l, int capacity) {
+  slots = capacity;
+  host.allocate(l, l.ctx, true);
+  location = l.alloc<int>(l.ctx);
+  owner = l.alloc<int>(slots);
+  busy = l.alloc<int>(slots + 1); // followed by the number of unique misses
+  misses = l.alloc<int>(slots);
+  cursor = l.alloc<unsigned>(1);
+}
+
+static void copy_prefix(sycl::queue &q, const PackedKV &dst, const PackedKV &src, int n) {
+  if (!n)
+    return;
+  q.copy(src.keys, dst.keys, n * kDim);
+  q.copy(src.values, dst.values, n * kDim / 2);
+  q.copy(src.ks, dst.ks, n);
+  q.copy(src.vs, dst.vs, n * kDim / 32);
+}
+
+// The short path uses identity addressing until the first overflowing batch.
+// Transfer the live prefix just once, then append directly into pinned RAM.
+void StreamKV::spill(Layer &l, const PackedKV &gpu, int pos) const {
+  copy_prefix(l.q, host, gpu, pos);
+  const auto s = *this;
+  l.q.parallel_for(sycl::range<1>(l.ctx), [=](sycl::id<1> id) {
+    const int i = id[0];
+    s.location[i] = i < pos ? i : -1;
+    if (i < s.slots)
+      s.owner[i] = s.location[i];
+    if (i == 0)
+      *s.cursor = pos;
+  });
+}
+
+// Rolled-back rows can be rewritten by the verifier or a new conversation.
+// Returning to the short path also restores the unindexed dense prefix.
+void StreamKV::rewind(Layer &l, const PackedKV &gpu, int pos, int end) const {
+  if (pos <= slots) {
+    copy_prefix(l.q, gpu, host, pos);
+    return;
+  }
+  const auto s = *this;
+  l.q.parallel_for(sycl::range<1>(end - pos), [=](sycl::id<1> id) {
+    const int p = pos + id[0], slot = s.location[p];
+    if (slot >= 0) {
+      s.owner[slot] = -1;
+      s.location[p] = -1;
+    }
+  });
+}
+
+template <class T>
+using DeviceAtomic = sycl::atomic_ref<T, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>;
+
+void StreamKV::resolve(Layer &l, const PackedKV &gpu, int32_t *selected, int rows) const {
+  // No selection may be evicted until every head has finished reading it.
+  // Even completely disjoint rows fit by construction.
+  if (rows < 1 || rows > slots / kTop)
+    throw std::logic_error("NemoChonk KV working set exceeded");
+  const auto s = *this;
+  const int n = rows * kTop;
+  l.q.memset(busy, 0, (slots + 1) * sizeof(int));
+  auto mark = l.q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+    const int i = id[0], p = selected[i + i / kTop];
+    int slot = -1;
+    if (DeviceAtomic<int>(s.location[p]).compare_exchange_strong(slot, -2)) {
+      const int m = DeviceAtomic<int>(s.busy[s.slots]).fetch_add(1);
+      s.misses[m] = p;
+    } else if (slot >= 0) {
+      DeviceAtomic<int>(s.busy[slot]).store(1);
+    }
+  });
+  l.record(mark, "kv_mark");
+
+  // One subgroup per missing row. Tickets skip protected hits. As hits +
+  // unique misses <= slots, at most one full turn of tickets is issued.
+  // Power-of-two capacities keep the order intact across unsigned wrap.
+  const int groups = std::min(n, 2048);
+  auto fetch = l.q.parallel_for(sycl::nd_range<1>(groups * kSG, kWG),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
+        auto sg = it.get_sub_group();
+        const int lane = sg.get_local_linear_id();
+        for (int m = it.get_global_linear_id() / kSG; m < s.busy[s.slots]; m += groups) {
+          const int p = s.misses[m];
+          int dst = 0;
+          if (!lane) {
+            do {
+              dst = DeviceAtomic<unsigned>(*s.cursor).fetch_add(1) & (s.slots - 1);
+            } while (s.busy[dst]);
+            const int old = s.owner[dst];
+            if (old >= 0)
+              s.location[old] = -1;
+            s.location[p] = dst;
+            s.owner[dst] = p;
+            gpu.ks[dst] = s.host.ks[p];
+          }
+          dst = sycl::group_broadcast(sg, dst, 0);
+          if (lane < 8)
+            gpu.vs[dst * 8 + lane] = s.host.vs[p * 8 + lane];
+#pragma unroll
+          for (int j = lane; j < kDim; j += kSG)
+            gpu.keys[dst * kDim + j] = s.host.keys[p * kDim + j];
+#pragma unroll
+          for (int j = lane; j < kDim / 2; j += kSG)
+            gpu.values[dst * kDim / 2 + j] = s.host.values[p * kDim / 2 + j];
+        }
+      });
+  l.record(fetch, "kv_fetch");
+  // Preserve logical top-k order. The existing attention kernels see only
+  // device addresses and perform the same floating-point reductions.
+  auto remap = l.q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+    const int i = id[0], j = i + i / kTop;
+    selected[j] = s.location[selected[j]];
+  });
+  l.record(remap, "kv_remap");
 }
 
 // Match QSA's int8-v4 quantizer. Each subgroup covers one 32-value group,
@@ -256,8 +386,11 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
   if (l.ctx < 1 || l.ctx > (1 << 20) || !l.q.is_in_order()) {
     throw std::invalid_argument("invalid NemoChonk attention context or queue");
   }
+  const int slots = configured_kv_slots(l.ctx, v4);
   if (v4) {
-    packed_.allocate(l);
+    packed_.allocate(l, slots);
+    if (slots)
+      stream_.allocate(l, slots);
     if (const char *flag = std::getenv("XEN_NEMO_ATTN_HEADS")) {
       const std::string_view mode(flag);
       if (mode == "auto")
@@ -302,7 +435,11 @@ void Attention::append(Layer &l, const float *x, int pos, int rows) {
   l.mv("attn_k.weight", x, key_, rows);
   l.mv("attn_v.weight", x, value_, rows);
   if (packed_.keys) {
-    l.record(packed_.append(l.q, key_, value_, pos, rows), "kv_store");
+    const bool spill = stream_.slots && pos + rows > stream_.slots;
+    if (spill && pos <= stream_.slots)
+      stream_.spill(l, packed_, pos);
+    const auto &kv = spill ? stream_.host : packed_;
+    l.record(kv.append(l.q, key_, value_, pos, rows), "kv_store");
   } else {
     auto *keys = half_.keys + pos * kDim;
     auto *values = half_.values + pos * kDim;
@@ -342,7 +479,18 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     auto *queries = query_ + r * kHeads * kDim;
     auto *result = result_ + r * kHeads * kDim;
     auto *selection = sparse ? selected_ : nullptr;
-    if (packed_.keys)
+    if (stream_.slots && next_ > stream_.slots) {
+      // A physical batch can select many more unique positions than fit.
+      // Split only the gather and attention, keeping the index scan batched.
+      const int tile = stream_.slots / kTop;
+      for (int j = 0; j < n; j += tile) {
+        const int count = std::min(tile, n - j);
+        auto *ids = selection + j * (kTop + 1);
+        stream_.resolve(l, packed_, ids, count);
+        packed_.attend(l.q, queries + j * kHeads * kDim, ids, start + j, count, partials_,
+                       result + j * kHeads * kDim, l.events, head_mode_);
+      }
+    } else if (packed_.keys)
       packed_.attend(l.q, queries, selection, start, n, partials_, result, l.events, head_mode_);
     else
       attend_heads<1>(l.q, queries, half_, selection, start, n, partials_, result, l.events);

@@ -117,10 +117,56 @@ void project(const uint8_t *stack, const float *input, float *output, const int 
   }
 }
 
+#if defined(__AVX512BW__)
+// A full eight-route down tile has 128 KiB of input. Load each input pair
+// once for two adjacent output channels (four on narrower bins), retaining
+// 16 or fewer accumulators and each original dot product's dependency chain.
+template <bool Up, int R>
+void panel(const uint8_t *matrix, const float *input, float *output, const int *slots) {
+  constexpr int k = Up ? 768 : 4096, n = Up ? 4096 : 768;
+  constexpr int cols = R > 4 ? 2 : 4, stride = k / 32 * 17;
+  const auto table = _mm512_load_ps(lut);
+  for (int j = 0; j < n; j += cols) {
+    __m512 acc[cols][R]{};
+    for (int col = 0; col < k; col += 32) {
+      __m512 lo[cols], hi[cols], scale[cols];
+#pragma unroll
+      for (int t = 0; t < cols; ++t) {
+        const auto *p = matrix + (j + t) * stride + col / 32 * 17;
+        auto z = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 1)));
+        lo[t] = _mm512_permutexvar_ps(z, table);
+        hi[t] = _mm512_permutexvar_ps(_mm512_srli_epi32(z, 4), table);
+        scale[t] = _mm512_castsi512_ps(_mm512_set1_epi32(int(p[0]) << 23));
+      }
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        const float *x = input + (Up ? slots[i] / 10 : i) * k + col;
+        const auto a = _mm512_loadu_ps(x), b = _mm512_loadu_ps(x + 16);
+#pragma unroll
+        for (int t = 0; t < cols; ++t) {
+          auto pair = _mm512_fmadd_ps(lo[t], a, _mm512_mul_ps(hi[t], b));
+          acc[t][i] = _mm512_fmadd_ps(pair, scale[t], acc[t][i]);
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < cols; ++t)
+      for (int i = 0; i < R; ++i) {
+        float v = _mm512_reduce_add_ps(acc[t][i]);
+        if constexpr (Up) {
+          v = v <= 0.f ? 0.f : 16.f * std::tanh(v / 16.f);
+          v *= v;
+        }
+        output[(Up ? i : slots[i]) * n + j + t] = v;
+      }
+  }
+}
+#endif
+
 // Give the whole bin to one worker. Only the projected 768-vectors
 // survive until the ordered reduction, even with 1,024 prompt rows.
 void fused_bins(const uint8_t *up, const uint8_t *down, const float *input, float *output,
-                const int *ids, const int *order, const Bin *bins, int size) {
+                const int *ids, const int *order, const Bin *bins, int size, bool paired) {
   alignas(64) thread_local float mid[8 * 4096];
 #pragma omp for schedule(dynamic, 1)
   for (int i = 0; i < size; ++i) {
@@ -128,6 +174,13 @@ void fused_bins(const uint8_t *up, const uint8_t *down, const float *input, floa
     const int *slots = order + b.start;
     const size_t offset = size_t(ids[slots[0]]) * 4096 * 408;
     by_size(b.count, [&]<int R>() {
+#if defined(__AVX512BW__)
+      if (paired) {
+        panel<true, R>(up + offset, input, mid, slots);
+        panel<false, R>(down + offset, mid, output, slots);
+        return;
+      }
+#endif
       tile<true, R, true>(up + offset, input, mid, slots, 0);
       tile<false, R, true>(down + offset, mid, output, slots, 0);
     });
@@ -172,7 +225,8 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
       if (unsigned(ids[i]) >= 512)
         throw std::runtime_error("invalid CPU expert");
     thread_local std::vector<float> scratch;
-    const int mid_size = options.fused ? 0 : count * 4096;
+    const bool fused = options.fused || options.panel;
+    const int mid_size = fused ? 0 : count * 4096;
     scratch.resize(mid_size + (resident ? 0 : count * 768));
     auto *mid = scratch.data();
     auto *result = resident ? out : mid + mid_size;
@@ -216,8 +270,8 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
     const int threads = options.split_team ? 4 : 8;
 #pragma omp parallel num_threads(threads)
     {
-      if (options.fused) {
-        fused_bins(up, down, latent, result, ids, order, bins, nb);
+      if (fused) {
+        fused_bins(up, down, latent, result, ids, order, bins, nb, options.panel);
       } else {
         project<true>(up, latent, mid, ids, order, bins, nb);
         project<false>(down, mid, result, ids, order, bins, nb);

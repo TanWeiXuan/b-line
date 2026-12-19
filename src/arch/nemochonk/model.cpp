@@ -472,7 +472,7 @@ struct Block {
   std::vector<int> h_ids;
   std::vector<float> h_weights;
   HostPrefill host_prefill{enabled("XEN_NEMO_HOST_EIGHT"), enabled("XEN_NEMO_HOST_COUNT"),
-                                 enabled("XEN_NEMO_HOST_FUSED")};
+                                 enabled("XEN_NEMO_HOST_FUSED"), false, enabled("XEN_NEMO_HOST_PANEL")};
   const bool fuse_streams = enabled("XEN_NEMO_FUSE_STREAMS");
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,

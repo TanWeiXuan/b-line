@@ -333,7 +333,7 @@ Experts::~Experts() {
 }
 
 void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows,
-                   KernelTimes *events) {
+                   KernelTimes *events, KernelTimes *peer_events) {
   if (rows < 1 || rows > kRows)
     throw std::invalid_argument("bad expert row count");
   auto &s = *impl_;
@@ -359,11 +359,13 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     auto ready = s.q.ext_oneapi_submit_barrier();
     p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
     p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
-    make_bins(p.q, p.ids, rows, p.bins, nullptr);
-    auto activate = [&](Impl &t, const int *route_ids, const float *input, bf16 *dst) {
+    auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr);
+    if (peer_events)
+      peer_events->add(peer_bins, "expert_bins");
+    auto activate = [&](Impl &t, const int *route_ids, const float *input, bf16 *dst, KernelTimes *stats) {
       auto up = project_bins<true, true, true>(t.q, t.up, route_ids, t.bins, rows, input, nullptr, t.pre);
-      if (events)
-        events->add(up, "expert_up");
+      if (stats)
+        stats->add(up, "expert_up");
       auto *src = t.pre;
       return t.q.parallel_for(sycl::range<1>(plane), [=](sycl::id<1> j) {
         float z = 16.0f * sycl::tanh(src[j] * 0.0625f);
@@ -372,17 +374,19 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
         dst[j] = bf16(z * z);
       });
     };
-    auto lo = activate(s, ids, latent, s.hidden);
-    auto hi = activate(p, p.ids, p.input, p.hidden + plane);
+    auto lo = activate(s, ids, latent, s.hidden, events);
+    auto hi = activate(p, p.ids, p.input, p.hidden + plane, peer_events);
     s.q.memcpy(s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
     p.q.memcpy(p.hidden, s.hidden, plane * sizeof(bf16), lo);
     auto down = project_bins<false, true, true>(s.q, s.down, ids, s.bins, rows, nullptr, s.hidden, s.values);
     auto other = project_bins<false, true, true>(p.q, p.down, p.ids, p.bins, rows, nullptr, p.hidden, p.values);
     if (events) {
       events->add(lo, "expert_act");
-      events->add(hi, "expert_act");
       events->add(down, "expert_down");
-      events->add(other, "expert_down");
+    }
+    if (peer_events) {
+      peer_events->add(hi, "expert_act");
+      peer_events->add(other, "expert_down");
     }
     const int half = count * (kLatent / 2);
     s.q.memcpy(s.values + half, p.values, half * sizeof(float), other);

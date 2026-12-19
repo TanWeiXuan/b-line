@@ -422,6 +422,7 @@ struct Block {
   std::unique_ptr<Gdp> gdp;
   std::unique_ptr<Attention> att;
   std::unique_ptr<Experts> experts;
+  KernelTimes *expert_peer_events = nullptr;
   std::optional<MtpExperts> gpu_mtp;
   std::unique_ptr<HotExperts> hot;
   float *x, *y, *skip, *hidden, *z, *logits, *weights, *reduced, *routed;
@@ -561,7 +562,7 @@ struct Block {
       gpu_mtp->step(l.q, z, ids, weights, reduced, l.events);
     } else if (experts) {
       router(rows);
-      experts->step(z, ids, weights, reduced, rows, l.events);
+      experts->step(z, ids, weights, reduced, rows, l.events, expert_peer_events);
     }
     if (hot)
       hot->start(l, rows, ids, z);
@@ -822,6 +823,7 @@ struct Model::Impl {
       auto *events = &times[card][decoding];
       for (int i = card * 20; i < end; ++i) {
         blocks[i]->l.events = events;
+        blocks[i]->expert_peer_events = &peer_times[1 - card][decoding];
         if (blocks[i]->peer)
           blocks[i]->peer->events = &peer_times[1 - card][decoding];
       }

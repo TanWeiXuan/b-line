@@ -22,7 +22,7 @@ struct Experts {
   // ids[10] are indices in [0,512). weights[10] already include the router's
   // normalization and routed scale. latent[768] and out[768] may alias.
   void step(const float *latent, const int *ids, const float *weights, float *out, int rows = 1,
-            KernelTimes *events = nullptr);
+            KernelTimes *events = nullptr, KernelTimes *peer_events = nullptr);
 
 private:
   struct Impl;

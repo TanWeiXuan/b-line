@@ -26,8 +26,8 @@ void check(const serve::Options &o) {
     throw serve::OptionError("NemoChonk requires a fixed layer split over devices 0 and 1");
   if (o.kv != "fp16" && o.kv != "int8-v4")
     throw serve::OptionError("NemoChonk Preview supports --kv fp16 or int8-v4");
-  if (o.slots != 1 || o.context < 128 || o.context > 32768)
-    throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..32768");
+  if (o.slots != 1 || !context_supported(o.context, 128))
+    throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..262144");
   if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.lookup))
     throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --lookup 0");
   if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||

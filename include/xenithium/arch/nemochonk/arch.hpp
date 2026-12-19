@@ -17,6 +17,13 @@ inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   return ((blocks == 10 || blocks == 12) && (both("B60") || both("B70"))) || (blocks == 14 && both("B70"));
 }
 
+// One context ceiling for the planner, the server options and the runtime. Above 32,768 only a pair of
+// B70s has been run (lookups at 65,024, 130,560 and 250,000 tokens). Use --plan to see what fits.
+inline constexpr int64_t kMaxContext = 262144;
+inline constexpr bool context_supported(int64_t context, int64_t least = 1) {
+  return context >= least && context <= kMaxContext;
+}
+
 // One MQA row per attention block, including the separate FP16 sparse index.
 // Packed keys use one FP32 scale, values use eight BF16 scales.
 inline constexpr int64_t cache_bytes(bool v4) {

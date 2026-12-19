@@ -74,6 +74,8 @@ static void check_cpu_routes() {
 
 int main() try {
   using arch::nemochonk::supported_pair;
+  using arch::nemochonk::cache_bytes, arch::nemochonk::context_supported, arch::nemochonk::device_scratch;
+  using arch::nemochonk::kMaxContext, arch::nemochonk::kPrefillRows;
   constexpr auto b60 = "Intel(R) Arc(TM) Pro B60 Graphics", b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
   check(supported_pair(b60, b60, 10) && supported_pair(b70, b70, 10), "mixed placement");
   check(supported_pair(b60, b60, 12) && supported_pair(b70, b70, 12) && !supported_pair(b60, b70, 12) &&
@@ -96,6 +98,17 @@ int main() try {
   check(dense_bytes("token_embd.weight", true, 16, 1, 4096, true) == 0 &&
             dense_bytes("ffn_up_exps.weight", false, 16, 512, 4096, true) == 0,
         "exclude host embeddings and separately counted experts");
+  // The planner, the server and the runtime share one context ceiling. Per card: four attention blocks, one
+  // cache row and one 32-row rank column per token.
+  check(context_supported(kMaxContext) && !context_supported(kMaxContext + 1) && !context_supported(0) &&
+            context_supported(128, 128) && !context_supported(127, 128) && kMaxContext == 262144,
+        "context ceiling");
+  check(4 * cache_bytes(false) * kMaxContext == 1342177280 && 4 * cache_bytes(true) * kMaxContext == 692060160,
+        "cache bytes per card at the ceiling");
+  for (int card = 0; card < 2; ++card)
+    check(device_scratch(card, kMaxContext, 4, 14, 0, 0) - device_scratch(card, 32768, 4, 14, 0, 0) ==
+              4 * int64_t(kPrefillRows) * (kMaxContext - 32768) * 4,
+          "scratch grows by the rank columns only");
   check_cpu_routes();
   const auto &entries = model::arch_registry();
   check(std::count_if(entries.begin(), entries.end(),

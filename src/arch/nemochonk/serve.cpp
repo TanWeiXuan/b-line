@@ -97,6 +97,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const bool shared = rows > kPrefillRows;
   const int expert_buffers = shared ? 1 : gpu;
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
+  const int bin_rows = ::xenithium::nemochonk::configured_bin_rows();
+  p.scratch_gib += expert_buffers * (placement.tp_experts ? 2. : 1.) * rows * 10 * (bin_rows - 4) * sizeof(int) / gib;
   if (placement.tp_experts)
     p.scratch_gib += expert_buffers * 4. / 1024 * rows / kPrefillRows;
   if (placement.whole_experts)

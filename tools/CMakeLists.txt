@@ -26,6 +26,14 @@ xenithium_tool(xenithium-ds41-pipe HOST SOURCES ../src/arch/ds41/pipeline_main.c
 target_include_directories(xenithium-ds41-pipe PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels)
 target_compile_definitions(xenithium-ds41-pipe PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_tool(xenithium-inspect HOST SOURCES inspect/main.cpp LIBS xenithium_model)
+# nemo arch host forward (M1 port): greedy + per-step logits from token ids, for the llama.cpp reference comparison.
+xenithium_tool(xenithium-nemo-forward HOST SOURCES nemo-forward/main.cpp LIBS xenithium_model)
+
+
+# muse arch host forward (M1 / CPU preview): Muse-Glimmer-1.5-30B text-only, greedy decode; tokenizes a prompt
+# with the checkpoint's tokenizer (GPT-4o word pattern + ignore_merges) or takes token ids; dumps logits for the
+# reference comparison (tests/muse_ref.py --compare-ref).
+xenithium_tool(xenithium-muse-forward HOST SOURCES muse-forward/main.cpp LIBS xenithium_model xenithium_text)
 
 # A chat-format golden from the engine's Jinja interpreter over a checkpoint's chat template (or --check one).
 xenithium_tool(xenithium-gen-chat-golden HOST SOURCES gen_chat_golden/main.cpp LIBS xenithium_model xenithium_text)

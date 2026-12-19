@@ -277,7 +277,27 @@ void test_qwen4_markup(const tx::Tokenizer &tok) {
   CHECK(tok.decode({think, A, end, im_end}, true) == "<think>A</think>", "qwen4: decode(skip) == the stream");
 }
 
-int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false, bool qwen4 = false) {
+// Muse-Glimmer-1.5: 2048 added special tokens, BOS post-processor (not part of encode()), all specials dropped by
+// skip_special. The GPT-4o word pattern's markup is plain text ("<|eot|>", "<|begin_of_text|>": special).
+void test_detokenizer_muse(const tx::Tokenizer &tok) {
+  const int32_t A = tok.token_id("A"), bos = tok.token_id("<|begin_of_text|>"), eot = tok.token_id("<|eot|>"),
+                e2 = tok.token_id(byte_token(0xE2)), x82 = tok.token_id(byte_token(0x82)), xac = tok.token_id(byte_token(0xAC)),
+                xff = tok.token_id(byte_token(0xFF));
+  CHECK(bos == 200000 && eot == 200008 && A >= 0 && e2 >= 0 && x82 >= 0 && xac >= 0 && xff >= 0, "muse: ids found");
+  CHECK(tok.is_special(bos) && tok.is_special(eot) && !tok.is_special(A), "muse: special flags");
+  CHECK(tok.token_id("\xC4\xA0the") >= 0 && tok.token_id("no-such-token-xyz") == -1, "muse: token_id vocab form");
+  CHECK(tok.encode("Hello").front() != bos, "muse: encode does not prepend BOS");
+  std::vector<std::string> steps;
+  CHECK(stream(tok, {A, e2, x82, xac, A}, false, &steps) == "A\xE2\x82\xAC" "A", "muse: split euro");
+  CHECK(steps.size() == 5 && steps[0] == "A" && steps[1].empty() && steps[2].empty() && steps[3] == "\xE2\x82\xAC", "muse: split euro steps");
+  steps.clear();
+  CHECK(stream(tok, {xff, A}, false, &steps) == "\xEF\xBF\xBD" "A" && steps[0] == "\xEF\xBF\xBD", "muse: invalid byte");
+  CHECK(stream(tok, {A, eot, A}, true) == "AA", "muse: skip special");
+  CHECK(stream(tok, {A, eot, A}, false) == "A<|eot|>A", "muse: keep special");
+  CHECK(tok.decode({A, bos, eot, A}, true) == "AA", "muse: decode skip");
+}
+
+int run_model(const std::string &model, const std::string &golden_path, bool sp, bool flint = false, bool qwen4 = false, bool tekken = false) {
   if (!exists(model + "/tokenizer.json") && !exists(model + "/tokenizer-compat/tokenizer.json")) {
     std::printf("SKIP golden: %s/tokenizer.json not found (set XENITHIUM_TOKENIZER_MODEL%s)\n", model.c_str(), sp ? "_SP" : "");
     return 0;
@@ -352,6 +372,7 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
 
   if (sp) test_detokenizer_sp(tok);
   else if (qwen4) test_qwen4_markup(tok);
+  else if (tekken) test_detokenizer_muse(tok);
   else test_detokenizer(tok, flint);
   CHECK(!tok.encode("\xFF\xE2\x82" "abc").empty(), "invalid UTF-8 input encodes (as U+FFFD)");
 
@@ -359,11 +380,11 @@ int run_model(const std::string &model, const std::string &golden_path, bool sp,
   if (!sp) {
     std::string js = read_all(model + "/tokenizer.json");
     if (js.empty()) js = read_all(model + "/tokenizer-compat/tokenizer.json");  // Qwen4's layout
-    const std::string mark = flint ? R"(\\p{N}{1,3})" : R"(\\p{N}| ?)";
+    const std::string mark = (flint || tekken) ? R"(\\p{N}{1,3})" : R"(\\p{N}| ?)";
     size_t at = js.find(mark);
     CHECK(at != std::string::npos, "pattern located in tokenizer.json");
     if (at != std::string::npos) {
-      js.replace(at, mark.size(), flint ? R"(\\p{N}{1,4})" : " ?");
+      js.replace(at, mark.size(), (flint || tekken) ? R"(\\p{N}{1,4})" : " ?");
       const char *tmp = std::getenv("TMPDIR");
       std::string tmpl = std::string(tmp ? tmp : "/tmp") + "/xenithium-tok-XXXXXX";
       std::vector<char> buf(tmpl.begin(), tmpl.end());
@@ -446,6 +467,10 @@ int main() {
       q4 = std::string(home ? home : "") + "/models-qwen4/Qwen4-35B-A3B";
     rc |= run_model(q4, golden("XENITHIUM_TOKENIZER_GOLDEN_QWEN4", "tokenizer_golden_qwen4.json"), false, false, true);
   }
+  // Muse-Glimmer-1.5-30B: GPT-4o word pattern + ignore_merges, 2048 added specials; XENITHIUM_TOKENIZER_MODEL_MUSE overrides
+  const char *env_muse = std::getenv("XENITHIUM_TOKENIZER_MODEL_MUSE");
+  rc |= run_model(env_muse ? env_muse : models + "muse-int4", golden("XENITHIUM_TOKENIZER_GOLDEN_MUSE", "tokenizer_golden_muse.json"), false,
+                  false, false, true);
   std::printf("tokenizer: %d checks, %d failed\n", g_checks, g_failures);
   return (g_failures || rc) ? 1 : 0;
 }

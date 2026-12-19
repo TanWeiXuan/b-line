@@ -50,14 +50,21 @@ public:
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 0.; }
-  bool layer_split() const override { return true; }
+  bool layer_split() const override {
+    // A hybrid prompt can be layer-owned while decode still runs TP2.
+    using ::xenithium::nemochonk::prefill_option;
+    return !prefill_option("XEN_NEMO_TP_BACKBONE") && !prefill_option("XEN_NEMO_TP_EXPERTS") &&
+           !prefill_option("XEN_NEMO_TP_HEAD");
+  }
   std::string drafter() const override { return model_.draft_depth(1) ? "mtp" : "none"; }
   std::vector<server::Device> devices() const override {
     std::vector<server::Device> result;
     for (auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
-      auto bytes = d.get_info<sycl::info::device::global_mem_size>();
-      result.push_back(
-          {d.get_info<sycl::info::device::name>(), bytes, 24, {}, d.get_info<sycl::info::device::driver_version>()});
+      const auto name = d.get_info<sycl::info::device::name>();
+      const auto bytes = d.get_info<sycl::info::device::global_mem_size>();
+      const auto *spec = util::identify_card(0, name, 0, bytes).spec;
+      result.push_back({name, bytes, util::nominal_vram_gb(spec, bytes), {},
+                        d.get_info<sycl::info::device::driver_version>()});
     }
     return result;
   }

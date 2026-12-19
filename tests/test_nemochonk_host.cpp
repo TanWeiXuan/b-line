@@ -93,7 +93,8 @@ static void check_cpu_routes() {
           "grouped CPU routes differ from one row");
   }
   for (int n = 5; n <= rows; ++n)
-    for (auto policy : {nemochonk::HostPrefill{true, false}, {false, true}, {true, true}}) {
+    for (auto policy : {nemochonk::HostPrefill{true, false}, {false, true}, {true, true},
+                        {false, false, true}, {true, true, true}}) {
       nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), grouped.data(), n,
                           nullptr, policy);
       check(!std::memcmp(single.data(), grouped.data(), n * k * sizeof(float)), "wide CPU grouping mismatch");
@@ -123,6 +124,11 @@ static void check_cpu_routes() {
   nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), mixed.data(), rows, resident.data());
   for (int i = 0; i < rows * routes * k; ++i)
     check(mixed[i] == (resident[ids[i / k]] < 0 ? all[i] : -1.f), "cold expert slot");
+  std::fill(mixed.begin(), mixed.end(), -1.f);
+  nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), mixed.data(), rows,
+                      resident.data(), {true, true, true});
+  for (int i = 0; i < rows * routes * k; ++i)
+    check(mixed[i] == (resident[ids[i / k]] < 0 ? all[i] : -1.f), "fused cold expert slot");
   std::fill(resident.begin(), resident.end(), 0);
   std::fill(mixed.begin(), mixed.end(), -1.f);
   nemochonk::host_moe(nullptr, nullptr, x.data(), ids.data(), mass.data(), mixed.data(), 1, resident.data());

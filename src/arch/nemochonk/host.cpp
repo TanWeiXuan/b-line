@@ -40,17 +40,17 @@ template <int N> inline float dot(const uint8_t *p, const float *x) {
 }
 // One packed matrix row shared by up to eight routes. Retain the original
 // pairwise FMA and reduction order for each input independently.
-template <bool Up, int R>
+template <bool Up, int R, bool Local = false>
 void tile(const uint8_t *matrix, const float *input, float *output, const int *slots, int start) {
   constexpr int k = Up ? 768 : 4096;
   constexpr int n = Up ? 4096 : 768;
   const float *x[R];
   float *y[R];
   for (int i = 0; i < R; ++i) {
-    x[i] = input + (Up ? slots[i] / 10 : slots[i]) * k;
-    y[i] = output + slots[i] * n;
+    x[i] = input + (Up ? slots[i] / 10 : Local ? i : slots[i]) * k;
+    y[i] = output + (Up && Local ? i : slots[i]) * n;
   }
-  for (int j = start; j < start + n / 4; ++j) {
+  for (int j = start; j < start + (Local ? n : n / 4); ++j) {
     auto *p = matrix + j * (k / 32 * 17);
     float sum[R];
 #if defined(__AVX512BW__)
@@ -117,6 +117,23 @@ void project(const uint8_t *stack, const float *input, float *output, const int 
   }
 }
 
+// Give the whole bin to one worker. Only the projected 768-vectors
+// survive until the ordered reduction, even with 1,024 prompt rows.
+void fused_bins(const uint8_t *up, const uint8_t *down, const float *input, float *output,
+                const int *ids, const int *order, const Bin *bins, int size) {
+  alignas(64) thread_local float mid[8 * 4096];
+#pragma omp for schedule(dynamic, 1)
+  for (int i = 0; i < size; ++i) {
+    const auto b = bins[i];
+    const int *slots = order + b.start;
+    const size_t offset = size_t(ids[slots[0]]) * 4096 * 408;
+    by_size(b.count, [&]<int R>() {
+      tile<true, R, true>(up + offset, input, mid, slots, 0);
+      tile<false, R, true>(down + offset, mid, output, slots, 0);
+    });
+  }
+}
+
 } // namespace
 // Use the same compiler flags, tanh and route multiply-add order as the
 // host-only reference. Host IDs have been checked before indexing resident.
@@ -155,9 +172,10 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
       if (unsigned(ids[i]) >= 512)
         throw std::runtime_error("invalid CPU expert");
     thread_local std::vector<float> scratch;
-    scratch.resize(count * (resident ? 4096 : 4096 + 768));
+    const int mid_size = options.fused ? 0 : count * 4096;
+    scratch.resize(mid_size + (resident ? 0 : count * 768));
     auto *mid = scratch.data();
-    auto *result = resident ? out : mid + count * 4096;
+    auto *result = resident ? out : mid + mid_size;
     int order[kMaxRows * 10];
     int cold = 0;
     if (options.counting) {
@@ -195,8 +213,12 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
     }
 #pragma omp parallel num_threads(8)
     {
-      project<true>(up, latent, mid, ids, order, bins, nb);
-      project<false>(down, mid, result, ids, order, bins, nb);
+      if (options.fused) {
+        fused_bins(up, down, latent, result, ids, order, bins, nb);
+      } else {
+        project<true>(up, latent, mid, ids, order, bins, nb);
+        project<false>(down, mid, result, ids, order, bins, nb);
+      }
 #pragma omp for schedule(static)
       for (int j = 0; j < (resident ? 0 : rows * 768); ++j) {
         float v = 0;

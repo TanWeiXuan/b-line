@@ -1,5 +1,6 @@
 #pragma once
 #include "layer.hpp"
+#include "prefill_trace.hpp"
 #include "mtp_experts.hpp"
 #include <algorithm>
 #include <array>
@@ -11,28 +12,33 @@ namespace xenithium::nemochonk {
 template <int slots, int experts> struct StagingSlabs {
   static_assert(slots > 0 && experts > 0 && experts <= 512);
   static constexpr size_t bytes = MtpExperts::stack_bytes / 512;
+  static constexpr int wave = 128; // at most 1024 hidden rows, regardless of routing skew
+  static constexpr int max_tiles(int rows) { return rows * 10 / StagedTile::width + slots; }
   static constexpr size_t scratch(int rows) {
-    return 2 * (2 * slots * bytes + 512 * sizeof(int)) + rows * MtpExperts::scratch_bytes;
+    return 2 * (2 * slots * bytes + max_tiles(rows) * sizeof(StagedTile)) +
+           (wave * StagedTile::width * 4096 + rows * 10 * 768) * sizeof(float);
   }
   struct Slab {
     uint8_t *up, *down;
-    int *map;
-    std::array<int, 512> host;
+    StagedTile *tiles;
+    std::vector<StagedTile> host;
     std::optional<sycl::event> uploaded, consumed;
   };
+  int capacity;
   Layer storage;
   sycl::queue copy;
   Slab slabs[2];
   float *hidden, *values;
 
   StagingSlabs(sycl::queue &q, int capacity)
-      : storage(q, -1, 0), copy(q.get_context(), q.get_device(), sycl::property::queue::in_order{}) {
+      : capacity(capacity), storage(q, -1, 0), copy(q.get_context(), q.get_device(), sycl::property::queue::in_order{}) {
     for (auto &s : slabs) {
       s.up = storage.alloc<uint8_t>(slots * bytes);
       s.down = storage.alloc<uint8_t>(slots * bytes);
-      s.map = storage.alloc<int>(512);
+      s.tiles = storage.alloc<StagedTile>(max_tiles(capacity));
+      s.host.reserve(max_tiles(capacity));
     }
-    hidden = storage.alloc<float>(capacity * 10 * 4096);
+    hidden = storage.alloc<float>(wave * StagedTile::width * 4096);
     values = storage.alloc<float>(capacity * 10 * 768);
   }
   ~StagingSlabs() {
@@ -41,6 +47,9 @@ template <int slots, int experts> struct StagingSlabs {
   }
 
   void run(Layer &l, const int *ids, int *host_ids, const float *input, const float *weights, float *out, int rows) {
+    if (rows < 1 || rows > capacity || storage.q != l.q)
+      throw std::invalid_argument("bad staged rows or queue");
+    const auto start = prompt_trace ? PrefillTrace::Clock::now() : PrefillTrace::Clock::time_point{};
     auto stack = [&](const char *name) {
       const auto &t = l.tensors.at(name);
       if (t.bytes != bytes * experts || t.experts != experts)
@@ -50,29 +59,46 @@ template <int slots, int experts> struct StagingSlabs {
     const auto *up = stack("ffn_up_exps.weight"), *down = stack("ffn_down_exps.weight");
     auto &q = l.q;
     q.memcpy(host_ids, ids, rows * 10 * sizeof(int)).wait_and_throw();
-    std::array<bool, 512> selected{};
-    for (int i = 0; i < rows * 10; ++i) {
+    // One pass builds stable linked lists without scanning every route
+    // for every expert. Reverse insertion retains ascending route order.
+    std::array<int, experts> head;
+    head.fill(-1);
+    std::vector<int> next(rows * 10);
+    for (int i = rows * 10 - 1; i >= 0; --i) {
       if (unsigned(host_ids[i]) >= experts)
         throw std::runtime_error("invalid staged expert ID");
-      selected[host_ids[i]] = true;
+      next[i] = head[host_ids[i]];
+      head[host_ids[i]] = i;
     }
     std::array<int, 512> order;
     int count = 0;
-    for (int i = 0; i < 512; ++i)
-      if (selected[i])
+    for (int i = 0; i < experts; ++i)
+      if (head[i] >= 0)
         order[count++] = i;
     for (int first = 0; first < count; first += slots) {
       auto &s = slabs[(first / slots) % 2];
-      // Host and device maps have different lifetimes. Only the copy
+      // Host and device worklists have different lifetimes. Only the copy
       // queue waits for the previous consumer of this weight slab.
       if (s.uploaded)
         s.uploaded->wait_and_throw();
       if (s.consumed)
         copy.ext_oneapi_submit_barrier({*s.consumed});
-      s.host.fill(-1);
+      s.host.clear();
       const int n = std::min(slots, count - first);
-      for (int i = 0; i < n; ++i)
-        s.host[order[first + i]] = i;
+      for (int i = 0; i < n; ++i) {
+        for (int j = head[order[first + i]]; j >= 0;) {
+          StagedTile tile{i, 0, {}};
+          while (j >= 0 && tile.count < StagedTile::width) {
+            tile.routes[tile.count++] = j;
+            j = next[j];
+          }
+          s.host.push_back(tile);
+        }
+      }
+      if (prompt_trace) {
+        prompt_trace->uploads += n;
+        prompt_trace->staged_bytes += 2 * n * bytes + s.host.size() * sizeof(StagedTile);
+      }
       for (int i = 0, end; i < n; i = end) {
         const int id = order[first + i];
         end = i + 1;
@@ -81,10 +107,18 @@ template <int slots, int experts> struct StagingSlabs {
         copy.memcpy(s.up + i * bytes, up + id * bytes, (end - i) * bytes);
         copy.memcpy(s.down + i * bytes, down + id * bytes, (end - i) * bytes);
       }
-      s.uploaded = copy.memcpy(s.map, s.host.data(), s.host.size() * sizeof(int));
+      s.uploaded = copy.memcpy(s.tiles, s.host.data(), s.host.size() * sizeof(StagedTile));
       q.ext_oneapi_submit_barrier({*s.uploaded});
-      MtpExperts{s.up, s.down, hidden, values}.project_hot(q, input, ids, s.map, rows, l.events);
+      const int length = static_cast<int>(s.host.size());
+      MtpExperts device{s.up, s.down, hidden, values};
+      for (int j = 0; j < length; j += wave)
+        device.staged(q, input, s.tiles + j, std::min(wave, length - j), l.events);
       s.consumed = q.ext_oneapi_submit_barrier();
+    }
+    if (prompt_trace) {
+      if (prompt_trace->sync)
+        q.wait_and_throw();
+      prompt_trace->stage_ms += PrefillTrace::ms(start);
     }
     // Each route was written by exactly one wave. Reduce in router order.
     auto *projected = values;
@@ -98,5 +132,5 @@ template <int slots, int experts> struct StagingSlabs {
     }), "expert_stage_reduce");
   }
 };
-using PrefillStage = StagingSlabs<64, 512>;
+using PrefillStage = StagingSlabs<16, 512>;
 } // namespace xenithium::nemochonk

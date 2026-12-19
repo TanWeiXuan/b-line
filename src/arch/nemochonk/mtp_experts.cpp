@@ -57,6 +57,52 @@ sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const 
     }
   });
 }
+
+// Compact prefill worklist. Do not launch the entire batch again for each
+// weight slab. The lane mapping and XOR tree match the resident operator.
+template <bool Up>
+sycl::event staged_projection(sycl::queue &q, const uint8_t *stack, const StagedTile *tiles, int count,
+                              const float *input, float *output) {
+  constexpr int n = Up ? 4096 : 768, k = Up ? 768 : 4096, lanes = 16, m = StagedTile::width;
+  return q.parallel_for(sycl::nd_range<1>(count * n * lanes, 128),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id();
+    const int index = it.get_group_linear_id() * 8 + sg.get_group_linear_id();
+    const int tile = index / n, col = index % n;
+    const auto &work = tiles[tile];
+    auto p = stack + (work.slot * n + col) * (k / 32 * 17);
+    float acc[m] = {};
+    for (int j = 0; j < k; j += 32, p += 17) {
+      const unsigned pair = p[1 + lane];
+      const float lo = decode(pair), hi = decode(pair >> 4);
+      const float scale = sycl::bit_cast<float>(unsigned(p[0]) << 23);
+#pragma unroll
+      for (int r = 0; r < m; ++r) {
+        if (r < work.count) {
+          const int row = Up ? work.routes[r] / 10 : tile * m + r;
+          auto *x = input + row * k + j + lane;
+          acc[r] = sycl::fma(sycl::fma(lo, x[0], hi * x[16]), scale, acc[r]);
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < m; ++r) {
+      if (r < work.count) {
+        float v = acc[r];
+        for (int offset = 8; offset > 0; offset /= 2)
+          v += sycl::permute_group_by_xor(sg, v, offset);
+        if (!lane) {
+          if constexpr (Up) {
+            v = v <= 0.f ? 0.f : 16.f * sycl::tanh(v * (1.f / 16.f));
+            v *= v;
+          }
+          output[(Up ? tile * m + r : work.routes[r]) * n + col] = v;
+        }
+      }
+    }
+  });
+}
 } // namespace
 sycl::event MtpExperts::hot_raw(sycl::queue &q, const float *input, const int *ids, const int *map,
                                 int rows, bool first) const {
@@ -70,6 +116,15 @@ void MtpExperts::project_hot(sycl::queue &q, const float *input, const int *ids,
   if (events) {
     events->add(first, "expert_hot_up");
     events->add(last, "expert_hot_down");
+  }
+}
+void MtpExperts::staged(sycl::queue &q, const float *input, const StagedTile *tiles, int count,
+                        KernelTimes *events) const {
+  auto a = staged_projection<true>(q, up, tiles, count, input, hidden);
+  auto b = staged_projection<false>(q, down, tiles, count, hidden, projected);
+  if (events) {
+    events->add(a, "expert_stage_up");
+    events->add(b, "expert_stage_down");
   }
 }
 void MtpExperts::step(sycl::queue &q, const float *input, const int *ids, const float *weights, float *output,

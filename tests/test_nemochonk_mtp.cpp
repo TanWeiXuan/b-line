@@ -100,6 +100,48 @@ int main() try {
     if (!std::equal(staged, staged + 768, got))
       throw std::runtime_error("staged MXFP4 differs from resident projection");
   }
+  // Three experts per slab, 353 routes per expert. This crosses
+  // the 128-tile hidden workspace boundary, with partial tiles and
+  // different row inputs, as well as a one-expert slab at the end.
+  constexpr int rows = 353;
+  std::vector<int> many(rows * 10), back(rows * 10);
+  std::vector<float> xs(rows * 768), ws(rows * 10), ys(rows * 768);
+  float other[768];
+  for (int i = 0; i < rows; ++i) {
+    for (int j = 0; j < 10; ++j) {
+      many[i * 10 + j] = ids[(j + i % 2) % 10];
+      ws[i * 10 + j] = weights[j];
+    }
+    for (int j = 0; j < 768; ++j)
+      xs[i * 768 + j] = i % 2 ? -input[j] : input[j];
+  }
+  q.memcpy(x, xs.data() + 768, sizeof(input));
+  q.memcpy(routes, many.data() + 10, sizeof(ids));
+  gpu.step(q, x, routes, mass, out);
+  q.memcpy(other, out, sizeof(other)).wait_and_throw();
+  auto *xx = layer.alloc<float>(xs.size()), *ww = layer.alloc<float>(ws.size()), *yy = layer.alloc<float>(ys.size());
+  auto *ii = layer.alloc<int>(many.size());
+  q.memcpy(xx, xs.data(), xs.size() * sizeof(float));
+  q.memcpy(ii, many.data(), many.size() * sizeof(int));
+  q.memcpy(ww, ws.data(), ws.size() * sizeof(float));
+  StagingSlabs<3, 10> wide(q, rows);
+  wide.run(layer, ii, back.data(), xx, ww, yy, rows);
+  q.memcpy(ys.data(), yy, ys.size() * sizeof(float)).wait_and_throw();
+  for (int i = 0; i < rows; ++i) {
+    const float *expected = i % 2 ? other : got;
+    if (!std::equal(expected, expected + 768, ys.data() + i * 768))
+      throw std::runtime_error("grouped staging mismatch");
+  }
+  many[0] = -1;
+  q.memcpy(ii, many.data(), sizeof(int));
+  bool rejected = false;
+  try {
+    wide.run(layer, ii, back.data(), xx, ww, yy, rows);
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  if (!rejected)
+    throw std::runtime_error("bad staged ID accepted");
   ids[0] = -1;
   ids[9] = 512;
   q.memcpy(routes, ids, sizeof(ids));

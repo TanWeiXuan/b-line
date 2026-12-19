@@ -620,7 +620,7 @@ struct Block {
         q.ext_oneapi_submit_barrier({l.q.ext_oneapi_submit_barrier()});
         experts->step(z, ids, weights, reduced, rows, nullptr, nullptr, l.prefill);
         expert_done.emplace(q.ext_oneapi_submit_barrier());
-      } else if (staging && l.prefill && rows > 4) {
+      } else if (staging && l.prefill) {
         router(rows);
         staging->run(l, ids, h_ids.data(), z, weights, reduced, rows);
       } else if (!experts) {
@@ -1066,6 +1066,12 @@ struct Model::Impl {
       std::fprintf(stderr, "NemoChonk asynchronous whole experts per stage\n");
     }
     const auto hot = hot_map(idx);
+    if (enabled("XEN_NEMO_STAGE")) {
+      ensure(!std::any_of(hot.begin(), hot.end(), [](const auto &v) { return !v.empty(); }),
+             "XEN_NEMO_STAGE requires an empty hot map");
+      std::fprintf(stderr, "NemoChonk GPU prefill staging, 2 x 16 experts per stage, %zu scratch bytes each\n",
+                   PrefillStage::scratch(row_capacity));
+    }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xenithium/kernels/tile/w4_tile.hpp"
+#include "xenithium/kernels/tile/dpas_int8.hpp"
 
 namespace xenithium::nemochonk {
 namespace {
@@ -283,11 +284,115 @@ sycl::event project_bins(int width, sycl::queue &q, Matrix w, const int *ids, co
     return project_tile<8, Up, true, Shard, Whole>(q, w, ids, bins, rows, latent, hidden, out);
   return project_tile<4, Up, Tiered, Shard, Whole>(q, w, ids, bins, rows, latent, hidden, out);
 }
+// Packed INT4 stays resident. Widen two offset-binary pairs into each
+// signed VNNI dword in registers, so no expanded weight cache is needed.
+template <int M>
+inline esimd::simd<int, M * 16> dot8(esimd::simd<uint8_t, 1024> raw,
+                                     esimd::simd<int8_t, M * 128> x) SYCL_ESIMD_FUNCTION {
+  esimd::simd<int, M * 16> dot(0);
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    esimd::simd<int8_t, 512> w;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+#pragma unroll
+      for (int pair = 0; pair < 2; ++pair) {
+        esimd::simd<uint8_t, 16> b = raw.template select<16, 1>(c * 256 + j * 32 + pair * 16);
+        w.template select<16, 4>(64 * j + 2 * pair) = (b & 15) - 8;
+        w.template select<16, 4>(64 * j + 2 * pair + 1) = (b >> 4) - 8;
+      }
+    }
+    esimd::simd<int8_t, M * 32> a;
+#pragma unroll
+    for (int r = 0; r < M; ++r)
+      a.template select<32, 1>(r * 32) = x.template select<32, 1>(r * 128 + c * 32);
+    dot = dpas::accumulate<M>(dot, w, a);
+  }
+  return dot;
+}
+
+struct ExpertA8 {
+  int8_t *codes = nullptr;
+  float *scales = nullptr;
+  template <bool Up>
+  sycl::event project(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, int width,
+                      const float *latent, const bf16 *hidden, float *out, int ranks, int side, KernelTimes *stats) {
+    constexpr int k = Up ? kLatent : kHidden, groups = k / kGroup;
+    const int n = (Up ? kHidden : kLatent) / ranks, tiles = n / 16;
+    const int count = rows * kRoutes;
+    auto *a = codes;
+    auto *s = scales;
+    // Preserve the two-plane layout of a TP down projection. Skip
+    // uninitialised remote hidden slots in whole-expert placement.
+    auto quant = q.parallel_for(sycl::nd_range<1>((Up ? rows : count) * k, kGroup), [=](sycl::nd_item<1> it) {
+      const int i = it.get_global_linear_id();
+      if (!Up && side >= 0 && ids[i / k] / 256 != side)
+        return;
+      float x = Up ? float(bf16(latent[i])) : float(hidden[i]);
+      float peak = sycl::reduce_over_group(it.get_group(), sycl::fabs(x), sycl::maximum<float>());
+      float step = peak / 127.f;
+      if (!it.get_local_linear_id())
+        s[i / kGroup] = step;
+      a[i] = step > 0 ? int8_t(sycl::clamp(sycl::rint(x / step), -127.f, 127.f)) : 0;
+    });
+    if (stats)
+      stats->add(quant, "expert_quant");
+    return q.parallel_for(sycl::range<1>(count * tiles), [=](sycl::id<1> item) [[intel::sycl_explicit_simd]] {
+      int bin = item[0] / tiles, tile = item[0] % tiles;
+      if (bin >= bins[0])
+        return;
+      const int *slots = bins + 1 + bin * width;
+      const size_t e = side < 0 ? ids[slots[0]] : ids[slots[0]] % 256;
+      auto run = [&]<int M>(int first) SYCL_ESIMD_FUNCTION {
+        esimd::simd<float, M * 16> acc(0.f);
+        for (int g = 0; g < groups; ++g) {
+          esimd::simd<int8_t, M * kGroup> x;
+          esimd::simd<float, M> scale;
+#pragma unroll
+          for (int r = 0; r < M; ++r) {
+            int slot = slots[first + r];
+            int route = slot < 0 ? slots[0] : slot;
+            int plane = groups / ranks;
+            int index = Up ? route / kRoutes * groups + g : (g / plane * count + route) * plane + g % plane;
+            x.template select<kGroup, 1>(r * kGroup) = esimd::block_load<int8_t, kGroup>(a + index * kGroup);
+            scale[r] = s[index];
+          }
+          auto raw = kernels::w4::load_block(w.codes + e * (kCodes / ranks) + (g * tiles + tile) * 1024);
+          auto dot = dot8<M>(raw, x);
+          esimd::simd<float, 16> ws =
+              esimd::block_load<sycl::half, 16>(w.scales + e * (kScales / ranks) + g * n + tile * 16);
+#pragma unroll
+          for (int r = 0; r < M; ++r) {
+            esimd::simd<float, 16> v = dot.template select<16, 1>(r * 16).read();
+            acc.template select<16, 1>(r * 16) += v * float(scale[r]) * ws;
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+          int slot = slots[first + r];
+          if (slot >= 0)
+            acc.template select<16, 1>(r * 16).read().copy_to(out + slot * n + tile * 16);
+        }
+      };
+      for (int first = 0; first < width && slots[first] >= 0; first += 8) {
+        if (width > 4 && slots[first + 4] >= 0)
+          run.template operator()<8>(first);
+        else if (slots[first + 2] >= 0)
+          run.template operator()<4>(first);
+        else if (slots[first + 1] >= 0)
+          run.template operator()<2>(first);
+        else
+          run.template operator()<1>(first);
+      }
+    });
+  }
+};
 } // namespace
 
 struct Experts::Impl {
   sycl::queue q;
-  std::array<void *, 11> allocations{};
+  std::array<void *, 13> allocations{};
+  ExpertA8 a8;
   size_t count = 0;
   Matrix up{}, down{};
   int *bins = nullptr;
@@ -355,6 +460,10 @@ struct Experts::Impl {
     };
     up = matrix();
     down = matrix();
+    if (prefill_option("XEN_NEMO_EXPERT_A8")) {
+      work(a8.codes, Slot::expert_a8, capacity * kRoutes * kHidden);
+      work(a8.scales, Slot::expert_scales, capacity * kRoutes * kHidden / kGroup);
+    }
     work(bins, Slot::bins, 1 + capacity * kRoutes * bin_rows);
     work(pre, Slot::pre, capacity * kRoutes * kHidden / (whole ? 1 : ranks));
     work(hidden, Slot::hidden, capacity * kRoutes * kHidden);
@@ -389,7 +498,7 @@ Experts::~Experts() {
 }
 
 void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows,
-                   KernelTimes *events, KernelTimes *peer_events) {
+                   KernelTimes *events, KernelTimes *peer_events, bool prefill) {
   if (rows < 1 || rows > impl_->capacity || (peer_ && rows > peer_->capacity))
     throw std::invalid_argument("bad expert row count");
   auto &s = *impl_;
@@ -423,11 +532,17 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     if (peer_events)
       peer_events->add(peer_bins, "expert_bins");
   }
+  const bool a8 = prefill && rows > 4 && s.a8.codes;
+  auto prompt = [&]<bool Up>(Impl &t, const int *route_ids, const float *input, int side, KernelTimes *stats) {
+    return t.a8.project<Up>(t.q, Up ? t.up : t.down, route_ids, t.bins, rows, bin_rows, input, t.hidden,
+                            Up ? t.pre : t.values, sharded ? 2 : 1, side, stats);
+  };
   if (whole_) {
     // Each rank holds both projections of its 256 experts. Bins retain
     // original route slots so no host routing or partial sum is needed.
     auto run = [&](Impl &rank, int side, const int *route_ids, const float *input, KernelTimes *stats) {
-      auto up = project_bins<true, true, false, true>(bin_rows, rank.q, rank.up, route_ids, rank.bins, rows, input, nullptr,
+      auto up = a8 ? prompt.template operator()<true>(rank, route_ids, input, side, stats)
+                   : project_bins<true, true, false, true>(bin_rows, rank.q, rank.up, route_ids, rank.bins, rows, input, nullptr,
                                                       rank.pre);
       auto *src = rank.pre;
       auto *dst = rank.hidden;
@@ -439,7 +554,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
           dst[j] = bf16(z * z);
         }
       });
-      auto down = project_bins<false, true, false, true>(bin_rows, rank.q, rank.down, route_ids, rank.bins, rows, nullptr,
+      auto down = a8 ? prompt.template operator()<false>(rank, route_ids, nullptr, side, stats)
+                     : project_bins<false, true, false, true>(bin_rows, rank.q, rank.down, route_ids, rank.bins, rows, nullptr,
                                                          rank.hidden, rank.values);
       if (stats) {
         stats->add(up, "expert_up");
@@ -465,7 +581,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     const int count = rows * kRoutes;
     const int plane = count * (kHidden / 2);
     auto activate = [&](Impl &t, const int *route_ids, const float *input, bf16 *dst, KernelTimes *stats) {
-      auto up = project_bins<true, true, true>(bin_rows, t.q, t.up, route_ids, t.bins, rows, input, nullptr, t.pre);
+      auto up = a8 ? prompt.template operator()<true>(t, route_ids, input, -1, stats)
+                   : project_bins<true, true, true>(bin_rows, t.q, t.up, route_ids, t.bins, rows, input, nullptr, t.pre);
       if (stats)
         stats->add(up, "expert_up");
       auto *src = t.pre;
@@ -485,8 +602,10 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       s.q.memcpy(s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
       p.q.memcpy(p.hidden, s.hidden, plane * sizeof(bf16), lo);
     }
-    auto down = project_bins<false, true, true>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, s.hidden, s.values);
-    auto other = project_bins<false, true, true>(bin_rows, p.q, p.down, p.ids, p.bins, rows, nullptr, p.hidden, p.values);
+    auto down = a8 ? prompt.template operator()<false>(s, ids, nullptr, -1, events)
+                   : project_bins<false, true, true>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, s.hidden, s.values);
+    auto other = a8 ? prompt.template operator()<false>(p, p.ids, nullptr, -1, peer_events)
+                    : project_bins<false, true, true>(bin_rows, p.q, p.down, p.ids, p.bins, rows, nullptr, p.hidden, p.values);
     if (events) {
       events->add(lo, "expert_act");
       events->add(down, "expert_down");
@@ -502,7 +621,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       s.q.memcpy(s.values + half, p.values, half * sizeof(float), other);
     }
   } else {
-    auto ev_up = rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
+    auto ev_up = a8 ? prompt.template operator()<true>(s, ids, latent, -1, events)
+                    : rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
                            : s.tiered ? project_bins<true, true>(bin_rows, s.q, s.up, ids, s.bins, rows, latent, nullptr, pre)
                            : project_bins<true, false>(bin_rows, s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
     if (events)
@@ -517,7 +637,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     });
     if (events)
       events->add(ev_act, "expert_act");
-    auto ev_down = rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
+    auto ev_down = a8 ? prompt.template operator()<false>(s, ids, nullptr, -1, events)
+                      : rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
                              : s.tiered ? project_bins<false, true>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, hidden, values)
                              : project_bins<false, false>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
     if (events)

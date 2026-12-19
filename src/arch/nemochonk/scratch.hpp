@@ -9,7 +9,7 @@ namespace xenithium::nemochonk {
 // Peer reads finish before the next upload via the owner's dependency event.
 enum class Slot {
   converted, plane, gdp_plane, qkv, decay, beta, gate, result,
-  ranks, partials, bins, pre, hidden, values, ids, input, dense_a8, dense_scales, count
+  ranks, partials, bins, pre, hidden, values, ids, input, dense_a8, dense_scales, expert_a8, expert_scales, count
 };
 struct StageScratch {
   sycl::queue &queue;

@@ -616,7 +616,7 @@ struct Block {
       gpu_mtp->step(l.q, z, ids, weights, reduced, l.events);
     } else if (experts) {
       router(rows);
-      experts->step(z, ids, weights, reduced, rows, l.events, expert_peer_events);
+      experts->step(z, ids, weights, reduced, rows, l.events, expert_peer_events, l.prefill);
     }
     if (hot)
       hot->start(l, rows, ids, z);

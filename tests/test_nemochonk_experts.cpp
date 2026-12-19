@@ -64,7 +64,9 @@ int main() try {
   q.memcpy(weights, mass.data(), mass.size() * sizeof(float));
   q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
 
-  std::vector<float> ref(input.size()), out(input.size());
+  std::vector<float> ref(input.size()), out(input.size()), quant(input.size());
+  if (setenv("XEN_NEMO_EXPERT_A8", "1", 1))
+    throw std::runtime_error("cannot configure expert A8");
   for (auto width : {"4", "8", "16"}) {
     if (setenv("XEN_NEMO_BIN_ROWS", width, 1))
       throw std::runtime_error("cannot configure bin rows");
@@ -84,6 +86,24 @@ int main() try {
         if (!std::equal(out.begin(), out.begin() + n * latent, ref.begin()))
           throw std::runtime_error("expert result mismatch at width " + std::string(width) +
                                    ", layout " + std::to_string(mode) + ", rows " + std::to_string(n));
+        // Repeat on the prompt-only path. Narrow draft/verification
+        // tiles must keep the baseline and all layouts must agree exactly.
+        experts.step(x, indices, weights, y, n, nullptr, nullptr, true);
+        q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
+        if (*width == '4' && !mode && n == kMaxRows) {
+          quant = out;
+          double err = 0, energy = 0;
+          for (size_t j = 0; j < ref.size(); ++j) {
+            const double dx = quant[j] - ref[j];
+            err += dx * dx;
+            energy += double(ref[j]) * ref[j];
+          }
+          std::cout << "expert A8 relative L2 " << std::sqrt(err / energy) << std::endl;
+          if (!(err > 0 && err < 0.0025 * energy))
+            throw std::runtime_error("unexpected A8 projection error");
+        }
+        if (!std::equal(out.begin(), out.begin() + n * latent, (n > 4 ? quant : ref).begin()))
+          throw std::runtime_error("A8 placement or tail mismatch");
       }
     }
     std::cout << "expert bin width " << width << " OK" << std::endl;

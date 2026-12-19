@@ -47,9 +47,19 @@ bool enabled(const char *key) {
 // A non-finite score anywhere in a row invalidates the entire reduction.
 struct Winner {
   int id;
-  float score;
+  float score, second;
 };
-void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, Winner *winners) {
+float draft_margin() {
+  const char *v = std::getenv("XEN_NEMO_DRAFT_MARGIN");
+  if (!v || !*v)
+    return 0;
+  char *end = nullptr;
+  float m = std::strtof(v, &end);
+  ensure(!*end && std::isfinite(m) && m >= 0, "invalid XEN_NEMO_DRAFT_MARGIN");
+  return m;
+}
+void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, Winner *winners,
+               bool runner_up = false) {
   ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= 4, "invalid pick shape");
   const int groups = cols / 256;
   auto first = l.q.parallel_for(sycl::nd_range<1>(rows * cols, 256), [=](sycl::nd_item<1> it) {
@@ -65,7 +75,7 @@ void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, 
   auto last = l.q.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> it) {
     const int r = it.get_group(0);
     int j = cols;
-    float v = -INFINITY;
+    float v = -INFINITY, next = -INFINITY;
     for (int i = it.get_local_id(0); i < groups; i += 256) {
       const int k = scratch[r * groups + i];
       if (k < 0) {
@@ -73,14 +83,25 @@ void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, 
         break;
       }
       if (logits[k] > v) {
+        next = v;
         j = k - r * cols;
         v = logits[k];
+      } else if (runner_up) {
+        next = sycl::fmax(next, logits[k]);
       }
     }
     const float m = sycl::reduce_over_group(it.get_group(), v, sycl::maximum<float>());
     const int k = sycl::reduce_over_group(it.get_group(), j < 0 ? -1 : v == m ? j : cols, sycl::minimum<int>());
+    // Other groups' winners plus every other score in the winning group
+    // contain the exact runner-up, including ties in the same group.
+    float second = -INFINITY;
+    if (runner_up && unsigned(k) < unsigned(cols)) {
+      const int col = k / 256 * 256 + it.get_local_id(0);
+      const float same = col == k ? -INFINITY : logits[r * cols + col];
+      second = sycl::reduce_over_group(it.get_group(), sycl::fmax(j == k ? next : v, same), sycl::maximum<float>());
+    }
     if (!it.get_local_id(0))
-      winners[r] = {k, m};
+      winners[r] = {k, m, second};
   });
   l.record(last, "pick");
 }
@@ -717,6 +738,8 @@ struct Model::Impl {
   bool decoding = false;
   int depth = 0, verifying = 0;
   double draft_time = 0;
+  const float min_margin = draft_margin();
+  float margin = 0;
   std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
     for (auto &q : queues)
@@ -879,6 +902,7 @@ struct Model::Impl {
     ensure(ctx >= 1 && ctx <= 32768, "expected 1..32768 context");
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
+    ensure(!min_margin || device_pick, "adaptive drafts require device picks");
     if (enabled("XEN_NEMO_INT8"))
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 activations\n");
     std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
@@ -1002,10 +1026,10 @@ struct Model::Impl {
     read_streams(*head, stream[1] + last * 3 * dim, "hc_head_read.weight", "output_norm.weight", final_norm);
     project_head(final_norm);
   }
-  void project_head(const float *x, int rows = 1, int32_t *out = nullptr) {
+  void project_head(const float *x, int rows = 1, int32_t *out = nullptr, bool confidence = false) {
     if (!peer_head) {
       head->mv("output.weight", x, gpu_logits, rows);
-      select(gpu_logits, rows, out);
+      select(gpu_logits, rows, out, confidence);
       return;
     }
     if (detailed)
@@ -1018,8 +1042,8 @@ struct Model::Impl {
     ready.wait_and_throw();
     queues[0].memcpy(peer_input, head_transfer.data(), bytes);
     peer_head->mv("output.weight", peer_input, peer_logits, rows);
-    pick_rows(*head, gpu_logits, rows, half_vocab, d_pick, d_winners);
-    pick_rows(*peer_head, peer_logits, rows, half_vocab, peer_scratch, peer_winners);
+    pick_rows(*head, gpu_logits, rows, half_vocab, d_pick, d_winners, confidence);
+    pick_rows(*peer_head, peer_logits, rows, half_vocab, peer_scratch, peer_winners, confidence);
     auto local = queues[1].memcpy(local_results.data(), d_winners, rows * sizeof(Winner));
     queues[0].memcpy(peer_results.data(), peer_winners, rows * sizeof(Winner)).wait_and_throw();
     local.wait_and_throw();
@@ -1027,17 +1051,22 @@ struct Model::Impl {
       auto lo = peer_results[r], hi = local_results[r];
       ensure(unsigned(lo.id) < half_vocab && unsigned(hi.id) < half_vocab, "non-finite logit");
       best = hi.score > lo.score ? hi.id + half_vocab : lo.id;
+      if (confidence)
+        margin = hi.score > lo.score ? hi.score - std::max(lo.score, hi.second)
+                                     : lo.score - std::max(hi.score, lo.second);
       if (out)
         out[r] = best;
     }
   }
-  void select(const float *logits, int count = 1, int32_t *out = nullptr) {
+  void select(const float *logits, int count, int32_t *out, bool confidence) {
     if (device_pick) {
       std::array<Winner, 4> winners;
-      pick_rows(*head, logits, count, vocab_size, d_pick, d_winners);
+      pick_rows(*head, logits, count, vocab_size, d_pick, d_winners, confidence);
       queues[1].memcpy(winners.data(), d_winners, count * sizeof(Winner)).wait_and_throw();
       for (int r = 0; r < count; ++r) {
         best = winners[r].id;
+        if (confidence)
+          margin = winners[r].score - winners[r].second;
         ensure(unsigned(best) < vocab_size, "non-finite logit");
         if (out)
           out[r] = best;
@@ -1126,18 +1155,24 @@ struct Model::Impl {
       head->events = draft->block->l.events = &draft_kernels;
     for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
       draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i, detailed ? &draft_phase : nullptr);
+      const bool confidence = min_margin > 0 && i + 1 < count;
       if (shortlist.empty()) {
-        project_head(draft->recursive);
+        project_head(draft->recursive, 1, nullptr, confidence);
       } else {
         head->mv("draft_head.weight", draft->recursive, short_logits);
-        pick_rows(*head, short_logits, 1, static_cast<int>(shortlist.size()), short_scratch, d_winners);
+        pick_rows(*head, short_logits, 1, static_cast<int>(shortlist.size()), short_scratch, d_winners, confidence);
         queues[1].memcpy(local_results.data(), d_winners, sizeof(Winner)).wait_and_throw();
         const int id = local_results[0].id;
         ensure(unsigned(id) < shortlist.size(), "non-finite draft logit");
         best = shortlist[id];
+        if (confidence)
+          margin = local_results[0].score - local_results[0].second;
       }
       token = best;
       result.push_back(token);
+      // This proposal is always verified. Skip only its descendants.
+      if (confidence && margin < min_margin)
+        break;
     }
     if (detailed) {
       draft_phase.rows += result.size();

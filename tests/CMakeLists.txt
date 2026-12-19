@@ -95,6 +95,9 @@ if(XENITHIUM_NEMOCHONK)
   target_link_options(xenithium-test-nemochonk-kv PRIVATE -fiopenmp)
   xenithium_test(nemochonk-mtp GPU LIBS xenithium_arch xenithium_model)
   target_link_options(xenithium-test-nemochonk-mtp PRIVATE -fiopenmp)
+  xenithium_test(nemochonk-prefix GPU TIMEOUT 600 LIBS xenithium_arch xenithium_serve)
+  target_link_options(xenithium-test-nemochonk-prefix PRIVATE -fiopenmp)
+  set_tests_properties(nemochonk-prefix PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 endif()
 # Qwen4-35B-A3B (qwen4_moe under arch qwen38) without weights: its config, the official checkpoint's tensors as sparse
 # headers (validate, the RTN bake's layout, the TP2 plan / budget), the PLE layout, the QAT NVFP4 quantiser, resident PLE rows

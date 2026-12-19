@@ -97,7 +97,10 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const int rows = std::max(kPrefillRows, ::xenithium::nemochonk::configured_prefill_rows());
   const bool shared = rows > kPrefillRows;
   const int expert_buffers = shared ? 1 : gpu;
+  const int keep = ::xenithium::nemochonk::configured_stage_keep();
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
+  // Count the prefill-only cache separately from always-resident decode experts.
+  p.scratch_gib += cpu * ::xenithium::nemochonk::PrefillStage::cache_bytes(rows, keep) / gib;
   const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
   if (window >= 1024 && rows < window)
     p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;

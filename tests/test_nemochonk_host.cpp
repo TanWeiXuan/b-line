@@ -168,6 +168,22 @@ int main() try {
   }
   unsetenv("XEN_NEMO_BATCH");
   check(rejected_rows, "physical capacity overflow");
+  for (auto v : {"-1", "513", "", "2x", "1"}) {
+    setenv("XEN_NEMO_STAGE", std::string_view(v) == "1" ? "0" : "1", 1);
+    setenv("XEN_NEMO_STAGE_KEEP", v, 1);
+    bool invalid = false;
+    try {
+      nemochonk::configured_stage_keep();
+    } catch (const std::invalid_argument &) {
+      invalid = true;
+    }
+    check(invalid, "invalid stage residency");
+  }
+  setenv("XEN_NEMO_STAGE", "1", 1);
+  setenv("XEN_NEMO_STAGE_KEEP", "512", 1);
+  check(nemochonk::configured_stage_keep() == 512, "full stage residency");
+  unsetenv("XEN_NEMO_STAGE");
+  unsetenv("XEN_NEMO_STAGE_KEEP");
   check_cpu_routes();
   check_worker();
   const auto &entries = model::arch_registry();

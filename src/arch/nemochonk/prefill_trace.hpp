@@ -22,13 +22,14 @@ struct PrefillTrace {
   int cpu_jobs = 0;
   double join_ms = 0;
   size_t cpu_bytes = 0, staged_bytes = 0;
-  int uploads = 0;
+  int uploads = 0, hits = 0, hit_routes = 0, fills = 0;
   double stage_ms = 0;
 
   void report(int card, int pos, int rows) const {
     std::fprintf(stderr, "NemoChonk prefill_batch card=%d pos=%d rows=%d sync=%d cpu_jobs=%d join_ms=%.4f "
-                         "cpu_bytes=%zu uploads=%d staged_bytes=%zu stage_ms=%.4f\n",
-                 card, pos, rows, sync, cpu_jobs, join_ms, cpu_bytes, uploads, staged_bytes, stage_ms);
+                         "cpu_bytes=%zu uploads=%d staged_bytes=%zu stage_ms=%.4f hits=%d hit_routes=%d fills=%d\n",
+                 card, pos, rows, sync, cpu_jobs, join_ms, cpu_bytes, uploads, staged_bytes, stage_ms,
+                 hits, hit_routes, fills);
     constexpr const char *names[] = {"dense", "gdp", "experts", "stage"};
     for (int i = 0; i < count; ++i) {
       const auto &c = links[i];

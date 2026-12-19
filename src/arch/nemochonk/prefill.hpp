@@ -26,6 +26,19 @@ inline int configured_chunk(int requested = 0) {
   throw std::invalid_argument("NemoChonk prefill chunk must be 128, 1024 or 4096");
 }
 
+inline int configured_stage_keep() {
+  const char *value = std::getenv("XEN_NEMO_STAGE_KEEP");
+  if (!value)
+    return 0;
+  char *end = nullptr;
+  const long n = std::strtol(value, &end, 10);
+  if (value == end || *end || n < 0 || n > 512)
+    throw std::invalid_argument("XEN_NEMO_STAGE_KEEP must be 0..512 per host expert layer");
+  if (n && !prefill_option("XEN_NEMO_STAGE"))
+    throw std::invalid_argument("XEN_NEMO_STAGE_KEEP requires XEN_NEMO_STAGE=1");
+  return static_cast<int>(n);
+}
+
 inline int configured_bin_rows() {
   const char *v = std::getenv("XEN_NEMO_BIN_ROWS");
   if (!v || std::string_view(v) == "4")

@@ -40,6 +40,13 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(b["stages"]["0"]["join_ms"], 2.5)
         self.assertEqual(b["peer_copies"]["stage"], {"bytes": 1024, "calls": 2, "ms": 3.5})
 
+    def test_staged_residency(self):
+        a, = report([batch(0) + " hits=3 hit_routes=45 fills=2", batch(1), END], [])
+        self.assertEqual(a["stages"]["0"]["hits"], 3)
+        self.assertEqual(a["stages"]["0"]["hit_routes"], 45)
+        self.assertEqual(a["stages"]["0"]["fills"], 2)
+        self.assertEqual(a["stages"]["1"]["hits"], 0)
+
     def test_incomplete(self):
         for lines in ([], [batch(0), END], [batch(0), batch(1), END, copy(-1)],
                       [batch(0, 1), batch(1), END]):

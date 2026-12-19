@@ -448,6 +448,7 @@ struct HostRequest {
 struct Block {
   HostWorker *worker = nullptr;
   PrefillStage *staging = nullptr;
+  std::unique_ptr<PrefillStage::Cache> cache;
   ExpertStage *expert_stage = nullptr;
   std::unique_ptr<Layer> peer;
   Layer l;
@@ -635,7 +636,7 @@ struct Block {
         expert_done.emplace(q.ext_oneapi_submit_barrier());
       } else if (staging && l.prefill) {
         router(rows);
-        staging->run(l, ids, h_ids.data(), z, weights, reduced, rows);
+        staging->run(l, ids, h_ids.data(), z, weights, reduced, rows, cache.get());
       } else if (!experts) {
         readback(request, rows, profile);
       }
@@ -1088,9 +1089,13 @@ struct Model::Impl {
       std::fprintf(stderr, "NemoChonk asynchronous whole experts per stage\n");
     }
     const auto hot = hot_map(idx);
+    const int keep = configured_stage_keep();
     if (enabled("XEN_NEMO_STAGE")) {
       ensure(!std::any_of(hot.begin(), hot.end(), [](const auto &v) { return !v.empty(); }),
              "XEN_NEMO_STAGE requires an empty hot map");
+      if (keep)
+        std::fprintf(stderr, "NemoChonk persistent staged experts=%d per layer bytes=%zu\n",
+                     keep, PrefillStage::cache_bytes(row_capacity, keep));
       std::fprintf(stderr, "NemoChonk GPU prefill staging, 2 x 16 experts per stage, %zu scratch bytes each\n",
                    PrefillStage::scratch(row_capacity));
     }
@@ -1104,6 +1109,8 @@ struct Model::Impl {
         if (!stage)
           stage = std::make_unique<PrefillStage>(b->l.q, row_capacity);
         b->staging = stage.get();
+        if (keep)
+          b->cache = std::make_unique<PrefillStage::Cache>(b->l, row_capacity, keep);
       }
       if (!b->h_in.empty() && enabled("XEN_NEMO_HOST_WORKER")) {
         auto &worker = workers[i / 20];

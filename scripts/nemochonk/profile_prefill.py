@@ -70,6 +70,8 @@ def report(lines, samples):
                 cards[c] = {"batches": len(rows), "max_rows": max(int(v["rows"]) for v in rows)}
                 for k in ("cpu_jobs", "cpu_bytes", "uploads", "staged_bytes", "join_ms", "stage_ms"):
                     cards[c][k] = sum(float(v[k]) if k.endswith("_ms") else int(v[k]) for v in rows)
+                for k in ("hits", "hit_routes", "fills"):
+                    cards[c][k] = sum(int(v.get(k, 0)) for v in rows)
             traffic = {}
             for c in copies:
                 item = traffic.setdefault(c["link"], {"bytes": 0, "calls": 0, "ms": 0.0})

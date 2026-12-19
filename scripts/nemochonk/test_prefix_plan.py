@@ -49,9 +49,9 @@ class PrefixPlanTest(unittest.TestCase):
             self.assertEqual(hybrid[key], tp[key])
 
     def test_staging_buffers(self):
-        def wide(stage):
+        def wide(stage, keep="0"):
             return self.plan(chunk=4096, XEN_NEMO_BATCH="1024", XEN_NEMO_STAGE=stage,
-                             XEN_NEMO_HOT_MAP="")
+                             XEN_NEMO_HOT_MAP="", XEN_NEMO_STAGE_KEEP=keep)
 
         control, staged = wide("0"), wide("1")
         factor = int(control["hot_experts"] < control["experts_total"])
@@ -59,6 +59,11 @@ class PrefixPlanTest(unittest.TestCase):
         # reports one card and includes hidden and projected rows as well.
         self.assertAlmostEqual(staged["pinned_gib"] - control["pinned_gib"], factor * 0.199, delta=0.002)
         self.assertAlmostEqual(staged["scratch_gib"] - control["scratch_gib"], factor * 0.145, delta=0.002)
+
+        cached = wide("1", "32")
+        layers = (control["experts_total"] - control["hot_experts"]) // 1024
+        self.assertAlmostEqual(cached["scratch_gib"] - staged["scratch_gib"], layers * 0.09966, delta=0.002)
+        self.assertEqual(cached["pinned_gib"], staged["pinned_gib"])
 
     def test_direct(self):
         self.check_cache()

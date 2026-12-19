@@ -22,6 +22,63 @@ template <int slots, int experts> struct StagingSlabs {
     return 2 * slab_bytes(rows) +
            (wave * StagedTile::width * 4096 + rows * 10 * 768) * sizeof(float);
   }
+  // One cache per layer. A batch may use every entry, so the hit list
+  // needs space for one partial tile per resident expert, not per slab.
+  static constexpr int cached_tiles(int rows, int keep) { return rows * 10 / StagedTile::width + keep; }
+  static constexpr size_t cache_bytes(int rows, int keep) {
+    return keep ? 2 * keep * bytes + cached_tiles(rows, keep) * sizeof(StagedTile) : 0;
+  }
+  struct Cache {
+    const Layer *owner;
+    int keep, capacity;
+    uint8_t *up, *down;
+    StagedTile *tiles;
+    std::array<int, experts> slot, score{};
+    std::vector<StagedTile> work;
+    Cache(Layer &l, int rows, int size) : owner(&l), keep(size), capacity(rows) {
+      if (keep < 1 || keep > experts || rows < 1)
+        throw std::invalid_argument("invalid staged expert cache");
+      up = l.alloc<uint8_t>(keep * bytes);
+      down = l.alloc<uint8_t>(keep * bytes);
+      tiles = l.alloc<StagedTile>(cached_tiles(rows, keep));
+      work.reserve(cached_tiles(rows, keep));
+      slot.fill(-1);
+    }
+    // Decay past route counts and prefer survivors on ties. A promotion
+    // only uses bytes already on the device for this prompt. Never fetch
+    // an inactive expert just to populate an empty slot.
+    std::array<int, experts> select(const std::array<int, experts> &freq) {
+      std::array<int, experts> order, fill;
+      fill.fill(-1);
+      int count = 0;
+      for (int i = 0; i < experts; ++i) {
+        score[i] = score[i] * 3 / 4 + freq[i];
+        if (slot[i] >= 0 || freq[i])
+          order[count++] = i;
+      }
+      auto rank = [&](int i) { return score[i] + (slot[i] >= 0 ? score[i] / 4 + 1 : 0); };
+      std::sort(order.begin(), order.begin() + count, [&](int a, int b) {
+        return rank(a) == rank(b) ? a < b : rank(a) > rank(b);
+      });
+      std::array<bool, experts> used{};
+      for (int j = 0; j < count; ++j) {
+        int &index = slot[order[j]];
+        if (j >= keep)
+          index = -1;
+        else if (index >= 0)
+          used[index] = true;
+      }
+      int free = 0;
+      for (int j = 0; j < std::min(keep, count); ++j) {
+        if (slot[order[j]] >= 0)
+          continue;
+        while (used[free])
+          ++free;
+        fill[order[j]] = free++;
+      }
+      return fill;
+    }
+  };
   struct Slab {
     uint8_t *device, *upload;
     std::vector<StagedTile> host;
@@ -51,8 +108,10 @@ template <int slots, int experts> struct StagingSlabs {
     storage.q.wait();
   }
 
-  void run(Layer &l, const int *ids, int *host_ids, const float *input, const float *weights, float *out, int rows) {
-    if (rows < 1 || rows > capacity || storage.q != l.q)
+  void run(Layer &l, const int *ids, int *host_ids, const float *input, const float *weights, float *out, int rows,
+           Cache *cache = nullptr) {
+    if (rows < 1 || rows > capacity || storage.q != l.q ||
+        (cache && (cache->owner != &l || rows > cache->capacity)))
       throw std::invalid_argument("bad staged rows or queue");
     const auto start = prompt_trace ? PrefillTrace::Clock::now() : PrefillTrace::Clock::time_point{};
     auto stack = [&](const char *name) {
@@ -68,18 +127,59 @@ template <int slots, int experts> struct StagingSlabs {
     // for every expert. Reverse insertion retains ascending route order.
     std::array<int, experts> head;
     head.fill(-1);
+    std::array<int, experts> freq{};
     std::vector<int> next(rows * 10);
     for (int i = rows * 10 - 1; i >= 0; --i) {
       if (unsigned(host_ids[i]) >= experts)
         throw std::runtime_error("invalid staged expert ID");
       next[i] = head[host_ids[i]];
       head[host_ids[i]] = i;
+      ++freq[host_ids[i]];
     }
-    std::array<int, 512> order;
+    auto append = [&](std::vector<StagedTile> &work, int slot, int id) {
+      for (int j = head[id]; j >= 0;) {
+        StagedTile tile{slot, 0, {}};
+        while (j >= 0 && tile.count < StagedTile::width) {
+          tile.routes[tile.count++] = j;
+          j = next[j];
+        }
+        work.push_back(tile);
+      }
+    };
+    auto dispatch = [&](uint8_t *a, uint8_t *b, const StagedTile *tiles, int length) {
+      MtpExperts device{a, b, hidden, values};
+      for (int j = 0; j < length; j += wave)
+        device.staged(q, input, tiles + j, std::min(wave, length - j), l.events);
+    };
+    std::array<int, experts> order, fill;
     int count = 0;
-    for (int i = 0; i < experts; ++i)
-      if (head[i] >= 0)
+    if (cache)
+      cache->work.clear();
+    for (int i = 0; i < experts; ++i) {
+      if (!freq[i])
+        continue;
+      if (cache && cache->slot[i] >= 0) {
+        append(cache->work, cache->slot[i], i);
+        if (prompt_trace) {
+          ++prompt_trace->hits;
+          prompt_trace->hit_routes += freq[i];
+        }
+      } else {
         order[count++] = i;
+      }
+    }
+    if (cache) {
+      // The previous list upload completed before the blocking ID read
+      // on this same in-order queue. Hits finish before any replacement.
+      if (!cache->work.empty()) {
+        const size_t metadata = cache->work.size() * sizeof(StagedTile);
+        q.memcpy(cache->tiles, cache->work.data(), metadata);
+        if (prompt_trace)
+          prompt_trace->staged_bytes += metadata;
+        dispatch(cache->up, cache->down, cache->tiles, static_cast<int>(cache->work.size()));
+      }
+      fill = cache->select(freq);
+    }
     for (int first = 0; first < count; first += slots) {
       auto &s = slabs[(first / slots) % 2];
       // Host and device worklists have different lifetimes. Only the copy
@@ -90,16 +190,8 @@ template <int slots, int experts> struct StagingSlabs {
         copy.ext_oneapi_submit_barrier({*s.consumed});
       s.host.clear();
       const int n = std::min(slots, count - first);
-      for (int i = 0; i < n; ++i) {
-        for (int j = head[order[first + i]]; j >= 0;) {
-          StagedTile tile{i, 0, {}};
-          while (j >= 0 && tile.count < StagedTile::width) {
-            tile.routes[tile.count++] = j;
-            j = next[j];
-          }
-          s.host.push_back(tile);
-        }
-      }
+      for (int i = 0; i < n; ++i)
+        append(s.host, i, order[first + i]);
       // Never submit the mapped GGUF pages directly to the copy engine.
       // Pack only the live matrices and route tiles into one host USM
       // allocation. The upload event protects it until the DMA completes.
@@ -120,9 +212,19 @@ template <int slots, int experts> struct StagingSlabs {
       q.ext_oneapi_submit_barrier({*s.uploaded});
       const int length = static_cast<int>(s.host.size());
       auto *tiles = reinterpret_cast<const StagedTile *>(s.device + 2 * plane);
-      MtpExperts device{s.device, s.device + plane, hidden, values};
-      for (int j = 0; j < length; j += wave)
-        device.staged(q, input, tiles + j, std::min(wave, length - j), l.events);
+      dispatch(s.device, s.device + plane, tiles, length);
+      if (cache) {
+        for (int i = 0; i < n; ++i) {
+          const int id = order[first + i], index = fill[id];
+          if (index < 0)
+            continue;
+          q.memcpy(cache->up + index * bytes, s.device + i * bytes, bytes);
+          q.memcpy(cache->down + index * bytes, s.device + plane + i * bytes, bytes);
+          cache->slot[id] = index;
+          if (prompt_trace)
+            ++prompt_trace->fills;
+        }
+      }
       s.consumed = q.ext_oneapi_submit_barrier();
     }
     if (prompt_trace) {

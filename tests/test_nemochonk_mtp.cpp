@@ -132,6 +132,40 @@ int main() try {
     if (!std::equal(expected, expected + 768, ys.data() + i * 768))
       throw std::runtime_error("grouped staging mismatch");
   }
+  // Partial and full hits must preserve the exact uncached GPU result,
+  // including a hit list longer than a slab and the wave workspace.
+  using TestStage = StagingSlabs<3, 10>;
+  auto expected = ys;
+  for (int keep : {3, 10}) {
+    TestStage::Cache cache(layer, rows, keep);
+    for (int pass = 0; pass < 2; ++pass) {
+      PrefillTrace trace;
+      TraceScope scope(&trace);
+      q.memset(yy, 0xff, ys.size() * sizeof(float));
+      wide.run(layer, ii, back.data(), xx, ww, yy, rows, &cache);
+      q.memcpy(ys.data(), yy, ys.size() * sizeof(float)).wait_and_throw();
+      int hits = pass ? keep : 0;
+      if (ys != expected || trace.hits != hits || trace.uploads != 10 - hits ||
+          trace.fills != (pass ? 0 : keep) || trace.hit_routes != hits * rows)
+        throw std::runtime_error("staged expert residency mismatch");
+    }
+  }
+  // Reuse the only slot for a different hot expert, then return to the
+  // first one. Compare each step against the same uncached workload.
+  TestStage::Cache one(layer, 1, 1);
+  for (int id : {0, 0, 9, 9, 9, 9, 0, 0, 0, 0, 0}) {
+    int repeated[10];
+    std::fill_n(repeated, 10, id);
+    q.memcpy(routes, repeated, sizeof(repeated));
+    stage.run(layer, routes, host_ids, x, mass, out, 1);
+    q.memcpy(other, out, sizeof(other)).wait_and_throw();
+    stage.run(layer, routes, host_ids, x, mass, out, 1, &one);
+    q.memcpy(staged, out, sizeof(staged)).wait_and_throw();
+    if (!std::equal(staged, staged + 768, other))
+      throw std::runtime_error("stale expert after eviction");
+  }
+  if (one.slot[0] != 0 || one.slot[9] != -1)
+    throw std::runtime_error("cache admission");
   many[0] = -1;
   q.memcpy(ii, many.data(), sizeof(int));
   bool rejected = false;

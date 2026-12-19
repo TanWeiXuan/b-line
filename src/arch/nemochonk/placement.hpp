@@ -19,6 +19,7 @@ inline size_t dense_bytes(std::string_view key, bool bf16, int n, int experts, s
 
 struct Placement {
   int gpu_blocks = 0;
+  std::array<size_t, 2> hot{}, hot_scratch{};
   std::array<size_t, 2> dense{};
 };
 

@@ -12,24 +12,31 @@ inline float decode(unsigned code) {
 }
 
 template <bool Up>
-sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *input, float *output) {
+sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *input, float *output,
+                    const int *map = nullptr, int rows = 1) {
   constexpr int n = Up ? 4096 : 768, k = Up ? 768 : 4096;
   constexpr int lanes = 16;
   // One SIMD16 subgroup per output row. The two planes are 16 positions
   // apart in GGML (not adjacent nibbles in logical input order).
-  return q.parallel_for(sycl::nd_range<1>(10 * n * lanes, 128),
+  return q.parallel_for(sycl::nd_range<1>(rows * 10 * n * lanes, 128),
                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
     auto sg = it.get_sub_group();
     const int lane = sg.get_local_linear_id();
     const int index = it.get_group_linear_id() * 8 + sg.get_group_linear_id();
     const int route = index / n;
-    const unsigned expert = ids[route];
+    unsigned expert = ids[route];
     if (expert >= 512) {
       if (!lane)
         output[index] = std::numeric_limits<float>::quiet_NaN();
       return;
     }
-    auto x = input + (Up ? 0 : route * k);
+    if (map) {
+      const int slot = map[expert];
+      if (slot < 0)
+        return;
+      expert = slot;
+    }
+    auto x = input + (Up ? route / 10 : route) * k;
     auto p = stack + (expert * n + index % n) * (k / 32 * 17);
     float acc = 0;
 #pragma unroll 4
@@ -51,6 +58,15 @@ sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const 
   });
 }
 } // namespace
+void MtpExperts::project_hot(sycl::queue &q, const float *input, const int *ids, const int *map, int rows,
+                             KernelTimes *events) const {
+  auto first = project<true>(q, up, ids, input, hidden, map, rows);
+  auto last = project<false>(q, down, ids, hidden, projected, map, rows);
+  if (events) {
+    events->add(first, "expert_hot_up");
+    events->add(last, "expert_hot_down");
+  }
+}
 void MtpExperts::step(sycl::queue &q, const float *input, const int *ids, const float *weights, float *output,
                       KernelTimes *events) const {
   auto ev_up = project<true>(q, up, ids, input, hidden);

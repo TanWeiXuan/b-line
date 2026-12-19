@@ -82,14 +82,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.card_gib = util::plan_free_gib();
   p.context = p.kv_tokens = o.context;
   p.weights_gib = std::max(placement.dense[0], placement.dense[1]) / gib;
-  p.hot_experts = 2 * gpu * 512;
+  p.hot_experts = 2 * gpu * 512 + placement.hot[0] + placement.hot[1];
   p.experts_total = 28 * 512;
   p.moe_layers = 28;
-  p.hot_gib = 2. * gpu * 792. / 1024;
+  p.hot_gib = 2. * gpu * 792. / 1024 + std::max(placement.hot[0], placement.hot[1]) * (1632. / 512 / 1024);
   const double layer_kv = double(cache_bytes(o.kv == "int8-v4")) * o.context / gib;
   p.kv_gib = 4 * layer_kv;
   p.state_gib = 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2) / gib;
+  p.scratch_gib += std::max(placement.hot_scratch[0], placement.hot_scratch[1]) / gib;
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
   p.host_other_gib = 2. * cpu * 2 * 816. / 1024 + 1.5 + 0.125;

@@ -17,6 +17,10 @@ struct MtpExperts {
   float *hidden, *projected;
   static constexpr size_t stack_bytes = 512ull * 4096 * 408;
   static constexpr size_t scratch_bytes = 10 * (4096 + 768) * sizeof(float);
+  // Sparse target blocks reuse the native MXFP4 arithmetic. A negative
+  // map entry assigns that route to host_moe instead.
+  void project_hot(sycl::queue &q, const float *input, const int *ids, const int *map, int rows,
+                   KernelTimes *events) const;
   void step(sycl::queue &q, const float *input, const int *ids, const float *weights, float *output,
             KernelTimes *events = nullptr) const;
 };

@@ -471,6 +471,8 @@ struct Block {
   std::vector<float> h_in, h_out;
   std::vector<int> h_ids;
   std::vector<float> h_weights;
+  HostPrefill host_prefill{enabled("XEN_NEMO_HOST_EIGHT"), enabled("XEN_NEMO_HOST_COUNT"),
+                                 enabled("XEN_NEMO_HOST_FUSED")};
   const bool fuse_streams = enabled("XEN_NEMO_FUSE_STREAMS");
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
@@ -608,7 +610,8 @@ struct Block {
       hot->activate(l, rows, ids, h_ids.data());
     auto compute = [&] {
       host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
-               h_out.data(), rows, hot ? hot->slots.data() : nullptr);
+               h_out.data(), rows, hot ? hot->slots.data() : nullptr,
+               l.prefill && rows > 4 ? host_prefill : HostPrefill{});
     };
     if (replay && l.prefill)
       replay->run(request.pos, rows, h_in.data(), h_ids.data(), h_weights.data(), h_out.data(), compute);
@@ -1087,6 +1090,7 @@ struct Model::Impl {
   Winner *d_winners = nullptr;
   bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
   const bool serial = enabled("XEN_NEMO_SERIAL");
+  const bool split_host_team = enabled("XEN_NEMO_HOST_SPLIT_TEAM");
   bool device_verify = false;
   bool wide_handoff = false;
   std::vector<float> row;
@@ -1416,6 +1420,12 @@ struct Model::Impl {
   void forward(const int32_t *tokens, int n) {
     ensure(n > 0 && n <= ctx - pos, "context exhausted");
     place_experts(decoding);
+    if (!decoding && split_host_team) {
+      // Decide before launching either stage. Single-batch prompts and
+      // serial execution keep the full eight threads.
+      for (auto &block : blocks)
+        block->host_prefill.split_team = n > batch && !serial;
+    }
     if (!decoding && alternate && n > batch) {
       pipeline(tokens, n);
     } else if (!decoding && wide_handoff && n <= batch) {

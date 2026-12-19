@@ -18,7 +18,7 @@ def choose(data, size):
     ids = set(range(offset + 256))
     pieces = sorted(
         ((t["rank"], t.get("token_str") or "") for t in data["vocab"] if 256 <= t["rank"] < limit - offset),
-        key=lambda kv: (kv[0] if kv[1].isascii() else 4 * kv[0], kv[0]),
+        key=lambda kv: (kv[0] if kv[1] and kv[1].isascii() else 4 * kv[0], kv[0]),
     )
     ids.update(offset + rank for rank, _ in pieces[: size - len(ids)])
     if len(ids) != size:

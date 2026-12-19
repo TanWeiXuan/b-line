@@ -1,6 +1,7 @@
 // No weights or device required. Exercise the production registry, renderer
 // and tool-call parser, including bytes split inside control tokens.
 #include "xenithium/model/arch.hpp"
+#include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/util/json.hpp"
 #include <algorithm>
@@ -57,6 +58,12 @@ static void check_cpu_routes() {
 }
 
 int main() try {
+  using arch::nemochonk::supported_pair;
+  constexpr auto b60 = "Intel(R) Arc(TM) Pro B60 Graphics", b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
+  check(supported_pair(b60, b60, 10) && supported_pair(b70, b70, 10), "mixed placement");
+  check(supported_pair(b70, b70, 14) && !supported_pair(b60, b60, 14), "full target placement");
+  check(!supported_pair(b60, b70, 10) && !supported_pair("iGPU", b70, 14) && !supported_pair(b70, b70, 11),
+        "unsupported pair");
   check_cpu_routes();
   const auto &entries = model::arch_registry();
   check(std::count_if(entries.begin(), entries.end(),

@@ -33,7 +33,6 @@ namespace {
 constexpr int dim = 3072, vocab_size = 262144, latent = 768, width = 4096, routes = 10;
 constexpr float epsilon = 1e-5f;
 constexpr size_t file_bytes = 58024733888ull;
-constexpr char index_sha[] = "5f84c829db94fa7f4cdf5acfd676e3fbbaffc64f641e28b152df76d65de4479a";
 void ensure(bool ok, const std::string &s) {
   if (!ok)
     throw std::runtime_error("NemoChonk: " + s);
@@ -71,10 +70,10 @@ std::string digest(const void *data, size_t bytes) {
     std::sprintf(actual + 2 * i, "%02x", md[i]);
   return actual;
 }
-Index read_index(const std::string &dir) {
+Index read_index(const std::string &dir, int &gpu_blocks) {
   std::ifstream f(dir + "/tensors.tsv", std::ios::binary);
   std::string text((std::istreambuf_iterator<char>(f)), {});
-  ensure(digest(text.data(), text.size()) == index_sha, "unsupported or damaged weight index");
+  gpu_blocks = arch::nemochonk::gpu_blocks_per_card(text);
   std::istringstream input(text);
   Index idx;
   Spec s;
@@ -555,15 +554,19 @@ struct Model::Impl {
     cache.resize(snapshots);
     if (enabled("XEN_NEMO_INT8"))
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 activations\n");
-    Index idx = read_index(dir);
+    int gpu_blocks = 0;
+    Index idx = read_index(dir, gpu_blocks);
     auto dev = sycl::device::get_devices(sycl::info::device_type::gpu);
-    ensure(dev.size() == 2, "select exactly two B60s via ONEAPI_DEVICE_SELECTOR");
+    ensure(dev.size() == 2, "select exactly two B60s or two B70s via ONEAPI_DEVICE_SELECTOR");
+    auto first = dev[0].get_info<sycl::info::device::name>();
+    auto second = dev[1].get_info<sycl::info::device::name>();
+    ensure(arch::nemochonk::supported_pair(first, second, gpu_blocks),
+           "expected matching dual B60 or B70 devices (28 GPU blocks require B70s), got " + first + " and " + second);
+    std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
+                 second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
     queues.reserve(2);
-    for (auto &d : dev) {
-      const auto name = d.get_info<sycl::info::device::name>();
-      ensure(name.find("B60") != std::string::npos, "unsupported device " + name);
+    for (auto &d : dev)
       queues.emplace_back(d, sycl::property::queue::in_order{});
-    }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i]);

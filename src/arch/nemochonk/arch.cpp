@@ -112,18 +112,7 @@ std::array<Card, 2> inspect(const fs::path &dir) {
   const auto index = dir / "tensors.tsv";
   require(fs::file_size(index) < 1024 * 1024, "oversized tensor index");
   const auto text = model::read_text_file(index.string());
-  // This pins every name, shape, dtype, byte extent, placement and overlay
-  // digest. prepare.py hashes the GGUF; the GPU loader hashes the INT4 files.
-  unsigned char hash[32];
-  unsigned len = 0;
-  require(EVP_Digest(text.data(), text.size(), hash, &len, EVP_sha256(), nullptr) == 1 && len == 32, "hash failed");
-  constexpr char hex[] = "0123456789abcdef";
-  std::string sha;
-  for (auto b : hash) {
-    sha += hex[b >> 4];
-    sha += hex[b & 15];
-  }
-  require(sha == kIndex, "unexpected tensors.tsv, prepare the pinned mixed INT4 checkpoint");
+  const int per_card = gpu_blocks_per_card(text);
 
   std::array<Card, 2> cards{};
   std::istringstream rows(text);
@@ -154,7 +143,7 @@ std::array<Card, 2> inspect(const fs::path &dir) {
   }
   require(count == 1048, "truncated tensor index");
   for (auto &c : cards)
-    require(c.gpu_moe == 10 && c.host_moe == 4 && c.attention == 4, "unexpected layer split");
+    require(c.gpu_moe == per_card && c.host_moe == 14 - per_card && c.attention == 4, "unexpected layer split");
   return cards;
 }
 
@@ -169,9 +158,13 @@ public:
   }
   std::string_view id() const override { return "nemochonk"; }
   std::string describe() const override {
+    const std::string placement =
+        cards_[0].host_moe ? "20 GPU INT4 blocks and 8 CPU MXFP4 blocks" : "28 GPU INT4 blocks (experimental dual B70)";
     return "NemoChonk Nano 95B A7B Preview, text, 40 blocks (32 GDP + 8 sparse MQA), 28 MoE\n"
-           "Two B60s, contiguous layers 0-19 / 20-39. INT4 g128 on 20 blocks, MXFP4 on 8 CPU blocks.\n"
-           "One sequence, FP16 KV plus index keys, no MTP or vision.";
+           "Contiguous layers 0-19 / 20-39. " +
+           placement +
+           ".\n"
+           "One sequence, FP16 KV plus index keys, optional native MTP, no vision.";
   }
   TensorRole classify(std::string_view name) const override { return classify_name(name); }
   std::vector<std::string> validate(const model::Checkpoint &ck, std::vector<std::string> *warnings) const override {
@@ -208,7 +201,7 @@ public:
       const auto &c = cards_[i];
       return device_scratch(i, p.context, c.attention, c.gpu_moe, c.host_moe, c.dense_ff);
     };
-    // Both cards own exactly four sparse layers and ten resident expert blocks.
+    // Both cards own exactly four sparse layers and equal GPU expert counts.
     const int i = cards_[1].dense + scratch(1) >= cards_[0].dense + scratch(0) ? 1 : 0;
     const auto &card = cards_[i];
     model::Budget b;
@@ -236,7 +229,8 @@ public:
     b.floor_ms = step / (p.bandwidth_gbs * 1e6);
     b.notes = {"Reports the larger device budget, card " + std::to_string(i) +
                    ". One sequence, up to 32 prefill rows. Fixed layer ownership and FP16 KV.",
-               "Host weights: 12.75 GiB MXFP4 plus 1.5 GiB embedding. The GGUF base is memory mapped.",
+               card.host_moe ? "Host weights include 12.75 GiB MXFP4 plus 1.5 GiB embedding."
+                             : "Only the 1.5 GiB embedding is host mapped for target execution.",
                "Single-card traffic estimate only. CPU work, synchronization and cross-card transfer are excluded."};
     if (b.hot_experts_fit < b.experts_per_card)
       b.notes.push_back("Insufficient device memory. All assigned GPU experts must fit.");
@@ -245,10 +239,29 @@ public:
 };
 } // namespace
 
+int gpu_blocks_per_card(std::string_view text) {
+  // This pins every name, shape, dtype, byte extent, placement and overlay
+  // digest. prepare.py hashes the GGUF; the GPU loader hashes the INT4 files.
+  unsigned char hash[32];
+  unsigned len = 0;
+  require(EVP_Digest(text.data(), text.size(), hash, &len, EVP_sha256(), nullptr) == 1 && len == 32, "hash failed");
+  constexpr char hex[] = "0123456789abcdef";
+  std::string sha;
+  for (auto b : hash) {
+    sha += hex[b >> 4];
+    sha += hex[b & 15];
+  }
+  if (sha == kIndex)
+    return 10;
+  require(sha == "a2bf8012c7b1ea7ec50f5747e5b4d272aff9589ab795b97003eb54ba2687378b",
+          "unexpected tensors.tsv, expected the pinned mixed or 28-block INT4 layout");
+  return 14;
+}
+
 model::ArchEntry entry() {
   return {
       "nemochonk",
-      "NemoChonk Nano 95B A7B Preview text, GDP + indexed MQA, mixed INT4 and MXFP4",
+      "NemoChonk Nano 95B A7B Preview text, GDP + indexed MQA, INT4 with optional host MXFP4",
       "NemoChonk Nano INT4 hybrid",
       "nemochonk",
       [](const ModelConfig &cfg) { return cfg.model_type() == "nemochonk"; },

@@ -3,7 +3,7 @@
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include <sycl/sycl.hpp>
-#include <fstream>
+#include <sstream>
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <cstdio>
 #include "gdp.hpp"
@@ -70,7 +70,10 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   check(o);
   constexpr double gib = 1073741824.;
   double dense[2] = {};
-  std::ifstream f(cfg.dir() + "/tensors.tsv");
+  const auto index = model::read_text_file(cfg.dir() + "/tensors.tsv");
+  const int gpu = gpu_blocks_per_card(index);
+  const int cpu = 14 - gpu;
+  std::istringstream f(index);
   std::string name, type, hash;
   int k, n, e;
   size_t offset, bytes;
@@ -88,16 +91,16 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.card_gib = util::plan_free_gib();
   p.context = p.kv_tokens = o.context;
   p.weights_gib = std::max(dense[0], dense[1]);
-  p.hot_experts = 20 * 512;
+  p.hot_experts = 2 * gpu * 512;
   p.experts_total = 28 * 512;
   p.moe_layers = 28;
-  p.hot_gib = 20. * 792. / 1024;
+  p.hot_gib = 2. * gpu * 792. / 1024;
   p.kv_gib = 4. * 1280 * o.context / gib;
   p.state_gib = 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
-  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, 10, 4, 2) / gib;
+  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2) / gib;
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
-  p.host_other_gib = 12.75 + 1.5 + 0.125;
+  p.host_other_gib = 2. * cpu * 2 * 816. / 1024 + 1.5 + 0.125;
   if (!o.mtp.empty()) {
     // Conservative maxima on card 1, plus three rollback prefixes per card.
     p.weights_gib += (1872648192. - 2. * 855638016.) / gib;
@@ -114,17 +117,14 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
 }
 } // namespace
 serve::BackendEntry serve_entry() {
-  return {
-      "nemochonk",
-      {"nemochonk"},
-      [](const serve::Options &o, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> {
-        check(o);
-        std::fprintf(
-            stderr,
-            "NemoChonk: fixed FP16 K/V+indexer, FP32 recurrence, signed INT4 experts and eight MXFP4 host blocks\n");
-        return std::make_unique<Backend>(o);
-      },
-      plan,
-      {}};
+  return {"nemochonk",
+          {"nemochonk"},
+          [](const serve::Options &o, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> {
+            check(o);
+            std::fprintf(stderr, "NemoChonk: fixed FP16 K/V+indexer, FP32 recurrence, signed INT4 target overlays\n");
+            return std::make_unique<Backend>(o);
+          },
+          plan,
+          {}};
 }
 } // namespace xenithium::arch::nemochonk

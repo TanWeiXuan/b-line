@@ -123,8 +123,7 @@ sycl::event project_half(Layer &l, const Layer::bf *input, float *dst, int rows)
     return ev;
   }
   auto gemm = [&](Plane p, int n, const char *name) {
-    auto ev = kernels::dense_gemm(l.q, rows, input, {p.w, p.scale, kernels::DenseKind::i8, n / 2, q_width},
-                                  p.out, kernels::dense_auto_ksplit(n, q_width));
+    auto ev = l.gemm(rows, input, p.w, p.scale, n / 2, q_width, p.out, kernels::dense_auto_ksplit(n, q_width));
     l.record(ev, name);
     return ev;
   };

@@ -102,6 +102,9 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
   if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
     p.scratch_gib += ::xenithium::nemochonk::PrefillStage::scratch(rows) / gib;
+  if (::xenithium::nemochonk::prefill_option("XEN_NEMO_DENSE_A8"))
+    p.scratch_gib += (shared ? 1. : 20.) * (placement.tp ? 2 : 1) *
+                     (rows * 12288 + ((rows + 15) / 16 * 16) * 96 * sizeof(float)) / gib;
   const int bin_rows = ::xenithium::nemochonk::configured_bin_rows();
   p.scratch_gib += expert_buffers * (placement.tp_experts ? 2. : 1.) * rows * 10 * (bin_rows - 4) * sizeof(int) / gib;
   if (placement.tp_experts)

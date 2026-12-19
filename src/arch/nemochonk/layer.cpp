@@ -1,5 +1,5 @@
 #include "layer.hpp"
-#include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 
 namespace xenithium::nemochonk {
 using bf = sycl::ext::oneapi::bfloat16;
@@ -9,6 +9,21 @@ bf *Layer::cast_input(const float *x, int rows, int k) {
   auto a = converted;
   record(q.parallel_for(sycl::range<1>(rows * k), [=](sycl::id<1> i) { a[i] = bf(x[i]); }), "cast");
   return a;
+}
+sycl::event Layer::gemm(int rows, const bf *a, const void *w, const float *scale, int n, int k, float *out, int split) {
+  const kernels::DenseWeights weights{w, scale, scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, n, k};
+  if (!prefill || !dense_a8 || rows <= 4 || !scale || k % 32)
+    return kernels::dense_gemm(q, rows, a, weights, out, split);
+  if (k > 12288 || rows > capacity)
+    throw std::logic_error("NemoChonk dense A8 capacity");
+  if (!quantized) {
+    scales = work<float>(Slot::dense_scales, kernels::pf_a8_scales(capacity, 12288));
+    quantized = work<int8_t>(Slot::dense_a8, capacity * 12288);
+  }
+  // Packed W8 is shared with decode. One FP32 activation scale per 128
+  // inputs, including a partial final group. Scratch is private to q.
+  const kernels::PfA8 a8{quantized, scales};
+  return kernels::pf_dense(q, rows, weights, a, k, {out, nullptr, n}, &a8);
 }
 void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
   const auto &t = tensors.at(key);
@@ -25,7 +40,6 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     // Match the unsplit reduction order. Dedicated peer queues avoid
     // cycles when the two prompt pipeline stages are active concurrently.
     const int split = kernels::dense_auto_ksplit(t.n, t.k);
-    const auto kind = t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16;
     auto *left = local_plane;
     auto *right = remote_plane;
     auto &aux = peer->q;
@@ -35,9 +49,8 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
       auto ready = q.ext_oneapi_submit_barrier();
       aux.memcpy(peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
     }
-    auto local = kernels::dense_gemm(q, rows, a, {t.data, t.row_scale, kind, half, t.k}, left, split);
-    auto remote = kernels::dense_gemm(aux, rows, peer->converted,
-                                      {other.data, other.row_scale, kind, half, t.k}, right, split);
+    auto local = gemm(rows, a, t.data, t.row_scale, half, t.k, left, split);
+    auto remote = peer->gemm(rows, peer->converted, other.data, other.row_scale, half, t.k, right, split);
     // Join the second half to the first on the owner. GPU memory in a
     // common context allows the driver to select the transfer mechanism.
     auto *joined = left + rows * half;
@@ -59,10 +72,9 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     }
     return;
   }
-  auto gemm = kernels::dense_gemm(
-      q, rows, a, {t.data, t.row_scale, t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, t.n, t.k}, y);
+  auto ev = gemm(rows, a, t.data, t.row_scale, t.n, t.k, y);
   if (events)
-    events->add(gemm, key);
+    events->add(ev, key);
 }
 void Layer::mv(const std::string &key, const float *x, float *y, int rows) {
   const auto &t = tensors.at(key);

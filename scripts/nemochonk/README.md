@@ -264,6 +264,7 @@ The following experiments are independent and off by default. Set the environmen
 | Switch | Behavior |
 | --- | --- |
 | `XEN_NEMO_BATCH=64` | Physical rows per stage, 1–128, default 32. Above 32, each in-order queue shares transient buffers across layers. KV, recurrence, snapshot state and the two stages remain independent. With 128 physical rows the default 128-token window has only one batch. Use a larger outer chunk for overlap. |
+| `XEN_NEMO_OVERLAP_EP=1` | With whole experts, route the incoming residual before attention. Each pipeline stage runs INT4 experts on a dedicated pair of queues and waits for their ordered reduction before routed normalization. Applies during prefill and decode. Serial and detailed profiling modes keep the original schedule. |
 | `XEN_NEMO_DIRECT_EP=1` | For whole experts (`XEN_NEMO_EP=1` with `XEN_NEMO_TP_EXPERTS=1`), dispatch one INT4 projection tile per route and output tile on 1–4 decode rows. This skips bin formation on both ranks, trading reuse on repeated IDs for smaller accumulators. Prefill, bin statistics and detailed event profiling keep grouped execution. |
 | `XEN_NEMO_BIN_ROWS=8` | Up to 4 (default), 8 or 16 routes to the same GPU expert share packed weight loads. Small groups use smaller DPAS tiles. Verification and batches of at most four rows retain the old grouping. |
 | `XEN_NEMO_BIN_STATS=1` | Print counts of bins by number of live routes on shutdown. Each GPU expert layer prints narrow and wide histograms. Use this in a diagnostic pass, then unset for timing. |
@@ -275,7 +276,6 @@ Try 64 and 128 physical rows separately before increasing expert bin width. At t
 The optional `nemochonk-experts` CTest uses the first complete INT4 expert pair in `XEN_NEMO_TEST_MODEL` with two visible GPUs. It checks the three bin widths in single-card, projection-sharded and whole-expert layouts against a four-row bin reference. The `nemochonk-prefix` test also needs `XEN_NEMO_TEST_MTP`. Run the tests serially on otherwise idle cards.
 
 The same test compares direct and grouped whole-expert output for one through four rows with repeated, distinct and peer-only routes. For timings, run `XEN_NEMO_EXPERT_BENCH=1 ctest --test-dir build -R '^nemochonk-experts$' -V` with the model path set. Each `expert_us PATTERN ROWS MODE US` line gives the average microseconds per step over 32 queued calls, including the final drain. The test alternates order across seven pairs using the same weights, inputs and IDs. These are hot, synthetic routes through one real layer. Use the offline runner to measure full-model verification.
-
 
 ### Prompt pipeline and arithmetic experiments
 

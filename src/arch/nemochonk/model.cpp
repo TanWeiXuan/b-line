@@ -429,6 +429,17 @@ struct HotExperts {
     }), "expert_hot_merge");
   }
 };
+// Each pipeline stage has its own pair of expert queues. Move the
+// existing expert scratch to those queues, leaving dense scratch on the
+// original pair. Nothing here is shared across overlapping prompt stages.
+struct ExpertStage {
+  sycl::queue owner, peer;
+  StageScratch local, remote;
+  ExpertStage(sycl::queue &a, sycl::queue &b, int rows)
+      : owner(a.get_context(), a.get_device(), sycl::property::queue::in_order{}),
+        peer(b.get_context(), b.get_device(), sycl::property::queue::in_order{}),
+        local(owner, rows), remote(peer, rows) {}
+};
 struct HostRequest {
   std::optional<sycl::event> ready;
   std::optional<HostWorker::Ticket> job;
@@ -436,6 +447,7 @@ struct HostRequest {
 struct Block {
   HostWorker *worker = nullptr;
   PrefillStage *staging = nullptr;
+  ExpertStage *expert_stage = nullptr;
   std::unique_ptr<Layer> peer;
   Layer l;
   std::unique_ptr<Gdp> gdp;
@@ -453,7 +465,8 @@ struct Block {
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
         bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
-        sycl::queue *other = nullptr, StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr)
+        sycl::queue *other = nullptr, StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr,
+        ExpertStage *stage = nullptr)
       : l(q, i, ctx, pool) {
     if (const char *flag = std::getenv("XEN_NEMO_ROUTER_ROWS")) {
       if (std::string_view(flag) == "1")
@@ -525,7 +538,14 @@ struct Block {
       h_weights.resize(l.capacity * routes);
     } else {
       std::string prefix = dir + "/int4/blk." + std::to_string(i) + ".ffn_";
-      experts = std::make_unique<Experts>(q, prefix + "up_exps.weight.i4", prefix + "down_exps.weight.i4", up, down,
+      expert_stage = stage;
+      if (stage) {
+        other = &stage->peer;
+        pool = &stage->local;
+        peer_pool = &stage->remote;
+      }
+      experts = std::make_unique<Experts>(stage ? stage->owner : q, prefix + "up_exps.weight.i4",
+                                          prefix + "down_exps.weight.i4", up, down,
                                           enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr, enabled("XEN_NEMO_EP"),
                                           pool, peer_pool);
     }
@@ -583,9 +603,19 @@ struct Block {
   void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
     // Start the host expert readback before scheduling attention.
     HostRequest request;
+    std::optional<sycl::event> expert_done;
     if (moe) {
       read_streams(l, streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", skip, rows);
-      if (staging && l.prefill && rows > 4) {
+      if (expert_stage) {
+        // The router consumes the *incoming* stream. After it produces z,
+        // ids and weights, attention and the shared FFN are independent
+        // of both expert projections. The owner reduction joins the peer.
+        router(rows);
+        auto &q = expert_stage->owner;
+        q.ext_oneapi_submit_barrier({l.q.ext_oneapi_submit_barrier()});
+        experts->step(z, ids, weights, reduced, rows, nullptr, nullptr, l.prefill);
+        expert_done.emplace(q.ext_oneapi_submit_barrier());
+      } else if (staging && l.prefill && rows > 4) {
         router(rows);
         staging->run(l, ids, h_ids.data(), z, weights, reduced, rows);
       } else if (!experts) {
@@ -607,15 +637,15 @@ struct Block {
         return;
       read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, rows);
     }
-    feed(rows, profile, request);
+    feed(rows, profile, request, expert_done);
     write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
   }
-  void feed(int rows, Phase *profile, HostRequest &request) {
+  void feed(int rows, Phase *profile, HostRequest &request, const std::optional<sycl::event> &expert_done = {}) {
     if (gpu_mtp) {
       ensure(rows == 1, "MTP experts require one row");
       router(rows);
       gpu_mtp->step(l.q, z, ids, weights, reduced, l.events);
-    } else if (experts) {
+    } else if (experts && !expert_done) {
       router(rows);
       experts->step(z, ids, weights, reduced, rows, l.events, expert_peer_events, l.prefill);
     }
@@ -641,6 +671,8 @@ struct Block {
         else
           l.q.memcpy(reduced, h_out.data(), rows * latent * sizeof(float));
       }
+      if (expert_done)
+        l.q.ext_oneapi_submit_barrier({*expert_done});
       l.rms(reduced, l.param("ffn_routed_norm.weight"), reduced, latent, epsilon, rows);
       l.mv("ffn_latent_up.weight", reduced, routed, rows);
       auto a = y, b = routed;
@@ -821,6 +853,7 @@ struct Model::Impl {
   std::array<std::unique_ptr<StageScratch>, 4> pools;
   std::array<std::unique_ptr<HostWorker>, 2> workers;
   std::array<std::unique_ptr<PrefillStage>, 2> staging;
+  std::array<std::unique_ptr<ExpertStage>, 2> expert_stages;
   std::array<std::unique_ptr<Block>, 40> blocks;
   std::unique_ptr<Layer> head, peer_head;
   static constexpr int half_vocab = vocab_size / 2;
@@ -1005,11 +1038,18 @@ struct Model::Impl {
     if (batch > kRows)
       for (size_t i = 0; i < queues.size(); ++i)
         pools[i] = std::make_unique<StageScratch>(queues[i], batch);
+    if (enabled("XEN_NEMO_OVERLAP_EP") && enabled("XEN_NEMO_TP_EXPERTS") && enabled("XEN_NEMO_EP") &&
+        !serial && !detailed) {
+      for (int i = 0; i < 2; ++i)
+        expert_stages[i] = std::make_unique<ExpertStage>(queues[i], queues[3 - i], row_capacity);
+      std::fprintf(stderr, "NemoChonk asynchronous whole experts per stage\n");
+    }
     const auto hot = hot_map(idx);
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
-                                  tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get());
+                                  tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get(),
+                                  expert_stages[i / 20].get());
       if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
         auto &stage = staging[i / 20];
         if (!stage)

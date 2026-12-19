@@ -4,11 +4,13 @@
 #include "../src/arch/nemochonk/layer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 
 using namespace xenithium::nemochonk;
 
@@ -67,6 +69,11 @@ int main() try {
   std::vector<float> ref(input.size()), out(input.size()), quant(input.size());
   if (setenv("XEN_NEMO_EXPERT_A8", "1", 1))
     throw std::runtime_error("cannot configure expert A8");
+  // Requesting histograms would force binned execution on both paths.
+  if (unsetenv("XEN_NEMO_BIN_STATS"))
+    throw std::runtime_error("cannot disable bin diagnostics");
+  const char *bench = std::getenv("XEN_NEMO_EXPERT_BENCH");
+  const bool measure = bench && std::string_view(bench) == "1";
   for (auto width : {"4", "8", "16"}) {
     if (setenv("XEN_NEMO_BIN_ROWS", width, 1))
       throw std::runtime_error("cannot configure bin rows");
@@ -113,6 +120,47 @@ int main() try {
                                      std::to_string(mode) + ", rows " + std::to_string(n) + ", index " +
                                      std::to_string(j) + ", got " + std::to_string(out[j]) +
                                      ", expected " + std::to_string(expected[j]));
+      }
+      if (mode == 2 && *width == '8') {
+        // Stress full reuse, zero reuse, the 255/256 boundary and an idle
+        // owner. Prompt tails always use grouped BF16 at these widths.
+        std::vector<int> cases(4 * routes);
+        std::vector<float> grouped(4 * latent);
+        for (std::string_view pattern : {"shared", "distinct", "remote"}) {
+          for (int i = 0; i < 4 * routes; ++i) {
+            int j = pattern == "shared" ? i % routes : i;
+            cases[i] = pattern == "remote" ? 511 - j : (j % 2 ? 256 + j / 2 : 255 - j / 2);
+          }
+          q.memcpy(indices, cases.data(), cases.size() * sizeof(int)).wait_and_throw();
+          for (int n : {1, 2, 3, 4}) {
+            auto run = [&](bool binned) {
+              experts.step(x, indices, weights, y, n, nullptr, nullptr, binned);
+            };
+            run(true);
+            q.memcpy(grouped.data(), y, n * latent * sizeof(float)).wait_and_throw();
+            q.memset(y, 0xff, n * latent * sizeof(float));
+            run(false);
+            q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
+            if (!std::equal(out.begin(), out.begin() + n * latent, grouped.begin()))
+              throw std::runtime_error("direct EP mismatch for " + std::string(pattern));
+            if (!measure)
+              continue;
+            // Alternate order to reduce clock drift. Each owner reduction
+            // depends on the peer copy, so draining the owner fences both.
+            using Clock = std::chrono::steady_clock;
+            for (int t = 0; t < 14; ++t) {
+              bool binned = ((t + t / 2) % 2) == 0;
+              auto start = Clock::now();
+              constexpr int reps = 32;
+              for (int r = 0; r < reps; ++r)
+                run(binned);
+              q.wait_and_throw();
+              double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count() / reps;
+              std::cout << "expert_us " << pattern << ' ' << n << (binned ? " grouped " : " direct ") << us << '\n';
+            }
+          }
+        }
+        q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
       }
     }
     std::cout << "expert bin width " << width << " OK" << std::endl;

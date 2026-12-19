@@ -274,6 +274,9 @@ Try 64 and 128 physical rows separately before increasing expert bin width. At t
 
 The optional `nemochonk-experts` CTest uses the first complete INT4 expert pair in `XEN_NEMO_TEST_MODEL` with two visible GPUs. It checks the three bin widths in single-card, projection-sharded and whole-expert layouts against a four-row bin reference. The `nemochonk-prefix` test also needs `XEN_NEMO_TEST_MTP`. Run the tests serially on otherwise idle cards.
 
+The same test compares direct and grouped whole-expert output for one through four rows with repeated, distinct and peer-only routes. For timings, run `XEN_NEMO_EXPERT_BENCH=1 ctest --test-dir build -R '^nemochonk-experts$' -V` with the model path set. Each `expert_us PATTERN ROWS MODE US` line gives the average microseconds per step over 32 queued calls, including the final drain. The test alternates order across seven pairs using the same weights, inputs and IDs. These are hot, synthetic routes through one real layer. Use the offline runner to measure full-model verification.
+
+
 ### Prompt pipeline and arithmetic experiments
 
 Keep the physical batch distinct from the scheduler window. For the offline runner try

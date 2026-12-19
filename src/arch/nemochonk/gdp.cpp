@@ -120,7 +120,7 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
     const auto &t = l.tensors.at(name);
     return t.row_scale && kernels::dense_auto_ksplit(t.n, t.k) == split;
   };
-  fuse_ = flag && std::string_view(flag) == "1" && matches("attn_q.weight", 4) && matches("attn_k.weight", 1) &&
+  fuse_ = !l.peer && flag && std::string_view(flag) == "1" && matches("attn_q.weight", 4) && matches("attn_k.weight", 1) &&
           matches("attn_v.weight", 2) && matches("attn_gate.weight", 8);
   conv_ = vector_param(l, "ssm_conv1d.weight", 4 * channels);
   a_ = vector_param(l, "ssm_a.weight", heads);

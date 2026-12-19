@@ -17,8 +17,16 @@ inline size_t dense_bytes(std::string_view key, bool bf16, int n, int experts, s
   return int8_projection(key, bf16, n, int8) ? bytes / 2 + n * sizeof(float) : bytes;
 }
 
+// Split large output planes by rows. Keep indexer, small latent and
+// recurrent control projections with the layer's state owner.
+inline bool trunk_plane(std::string_view key, bool bf16, int n, int k, int experts, bool tp) {
+  return tp && bf16 && experts == 1 && n >= 1536 && n % 32 == 0 && k >= 1536 && k % 128 == 0 &&
+         (key.starts_with("attn_") || key.starts_with("ffn_"));
+}
+
 struct Placement {
   int gpu_blocks = 0;
+  bool tp = false;
   std::array<size_t, 2> hot{}, hot_scratch{};
   std::array<size_t, 2> dense{};
 };

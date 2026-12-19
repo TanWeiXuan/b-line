@@ -12,6 +12,45 @@ bf *Layer::cast_input(const float *x, int rows, int k) {
 }
 void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
   const auto &t = tensors.at(key);
+  if (peer && peer->tensors.contains(key)) {
+    const auto &other = peer->tensors.at(key);
+    const int half = t.n / 2;
+    if (t.n > 12288 || t.k > 12288 || other.n != half || other.k != t.k)
+      throw std::logic_error("invalid TP2 plane");
+    if (!local_plane) {
+      local_plane = alloc<float>(kRows * 12288);
+      remote_plane = peer->alloc<float>(kRows * 6144);
+      peer->converted = peer->alloc<bf>(kRows * 12288);
+    }
+    // Match the unsplit reduction order. Dedicated peer queues avoid
+    // cycles when the two prompt pipeline stages are active concurrently.
+    const int split = kernels::dense_auto_ksplit(t.n, t.k);
+    const auto kind = t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16;
+    auto *left = local_plane;
+    auto *right = remote_plane;
+    auto &aux = peer->q;
+    auto ready = q.ext_oneapi_submit_barrier();
+    aux.memcpy(peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
+    auto local = kernels::dense_gemm(q, rows, a, {t.data, t.row_scale, kind, half, t.k}, left, split);
+    auto remote = kernels::dense_gemm(aux, rows, peer->converted,
+                                      {other.data, other.row_scale, kind, half, t.k}, right, split);
+    // Join the second half to the first on the owner. GPU memory in a
+    // common context allows the driver to select the transfer mechanism.
+    auto *joined = left + rows * half;
+    q.memcpy(joined, right, size_t(rows) * half * sizeof(float), remote);
+    auto stitch = q.parallel_for(sycl::range<1>(size_t(rows) * half), [=](sycl::id<1> i) {
+      const int offset = (i[0] / half) * 2 * half + i[0] % half;
+      y[offset] = left[i];
+      y[offset + half] = joined[i];
+    });
+    if (events) {
+      events->add(local, key);
+      events->add(stitch, "tp_join");
+      if (peer->events)
+        peer->events->add(remote, key);
+    }
+    return;
+  }
   auto gemm = kernels::dense_gemm(
       q, rows, a, {t.data, t.row_scale, t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, t.n, t.k}, y);
   if (events)

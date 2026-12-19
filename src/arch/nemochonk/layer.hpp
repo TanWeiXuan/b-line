@@ -24,6 +24,10 @@ struct Layer {
   sycl::queue &q;
   int id, ctx;
   bool tile_router = false;
+  // The owning layer retains GDP state, cache and unsharded parameters.
+  // Metadata on the owner describes the full logical matrix.
+  Layer *peer = nullptr;
+  float *local_plane = nullptr, *remote_plane = nullptr;
   KernelTimes *events = nullptr;
   void record(const sycl::event &ev, const char *op) const {
     if (events)

@@ -90,6 +90,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.kv_gib = 4 * layer_kv;
   p.state_gib = 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2) / gib;
+  if (placement.tp)
+    p.scratch_gib += 20. * 32 * (12288 * 4 + 6144 * 4 + 12288 * 2) / gib;
   p.scratch_gib += std::max(placement.hot_scratch[0], placement.hot_scratch[1]) / gib;
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.

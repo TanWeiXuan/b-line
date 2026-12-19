@@ -367,6 +367,7 @@ struct HotExperts {
   }
 };
 struct Block {
+  std::unique_ptr<Layer> peer;
   Layer l;
   std::unique_ptr<Gdp> gdp;
   std::unique_ptr<Attention> att;
@@ -380,12 +381,27 @@ struct Block {
   std::vector<float> h_weights;
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
-        bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {})
+        bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
+        sycl::queue *other = nullptr)
       : l(q, i, ctx) {
     l.tile_router = enabled("XEN_NEMO_ROUTER_ROWS");
+    if (other) {
+      peer = std::make_unique<Layer>(*other, i, ctx);
+      l.peer = peer.get();
+    }
     std::string up, down;
     for (const auto &s : tensors) {
-      load_tensor(l, s, base);
+      if (trunk_plane(s.key, s.type == "BF16", s.n, s.k, s.e, peer != nullptr)) {
+        Spec half = s;
+        half.n /= 2;
+        half.bytes /= 2;
+        load_tensor(l, half, base);
+        half.offset += half.bytes;
+        load_tensor(*peer, half, base);
+        l.tensors.at(s.key).n = s.n;
+      } else {
+        load_tensor(l, s, base);
+      }
       if (s.key == "ffn_up_exps.weight")
         up = s.sha;
       if (s.key == "ffn_down_exps.weight")
@@ -437,6 +453,10 @@ struct Block {
     }
   }
   ~Block() {
+    if (peer) {
+      l.q.wait();
+      peer->q.wait();
+    }
     // Host vectors must outlive queued readbacks, also on exceptions.
     if (!h_in.empty())
       l.q.wait();
@@ -613,6 +633,7 @@ struct Draft {
 } // namespace
 Placement plan_placement(const std::string &dir, const std::string &mtp) {
   Placement plan;
+  plan.tp = enabled("XEN_NEMO_TP_BACKBONE");
   const auto index = read_index(dir, plan.gpu_blocks);
   const auto hot = hot_map(index);
   for (size_t i = 0; i < hot.size(); ++i)
@@ -621,10 +642,11 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
       plan.hot_scratch[i / 20] += hot_scratch;
     }
   const bool int8 = enabled("XEN_NEMO_INT8");
-  auto count = [&](int card, const std::vector<Spec> &tensors) {
+  auto count = [&](int card, const std::vector<Spec> &tensors, bool trunk = false) {
     for (const auto &s : tensors) {
       const auto bytes = dense_bytes(s.key, s.type == "BF16", s.n, s.e, s.bytes, int8);
-      if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
+      if ((s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) ||
+          trunk_plane(s.key, s.type == "BF16", s.n, s.k, s.e, trunk && plan.tp)) {
         plan.dense[0] += bytes / 2;
         plan.dense[1] += bytes / 2;
       } else {
@@ -633,7 +655,7 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
     }
   };
   for (size_t i = 0; i < index.size(); ++i)
-    count(i < 20 ? 0 : 1, index[i]); // the shared output head is at index 40
+    count(i < 20 ? 0 : 1, index[i], i < 40); // the shared output head is at index 40
   if (!mtp.empty()) {
     count(1, read_mtp_index(mtp));
     const int n = static_cast<int>(draft_ids().size());
@@ -653,7 +675,7 @@ struct Model::Impl {
   const bool detailed = enabled("XEN_NEMO_EVENTS");
   const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
   KernelTimes times[2][2], draft_kernels;
-  KernelTimes peer_draft;
+  KernelTimes peer_draft, peer_times[2][2];
   Phase draft_phase;
   Phase phases[2][2];
   bool decoding = false;
@@ -671,6 +693,10 @@ struct Model::Impl {
       for (int c = 0; c < 2; ++c)
         for (int d = 0; d < 2; ++d)
           times[c][d].report(c, d ? "decode" : "prefill");
+      if (queues.size() == 4)
+        for (int c = 0; c < 2; ++c)
+          for (int d = 0; d < 2; ++d)
+            peer_times[c][d].report(c, d ? "decode" : "prefill");
       peer_draft.report(0, "draft");
       draft_kernels.report(1, "draft");
       std::fprintf(stderr, "NemoChonk draft proposals=%lld host_ms=%.3f readback_ms=%.3f\n",
@@ -731,8 +757,11 @@ struct Model::Impl {
     const int end = (card + 1) * 20;
     if (detailed) {
       auto *events = &times[card][decoding];
-      for (int i = card * 20; i < end; ++i)
+      for (int i = card * 20; i < end; ++i) {
         blocks[i]->l.events = events;
+        if (blocks[i]->peer)
+          blocks[i]->peer->events = &peer_times[1 - card][decoding];
+      }
       if (card == 1) {
         head->events = events;
         if (draft)
@@ -827,19 +856,27 @@ struct Model::Impl {
            "expected matching dual B60 or B70 devices (28 GPU blocks require B70s), got " + first + " and " + second);
     std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
-    queues.reserve(2);
+    const bool tp = enabled("XEN_NEMO_TP_BACKBONE");
+    ensure(!tp || !capture, "TP2 backbone requires eager execution");
+    queues.reserve(tp ? 4 : 2);
     ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
-    for (auto &d : dev) {
-      if (detailed)
-        queues.emplace_back(
-            d, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
-      else
-        queues.emplace_back(d, sycl::property::queue::in_order{});
+    const auto props = detailed ? sycl::property_list{sycl::property::queue::in_order{},
+                                                       sycl::property::queue::enable_profiling{}}
+                                : sycl::property_list{sycl::property::queue::in_order{}};
+    if (tp) {
+      sycl::context shared(dev);
+      for (int i = 0; i < 4; ++i)
+        queues.emplace_back(shared, dev[i % 2], props);
+      std::fprintf(stderr, "NemoChonk TP2 backbone, row-sharded dense projections, layer-owned state\n");
+    } else {
+      for (auto &d : dev)
+        queues.emplace_back(d, props);
     }
     const auto hot = hot_map(idx);
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
-      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i]);
+      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
+                                  tp ? &queues[3 - i / 20] : nullptr);
       std::fprintf(stderr, "NemoChonk layer %02d card %d %s %s\n", i, i / 20, b->att ? "DSA" : "GDP",
                    b->experts ? "INT4"
                    : b->moe   ? "MXFP4-host"

@@ -6,6 +6,52 @@
 
 using namespace xenithium::nemochonk;
 
+// Compare every FP32 head output, including the last partial segment and
+// noncontiguous causal selections that differ between the verifier rows.
+static void check_attention(sycl::queue &q) {
+  constexpr int ctx = 2112, top = 2048, width = 16 * 256;
+  Layer l(q, 0, ctx);
+  PackedKV kv;
+  kv.allocate(l);
+  std::mt19937 rng(17);
+  auto input = [&](int n) {
+    std::vector<float> values(n);
+    for (float &v : values)
+      v = (int(rng() % 1024) - 512) / 256.f;
+    auto *dst = l.alloc<float>(n);
+    q.memcpy(dst, values.data(), n * sizeof(float)).wait_and_throw();
+    return dst;
+  };
+  auto *query = input(kRows * width);
+  auto *keys = input(ctx * 256);
+  auto *values = input(ctx * 256);
+  for (int pos = 0; pos < ctx; pos += kRows)
+    kv.append(q, keys + pos * 256, values + pos * 256, pos, kRows);
+  std::vector<int32_t> indices(kRows * (top + 1));
+  for (int r = 0; r < kRows; ++r)
+    for (int i = 0; i < top; ++i)
+      indices[r * (top + 1) + i] = i + r + (i >= 513);
+  auto *selected = l.alloc<int32_t>(indices.size());
+  q.memcpy(selected, indices.data(), indices.size() * sizeof(int32_t));
+  auto *partial = l.alloc<float>(kRows * 16 * 16 * 258);
+  auto *out = l.alloc<float>(kRows * width);
+  auto compare = [&](int pos, int rows, const int32_t *selection) {
+    std::vector<float> ref(rows * width), paired(rows * width);
+    for (bool pair : {false, true}) {
+      q.memset(out, pair ? 0xff : 0, ref.size() * sizeof(float));
+      kv.attend(q, query, selection, pos, rows, partial, out, nullptr, pair);
+      q.memcpy(pair ? paired.data() : ref.data(), out, ref.size() * sizeof(float)).wait_and_throw();
+    }
+    if (paired != ref)
+      throw std::runtime_error("paired packed attention mismatch");
+  };
+  compare(0, 1, nullptr);
+  compare(99, 29, nullptr);
+  compare(2044, 4, nullptr);
+  compare(2048, 4, selected);
+  compare(2048, kRows, selected);
+}
+
 int main() try {
   static_assert(xenithium::arch::nemochonk::cache_bytes(true) == 660);
   static_assert(xenithium::arch::nemochonk::cache_bytes(false) == 1280);
@@ -64,6 +110,7 @@ int main() try {
         throw std::runtime_error("KV code or decode mismatch");
     }
   }
+  check_attention(q);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

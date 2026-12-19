@@ -4,6 +4,8 @@
 
 #include <sycl/ext/intel/math.hpp>
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <limits>
 #include <stdexcept>
 
@@ -96,17 +98,20 @@ sycl::event select_tokens(sycl::queue &q, const uint32_t *ranks, int32_t *select
 // Unrotated MQA with inline KV decoding and FP32 arithmetic. Only selected positions
 // participate in either softmax or the value reduction. Segment maxima keep
 // both the local and cross-segment normalisation numerically stable.
-template <class Cache>
-void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *selected, int pos, int rows,
-            float *partials, float *result, KernelTimes *events) {
+// Each query row selects the same positions for all 16 MQA heads.
+// A pair shares KV decoding while keeping both reductions independent.
+template <int Heads, class Cache>
+void attend_heads(sycl::queue &q, const float *query, Cache cache, const int32_t *selected, int pos, int rows,
+                  float *partials, float *result, KernelTimes *events) {
+  static_assert(kHeads % Heads == 0);
   const int segments = selected ? kTop / kSegment : pos / kSegment + 1;
   auto att = q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float> scores(kSegment, h);
+    sycl::local_accessor<float> scores(Heads * kSegment, h);
     sycl::local_accessor<int32_t> positions(kSegment, h);
-    h.parallel_for(sycl::nd_range<1>(rows * kHeads * segments * kWG, kWG),
+    h.parallel_for(sycl::nd_range<1>(rows * (kHeads / Heads) * segments * kWG, kWG),
                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
                      const int g = it.get_group_linear_id();
-                     const int head = g / segments, start = (g % segments) * kSegment;
+                     const int head = (g / segments) * Heads, start = (g % segments) * kSegment;
                      const int row = head / kHeads;
                      const int count = selected ? kTop : pos + row + 1;
                      const int n = sycl::min(count - start, kSegment);
@@ -116,34 +121,52 @@ void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *sele
                      const int lane = sg.get_local_linear_id();
                      for (int r = sg.get_group_linear_id(); r < n; r += kWG / kSG) {
                        const int p = selected ? selected[row * (kTop + 1) + start + r] : start + r;
-                       float dot = 0;
-                       for (int j = lane; j < kDim; j += kSG)
-                         dot += query[head * kDim + j] * cache.key(p, j);
-                       dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-                       if (lane == 0) {
-                         scores[r] = dot * (1.f / 16.f);
-                         positions[r] = p;
+                       float dot[Heads]{};
+                       for (int j = lane; j < kDim; j += kSG) {
+                         const float key = cache.key(p, j);
+#pragma unroll
+                         for (int h = 0; h < Heads; ++h)
+                           dot[h] += query[(head + h) * kDim + j] * key;
                        }
+#pragma unroll
+                       for (int h = 0; h < Heads; ++h) {
+                         const float sum = sycl::reduce_over_group(sg, dot[h], sycl::plus<float>());
+                         if (lane == 0)
+                           scores[h * kSegment + r] = sum * (1.f / 16.f);
+                       }
+                       if (lane == 0)
+                         positions[r] = p;
                      }
                      sycl::group_barrier(group);
-                     const float s = i < n ? scores[i] : -std::numeric_limits<float>::infinity();
-                     const float maximum = sycl::reduce_over_group(group, s, sycl::maximum<float>());
-                     const float a = i < n ? sycl::exp(s - maximum) : 0.f;
-                     const float denom = sycl::reduce_over_group(group, a, sycl::plus<float>());
-                     if (i < n)
-                       scores[i] = a;
+                     float maximum[Heads], denom[Heads], y[Heads]{};
+#pragma unroll
+                     for (int h = 0; h < Heads; ++h) {
+                       const float s = i < n ? scores[h * kSegment + i] : -std::numeric_limits<float>::infinity();
+                       maximum[h] = sycl::reduce_over_group(group, s, sycl::maximum<float>());
+                       const float a = i < n ? sycl::exp(s - maximum[h]) : 0.f;
+                       denom[h] = sycl::reduce_over_group(group, a, sycl::plus<float>());
+                       if (i < n)
+                         scores[h * kSegment + i] = a;
+                     }
                      sycl::group_barrier(group);
-                     float y = 0;
-                     for (int r = 0; r < n; ++r)
-                       y += scores[r] * cache.value(positions[r], i);
-                     if (segments == 1) {
-                       result[head * kDim + i] = y / denom;
-                     } else {
-                       float *partial = partials + g * kPartial;
-                       partial[i] = y;
-                       if (i == 0) {
-                         partial[kDim] = maximum;
-                         partial[kDim + 1] = denom;
+                     for (int r = 0; r < n; ++r) {
+                       const float value = cache.value(positions[r], i);
+#pragma unroll
+                       for (int h = 0; h < Heads; ++h)
+                         y[h] += scores[h * kSegment + r] * value;
+                     }
+#pragma unroll
+                     for (int h = 0; h < Heads; ++h) {
+                       if (segments == 1) {
+                         result[(head + h) * kDim + i] = y[h] / denom[h];
+                       } else {
+                         const int slot = (head + h) * segments + g % segments;
+                         float *partial = partials + slot * kPartial;
+                         partial[i] = y[h];
+                         if (i == 0) {
+                           partial[kDim] = maximum[h];
+                           partial[kDim + 1] = denom[h];
+                         }
                        }
                      }
                    });
@@ -171,6 +194,14 @@ void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *sele
 }
 
 } // namespace
+
+void PackedKV::attend(sycl::queue &q, const float *query, const int32_t *selected, int pos, int rows,
+                      float *partials, float *result, KernelTimes *events, bool paired) const {
+  if (paired)
+    attend_heads<2>(q, query, *this, selected, pos, rows, partials, result, events);
+  else
+    attend_heads<1>(q, query, *this, selected, pos, rows, partials, result, events);
+}
 
 void PackedKV::allocate(Layer &l) {
   keys = l.alloc<int8_t>(l.ctx * kDim);
@@ -219,9 +250,11 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
   if (l.ctx < 1 || l.ctx > (1 << 20) || !l.q.is_in_order()) {
     throw std::invalid_argument("invalid NemoChonk attention context or queue");
   }
-  if (v4)
+  if (v4) {
     packed_.allocate(l);
-  else {
+    const auto *flag = std::getenv("XEN_NEMO_ATTN_PAIR");
+    paired_ = flag && std::string_view(flag) == "1";
+  } else {
     half_.keys = l.alloc<sycl::half>(l.ctx * kDim);
     half_.values = l.alloc<sycl::half>(l.ctx * kDim);
   }
@@ -291,14 +324,13 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
       l.record(scores, "index_scores");
       l.record(select_tokens(l.q, ranks_, selected_, start, n, l.ctx), "index_select");
     }
-    auto run = [&](auto cache) {
-      attend(l.q, query_ + r * kHeads * kDim, cache, sparse ? selected_ : nullptr, start, n, partials_,
-             result_ + r * kHeads * kDim, l.events);
-    };
+    auto *queries = query_ + r * kHeads * kDim;
+    auto *result = result_ + r * kHeads * kDim;
+    auto *selection = sparse ? selected_ : nullptr;
     if (packed_.keys)
-      run(packed_);
+      packed_.attend(l.q, queries, selection, start, n, partials_, result, l.events, paired_);
     else
-      run(half_);
+      attend_heads<1>(l.q, queries, half_, selection, start, n, partials_, result, l.events);
     r += n;
   }
   l.mv("attn_output.weight", result_, out, rows);

@@ -34,20 +34,26 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     const int half = t.n / 2;
     if (t.n > 12288 || t.k > 12288 || other.n != half || other.k != t.k)
       throw std::logic_error("invalid TP2 plane");
+    const int split = kernels::dense_auto_ksplit(t.n, t.k);
+    const bool here = local_prompt();
+    if (here && !t.upper)
+      throw std::logic_error("missing local prompt plane");
+    if (here && rows > kernels::kMaxShape && !(dense_a8 && t.row_scale) && split <= 16 &&
+        reinterpret_cast<uintptr_t>(a) % 64 == 0) {
+      const auto kind = t.row_scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16;
+      const kernels::DenseWeights lo{t.data, t.row_scale, kind, half, t.k};
+      const kernels::DenseWeights hi{t.upper, t.upper_scale, kind, half, t.k};
+      record(kernels::dense_prompt_pair(q, rows, a, lo, hi, y, split), key.c_str());
+      return;
+    }
     if (!local_plane) {
       local_plane = work<float>(Slot::plane, capacity * 12288);
       remote_plane = peer->work<float>(Slot::plane, remote_rows() * 6144);
       peer->converted = peer->work<bf>(Slot::converted, remote_rows() * 12288);
     }
-    // Match the unsplit reduction order. Dedicated peer queues avoid
-    // cycles when the two prompt pipeline stages are active concurrently.
-    const int split = kernels::dense_auto_ksplit(t.n, t.k);
     auto *left = local_plane;
     auto *right = remote_plane;
     auto *joined = left + rows * half;
-    const bool here = local_prompt();
-    if (here && !t.upper)
-      throw std::logic_error("missing local prompt plane");
     if (!here) {
       if (rows > remote_rows())
         throw std::logic_error("TP2 decode width");

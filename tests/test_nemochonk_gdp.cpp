@@ -2,6 +2,7 @@
 #include "../src/arch/nemochonk/gdp.hpp"
 #include "../src/arch/nemochonk/layer.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -121,6 +122,27 @@ static void check_dense(sycl::queue &q) {
     if (!std::equal(got.begin(), got.begin() + m * n, expected.begin()) ||
         (m < rows && !std::isnan(got[m * n])))
       throw std::runtime_error("wide dense grid or tail mismatch");
+  }
+  // Repack each N half independently. Include a partial final tile and
+  // check every output column against the original unsplit projection.
+  {
+    using namespace xenithium::kernels;
+    std::vector<int8_t> halves(n * k);
+    const int plane = n * k / 2;
+    for (int h = 0; h < 2; ++h)
+      pack_dense_i8(w.data() + h * plane, n / 2, k, halves.data() + h * plane);
+    auto *half = l.alloc<int8_t>(n * k);
+    q.memcpy(half, halves.data(), halves.size());
+    DenseWeights lo{half, scale, DenseKind::i8, n / 2, k};
+    DenseWeights hi{half + plane, scale + n / 2, DenseKind::i8, n / 2, k};
+    for (int m : {129, 1023, 1024}) {
+      q.memset(out, 0xff, rows * n * sizeof(float));
+      dense_prompt_pair(q, m, a, lo, hi, out, dense_auto_ksplit(n, k));
+      q.memcpy(got.data(), out, rows * n * sizeof(float)).wait_and_throw();
+      if (!std::equal(got.begin(), got.begin() + m * n, expected.begin()) ||
+          (m < rows && !std::isnan(got[m * n])))
+        throw std::runtime_error("paired dense projection mismatch");
+    }
   }
   for (int m : {4, 37, 128}) {
     l.prefill = true;

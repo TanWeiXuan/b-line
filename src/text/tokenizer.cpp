@@ -1192,7 +1192,7 @@ int32_t Tokenizer::token_id(std::string_view token) const {
   const Impl &m = *impl_;
   for (const Impl::Added &a : m.added)
     if (a.text == token) return a.id;
-  if (m.sp || m.tekken_v15 || m.o200k) {
+  if (m.sp || m.tekken_v15) {
     auto it = m.by_bytes.find(std::string(token));
     return it == m.by_bytes.end() ? -1 : it->second;
   }

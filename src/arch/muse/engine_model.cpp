@@ -1,0 +1,371 @@
+// Xenithium · muse arch: the engine's B70 runtime for Muse-Glimmer-1.5-30B (text only, one card).
+// Changed in 2026 by nxtlvltech: new file for the GPU/engine path (not upstream; see NOTICE, CHANGES.md).
+//
+// Per layer: CenteredRMSNorm (1 + w) on the bf16 residual -> q, k, v, gate W4 GEMMs (engine XMX w4a16_gemm_rows /
+// w4a16_gemm_pf, ct_zp g32 zero points) -> per-head scaleless RMSNorm on Q (x 3.87) and K, RoPE on the local layers
+// only -> gated GQA (window 2048 ring / full NoPE, bf16 KV) -> o GEMM -> x += CenteredRMSNorm(o, eps 1e-8) ->
+// pre-FFN norm -> [gate | up] GEMM -> SwiGLU -> down GEMM -> x += CenteredRMSNorm(ffn, eps 1e-8). Final plain RMSNorm,
+// lm_head W4 GEMM on the last row, 20 tanh(x * 0.196116135 / 20).
+#include "xenithium/arch/muse/engine_model.hpp"
+
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "engine_kernels.hpp"
+#include "xenithium/arch/muse/arch.hpp"
+#include "xenithium/kernels/attention/gqa.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/load/dense_store.hpp"
+#include "xenithium/model/arch.hpp"
+#include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/config.hpp"
+#include "xenithium/rt/fabric.hpp"
+#include "xenithium/util/kv_capacity_error.hpp"
+
+namespace xenithium::arch::muse {
+
+namespace {
+using gpu::bf16;
+using gpu::W4E;
+
+[[noreturn]] void fail(const std::string &what) { throw std::runtime_error("muse engine: " + what); }
+
+void check_context(int64_t pos, int rows, int64_t cap) {
+  if (pos + rows > cap) throw util::KvCapacityError(pos, rows, cap);
+}
+}  // namespace
+
+struct EngineModel::Impl {
+  Fabric &fab;
+  Config cfg;
+  EngineOptions opts;
+  EngineStats stats;
+  int64_t max_ctx = 8192;
+  int rows_max = 256;
+  int card = 0;
+
+  model::Checkpoint ck;
+  std::unique_ptr<load::DenseStore> dense;
+  W4E embed, head;
+  struct LayerW {
+    W4E q, k, v, gate, o, mlp_gu, mlp_down;
+    const bf16 *in_norm = nullptr, *post_attn = nullptr, *pre_ffn = nullptr, *post_ffn = nullptr;
+  };
+  std::vector<LayerW> layers;
+  const bf16 *final_norm = nullptr;
+  float *inv_freq = nullptr;
+
+  std::vector<bf16 *> kv_k, kv_v;
+  std::vector<int> ring_pages_, kv_pages_;
+  int32_t *page_table = nullptr, *pos_word_d = nullptr;
+  int max_pages = 0;
+
+  bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr;
+  float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *o_f = nullptr, *gu_f = nullptr, *logits_d = nullptr;
+  int32_t *ids_d = nullptr;
+  std::vector<float> row_host;
+  int64_t pos = 0;
+  int32_t last_pick = -1;
+
+  Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)) {
+    cfg = Config::load(dir);
+    stats.layers = cfg.layers;
+    stats.local_layers = cfg.n_local;
+    stats.global_layers = cfg.n_global;
+    {
+      const int64_t H = cfg.hidden, I = cfg.intermediate, QD = int64_t{cfg.heads} * cfg.head_dim, KD = int64_t{cfg.kv_heads} * cfg.head_dim;
+      stats.parameters = 2 * int64_t{cfg.vocab} * H + int64_t{cfg.layers} * (3 * QD * H + 2 * KD * H + 3 * I * H) + 4 * int64_t{cfg.layers} * H + H;
+    }
+    stats.rows_max = 1;
+    max_ctx = std::max<int64_t>(2, opts.context);
+    rows_max = std::max(1, std::min(512, opts.prefill_chunk));
+    stats.rows_max = rows_max;
+    if (cfg.head_dim != 128) fail("the attention kernels are built for head_dim 128 (config has " + std::to_string(cfg.head_dim) + ")");
+    if (cfg.heads % cfg.kv_heads) fail("num_attention_heads not a multiple of num_key_value_heads");
+    const auto t0 = std::chrono::steady_clock::now();
+    load();
+    stats.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    kv_alloc();
+    scratch_alloc();
+    stats.kv_bytes = 0;
+    for (size_t l = 0; l < kv_pages_.size(); ++l) stats.kv_bytes += static_cast<int64_t>(kv_pages_[l]) * 64 * cfg.kv_heads * cfg.head_dim * 2 * 2;
+  }
+
+  template <class T>
+  T *alloc(size_t n) {
+    return static_cast<T *>(fab.alloc(static_cast<size_t>(card), std::max<size_t>(n * sizeof(T), 4096)));
+  }
+  W4E w4_of(const char *key) const {
+    const auto &dt = dense->at(card, key);
+    const load::W4Weights w = dt.w4();
+    W4E e;
+    e.w = w.w;
+    e.scales = w.scales;
+    e.zeros = w.zeros;
+    e.n = w.n;
+    e.k = w.k;
+    return e;
+  }
+  const bf16 *raw_of(const char *key) const { return reinterpret_cast<const bf16 *>(dense->at(card, key).ptr); }
+
+  void load() {
+    const auto mc = model::ModelConfig::load(ck.dir());
+    const auto arch = model::open_arch(mc);
+    if (arch->id() != "muse") fail("the checkpoint is arch " + std::string(arch->id()) + ", not muse");
+    dense = std::make_unique<load::DenseStore>(fab);
+    auto plan = arch->dense_plan(ck, model::DeployParams{});
+    dense->load(ck, plan, opts.threads);
+    embed = w4_of("embed");
+    head = w4_of("lm_head");
+    final_norm = raw_of("final_norm");
+    layers.resize(static_cast<size_t>(cfg.layers));
+    for (int l = 0; l < cfg.layers; ++l) {
+      const std::string P = "l" + std::to_string(l) + ".";
+      LayerW &w = layers[static_cast<size_t>(l)];
+      w.q = w4_of((P + "q").c_str());
+      w.k = w4_of((P + "k").c_str());
+      w.v = w4_of((P + "v").c_str());
+      w.gate = w4_of((P + "gate").c_str());
+      w.o = w4_of((P + "o").c_str());
+      w.mlp_gu = w4_of((P + "mlp_gu").c_str());
+      w.mlp_down = w4_of((P + "mlp_down").c_str());
+      w.in_norm = raw_of((P + "in").c_str());
+      w.post_attn = raw_of((P + "post_attn").c_str());
+      w.pre_ffn = raw_of((P + "pre_ffn").c_str());
+      w.post_ffn = raw_of((P + "post_ffn").c_str());
+    }
+    std::vector<float> inv(static_cast<size_t>(cfg.head_dim / 2));
+    for (int j = 0; j < cfg.head_dim / 2; ++j)
+      inv[static_cast<size_t>(j)] = 1.0f / std::pow(cfg.rope_theta, static_cast<float>(2 * j) / static_cast<float>(cfg.head_dim));
+    inv_freq = alloc<float>(inv.size());
+    fab.compute(static_cast<size_t>(card)).memcpy(inv_freq, inv.data(), inv.size() * sizeof(float));
+    fab.compute(static_cast<size_t>(card)).wait();
+  }
+
+  // KV in the engine GQA page layout ([pages][kv_heads][64][head_dim] bf16): global layers hold every page of the
+  // context, sliding layers a ring of ring_pages = (window + rows - 2)/64 + 2 pages.
+  void kv_alloc() {
+    const int64_t win = cfg.sliding_window;
+    ring_pages_.assign(static_cast<size_t>(cfg.layers), 0);
+    kv_pages_.assign(static_cast<size_t>(cfg.layers), 0);
+    kv_k.resize(static_cast<size_t>(cfg.layers));
+    kv_v.resize(static_cast<size_t>(cfg.layers));
+    const int64_t glob_pages = (max_ctx + 63) / 64 + 1;
+    max_pages = static_cast<int>(glob_pages);
+    for (int l = 0; l < cfg.layers; ++l) {
+      const bool local = cfg.local[static_cast<size_t>(l)] != 0;
+      int rp = 0, pages;
+      if (local) {
+        rp = static_cast<int>((win + rows_max - 2) / 64 + 2);
+        pages = rp;
+      } else {
+        pages = static_cast<int>(glob_pages);
+      }
+      ring_pages_[static_cast<size_t>(l)] = rp;
+      kv_pages_[static_cast<size_t>(l)] = pages;
+      if (pages > max_pages) max_pages = pages;
+      const size_t n = static_cast<size_t>(pages) * 64 * cfg.kv_heads * cfg.head_dim;
+      kv_k[static_cast<size_t>(l)] = alloc<bf16>(n);
+      kv_v[static_cast<size_t>(l)] = alloc<bf16>(n);
+    }
+    page_table = alloc<int32_t>(static_cast<size_t>(max_pages));
+    std::vector<int32_t> pt(static_cast<size_t>(max_pages));
+    for (int i = 0; i < max_pages; ++i) pt[static_cast<size_t>(i)] = i;
+    fab.compute(static_cast<size_t>(card)).memcpy(page_table, pt.data(), pt.size() * sizeof(int32_t));
+    fab.compute(static_cast<size_t>(card)).wait();
+  }
+  void scratch_alloc() {
+    const int D = cfg.hidden, QD = cfg.heads * cfg.head_dim, KVD = cfg.kv_heads * cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
+    const size_t R = static_cast<size_t>(rows_max);
+    res = alloc<bf16>(R * D);
+    xn = alloc<bf16>(R * D);
+    q_b = alloc<bf16>(R * QD);
+    attn_b = alloc<bf16>(R * QD);
+    ffn_b = alloc<bf16>(R * I);
+    q_f = alloc<float>(R * QD);
+    k_f = alloc<float>(R * KVD);
+    v_f = alloc<float>(R * KVD);
+    gate_f = alloc<float>(R * QD);
+    o_f = alloc<float>(R * D);
+    gu_f = alloc<float>(R * 2 * I);
+    logits_d = alloc<float>(static_cast<size_t>(V));
+    ids_d = alloc<int32_t>(R);
+    pos_word_d = alloc<int32_t>(1);
+    row_host.assign(static_cast<size_t>(V), 0.0f);
+  }
+
+  bool debug = std::getenv("XEN_MUSE_DEBUG") != nullptr;
+  void tap(const char *name, const void *p, size_t n, bool is_bf16) {
+    if (!debug) return;
+    sycl::queue &q = fab.compute(static_cast<size_t>(card));
+    std::vector<float> h(n);
+    if (is_bf16) {
+      std::vector<uint16_t> b(n);
+      q.memcpy(b.data(), p, n * 2).wait();
+      for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+        float f;
+        __builtin_memcpy(&f, &u, 4);
+        h[i] = f;
+      }
+    } else {
+      q.memcpy(h.data(), p, n * 4).wait();
+    }
+    float mn = 1e30f, mx = -1e30f;
+    size_t nan = 0;
+    for (float v : h) {
+      if (std::isnan(v)) ++nan;
+      else { mn = v < mn ? v : mn; mx = v > mx ? v : mx; }
+    }
+    std::printf("  [tap] %-10s n=%zu min=%.5g max=%.5g nan=%zu first=%.5g %.5g %.5g\n", name, n, mn, mx, nan, h[0], h.size() > 1 ? h[1] : 0.f,
+                h.size() > 2 ? h[2] : 0.f);
+    std::fflush(stdout);
+  }
+
+  void gemm(const W4E &w, const bf16 *a, float *c, int rows) {
+    sycl::queue &q = fab.compute(static_cast<size_t>(card));
+    if (rows <= 32)
+      kernels::w4a16_gemm_rows(q, rows, a, w.w, w.scales, c, w.n, w.k, 0);
+    else
+      kernels::w4a16_gemm_pf(q, rows, a, w.k, w.w, w.scales, c, w.n, w.n, w.k);
+  }
+
+  // rows tokens at positions pos .. pos + rows - 1; fills row_host with the logits row of the last token.
+  void run(const int32_t *tokens, int rows) {
+    sycl::queue &q = fab.compute(static_cast<size_t>(card));
+    const int D = cfg.hidden, H = cfg.heads, KVH = cfg.kv_heads, HD = cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
+    const int QD = H * HD;
+    q.memcpy(ids_d, tokens, static_cast<size_t>(rows) * sizeof(int32_t)).wait();
+    const int32_t pos32 = static_cast<int32_t>(pos);
+    q.memcpy(pos_word_d, &pos32, sizeof(int32_t)).wait();
+    gpu::embed_norm(q, embed, ids_d, rows, cfg.rms_eps, res);
+    if (pos == 0) tap("embed", res, static_cast<size_t>(rows) * D, true);
+    for (int l = 0; l < cfg.layers; ++l) {
+      LayerW &w = layers[static_cast<size_t>(l)];
+      const bool local = cfg.local[static_cast<size_t>(l)] != 0;
+      const int ring = ring_pages_[static_cast<size_t>(l)];
+      gpu::rmsnorm_rows(q, res, w.in_norm, D, cfg.rms_eps, rows, xn, true);
+      gemm(w.q, xn, q_f, rows);
+      gemm(w.k, xn, k_f, rows);
+      gemm(w.v, xn, v_f, rows);
+      gemm(w.gate, xn, gate_f, rows);
+      if (pos == 0 && l == 0) {
+        tap("xn", xn, static_cast<size_t>(rows) * D, true);
+        tap("q_f", q_f, static_cast<size_t>(rows) * QD, false);
+        tap("gate_f", gate_f, static_cast<size_t>(rows) * QD, false);
+      }
+      gpu::qk_prep(q, q_f, k_f, v_f, q_b, kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)], rows, pos, inv_freq, H, KVH, HD, cfg.qk_scale,
+                   cfg.rms_eps, local, ring);
+      {
+        // The engine's XMX gated-GQA core (gqa_fa.cpp's 256-GRF fa body) at Muse's shape: 16 q heads per kv head,
+        // head_dim 128, bf16 KV; windowed (ring) on the sliding layers, full NoPE on the global ones. The gate is the
+        // separate gate_proj matrix, applied after with the merge's rounding.
+        kernels::GqaShape as;
+        as.hidden = D;
+        as.q_heads = H;
+        as.kv_heads = KVH;
+        as.cards = 1;
+        as.card = 0;
+        as.eps = cfg.rms_eps;
+        as.kv = kernels::QsaKv::bf16;
+        as.head_dim = HD;
+        as.gate = false;
+        as.qk_norm = true;
+        as.norm_plus1 = false;
+        as.rot = local ? HD : 0;
+        as.window = local ? static_cast<int>(cfg.sliding_window) : 0;
+        kernels::GqaCache gc;
+        gc.k = reinterpret_cast<uint8_t *>(kv_k[static_cast<size_t>(l)]);
+        gc.v = reinterpret_cast<uint8_t *>(kv_v[static_cast<size_t>(l)]);
+        gc.pages = page_table;
+        gc.max_tokens = static_cast<int>(max_ctx);
+        gc.slot_pages = 0;
+        gc.ring_pages = ring;
+        kernels::gqa_attn_fa_muse(q, as, rows, gc, pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(q_b),
+                                  reinterpret_cast<kernels::gqa_bf16 *>(attn_b), local);
+      }
+      if (pos == 0 && l == 0) {
+        tap("q_b", q_b, static_cast<size_t>(rows) * QD, true);
+        tap("attn_b", attn_b, static_cast<size_t>(rows) * QD, true);
+      }
+      gpu::gate_apply(q, attn_b, gate_f, rows * QD);
+      if (pos == 0 && l == 0) tap("gated", attn_b, static_cast<size_t>(rows) * QD, true);
+      gemm(w.o, attn_b, o_f, rows);
+      if (pos == 0 && l == 0) tap("o_f", o_f, static_cast<size_t>(rows) * D, false);
+      gpu::post_norm_add(q, o_f, res, w.post_attn, D, cfg.post_norm_eps, rows);
+      if (pos == 0 && l == 0) tap("res_post", res, static_cast<size_t>(rows) * D, true);
+      gpu::rmsnorm_rows(q, res, w.pre_ffn, D, cfg.rms_eps, rows, xn, true);
+      gemm(w.mlp_gu, xn, gu_f, rows);
+      gpu::swiglu(q, gu_f, I, rows, ffn_b);
+      gemm(w.mlp_down, ffn_b, o_f, rows);
+      gpu::post_norm_add(q, o_f, res, w.post_ffn, D, cfg.post_norm_eps, rows);
+    }
+    gpu::rmsnorm_rows(q, res, final_norm, D, cfg.rms_eps, rows, xn, false);
+    if (pos == 0) tap("res_final", res, static_cast<size_t>(rows) * D, true);
+    gemm(head, xn + static_cast<size_t>(rows - 1) * D, logits_d, 1);
+    if (pos == 0) tap("logits", logits_d, static_cast<size_t>(V), false);
+    gpu::softcap(q, logits_d, V, cfg.output_multiplier, cfg.logit_softcap);
+    q.memcpy(row_host.data(), logits_d, static_cast<size_t>(V) * sizeof(float)).wait();
+    last_pick = 0;
+    for (int i = 1; i < V; ++i)
+      if (row_host[static_cast<size_t>(i)] > row_host[static_cast<size_t>(last_pick)]) last_pick = i;
+  }
+};
+
+EngineModel::EngineModel(Fabric &fab, const std::string &model_dir, const EngineOptions &opts) : impl_(std::make_unique<Impl>(fab, model_dir, opts)) {}
+EngineModel::~EngineModel() = default;
+
+const Config &EngineModel::config() const { return impl_->cfg; }
+const EngineStats &EngineModel::stats() const { return impl_->stats; }
+int64_t EngineModel::capacity() const { return impl_->max_ctx; }
+int64_t EngineModel::vocab() const { return impl_->cfg.vocab; }
+int EngineModel::prefill_chunk() const { return impl_->rows_max; }
+int64_t EngineModel::position() const { return impl_->pos; }
+
+void EngineModel::begin(int slot) {
+  if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");
+  impl_->pos = 0;
+  impl_->last_pick = -1;
+}
+
+void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+  (void)next;
+  if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");
+  if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
+  for (int i = 0; i < n; ++i)
+    if (tokens[i] < 0 || tokens[i] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(tokens[i]));
+  check_context(impl_->pos, n, impl_->max_ctx);
+  impl_->run(tokens, n);
+  impl_->pos += n;
+}
+
+int32_t EngineModel::prefill_pick() { return impl_->last_pick; }
+void EngineModel::prefill_logits(std::vector<float> &row) { row = impl_->row_host; }
+
+void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
+  if (slots.size() != 1 || slots[0] != 0) fail("step: one row on slot 0 (this model serves one slot, one row per step)");
+  if (tokens[0] < 0 || tokens[0] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(tokens[0]));
+  check_context(impl_->pos, 1, impl_->max_ctx);
+  impl_->run(tokens, 1);
+  impl_->pos += 1;
+}
+
+void EngineModel::picks(int rows, int32_t *out) {
+  if (rows != 1) fail("picks: one row");
+  out[0] = impl_->last_pick;
+}
+void EngineModel::logits(int rows, std::vector<float> &out) {
+  if (rows != 1) fail("logits: one row");
+  out = impl_->row_host;
+}
+
+}  // namespace xenithium::arch::muse

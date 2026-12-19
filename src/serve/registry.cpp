@@ -4,6 +4,7 @@
 #include <string>
 
 #include "xenithium/arch/ds41/serve.hpp"
+#include "xenithium/arch/muse/serve.hpp"
 #include "xenithium/arch/qwen35/serve.hpp"
 #ifdef XENITHIUM_NEMOCHONK
 #include "xenithium/arch/nemochonk/serve.hpp"
@@ -20,6 +21,7 @@ const std::vector<BackendEntry> &backend_registry() {
       arch::nemochonk::serve_entry(),
 #endif
       arch::qwen35::serve_entry(),  // also the llama and flint archs
+      arch::muse::serve_entry(),
       arch::ds41::serve_entry(),    // c360: deepseek41, a skeleton: --plan and the option checks work, open() lists what is missing
   };
   return entries;

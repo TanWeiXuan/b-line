@@ -164,7 +164,7 @@ public:
            "Contiguous layers 0-19 / 20-39. " +
            placement +
            ".\n"
-           "One sequence, FP16 KV plus index keys, optional native MTP, no vision.";
+           "One sequence, FP16 or INT8-V4 KV plus FP16 index keys, optional native MTP, no vision.";
   }
   TensorRole classify(std::string_view name) const override { return classify_name(name); }
   std::vector<std::string> validate(const model::Checkpoint &ck, std::vector<std::string> *warnings) const override {
@@ -196,7 +196,7 @@ public:
     // Fixed runtime shapes. Only count live device buffers, excluding CPU
     // mappings, allocator overhead and driver state (covered by the reserve).
     constexpr int64_t gdp_state = (3 * 16896 + 24 * 128 * 64) * 4;
-    constexpr int64_t kv_token = (2 * 256 + 128) * 2;
+    const auto kv_token = cache_bytes(p.kv_v4);
     auto scratch = [&](int i) -> int64_t {
       const auto &c = cards_[i];
       return device_scratch(i, p.context, c.attention, c.gpu_moe, c.host_moe, c.dense_ff);
@@ -210,13 +210,14 @@ public:
     b.experts_per_card = card.gpu_moe * 512;
     b.unique_experts = 10;
     b.expert_step_bytes = card.gpu_moe * b.unique_experts * b.expert_bytes;
-    const auto kv_read =
-        card.attention * (std::min<int64_t>(2048, p.context) * 1024 + (p.context > 2048 ? p.context * 256 : 0));
+    const auto kv_read = card.attention * (std::min<int64_t>(2048, p.context) * (kv_token - 256) +
+                                           (p.context > 2048 ? p.context * 256 : 0));
     const auto state = double((20 - card.attention) * gdp_state);
     b.rows = {
         {"Dense weights", double(card.dense), double(card.dense), "BF16 matrices, FP32 parameters"},
         {"GDP state", state, state, "FP32 convolution history and recurrent state"},
-        {"KV + index keys", b.kv_bytes_per_token * p.context, double(kv_read), "FP16 uncompressed cache"},
+        {"KV + index keys", b.kv_bytes_per_token * p.context, double(kv_read),
+         p.kv_v4 ? "INT8 K / INT4 V, FP16 index" : "FP16 uncompressed cache"},
         {"Scratch", double(scratch(i)), 0, "explicit native device allocations"},
     };
     double step = b.expert_step_bytes;
@@ -228,7 +229,7 @@ public:
     b.hot_experts_fit = int64_t(std::clamp(room / b.expert_bytes, 0., double(b.experts_per_card)));
     b.floor_ms = step / (p.bandwidth_gbs * 1e6);
     b.notes = {"Reports the larger device budget, card " + std::to_string(i) +
-                   ". One sequence, up to 32 prefill rows. Fixed layer ownership and FP16 KV.",
+                   ". One sequence, up to 32 prefill rows. Fixed layer ownership and FP16 index.",
                card.host_moe ? "Host weights include 12.75 GiB MXFP4 plus 1.5 GiB embedding."
                              : "Only the 1.5 GiB embedding is host mapped for target execution.",
                "Single-card traffic estimate only. CPU work, synchronization and cross-card transfer are excluded."};

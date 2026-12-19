@@ -239,7 +239,7 @@ struct Block {
   std::vector<float> h_weights;
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
-        bool device_draft = false)
+        bool device_draft = false, bool v4 = false)
       : l(q, i, ctx) {
     std::string up, down;
     for (const auto &s : tensors) {
@@ -253,7 +253,7 @@ struct Block {
     if (l.tensors.contains("ssm_a.weight"))
       gdp = std::make_unique<Gdp>(l);
     else
-      att = std::make_unique<Attention>(l);
+      att = std::make_unique<Attention>(l, v4);
     x = l.alloc<float>(kRows * dim);
     y = l.alloc<float>(kRows * dim);
     ff = l.tensors.contains("ffn_norm.weight");
@@ -385,7 +385,7 @@ struct Draft {
   BF *emb;
   float *concat, *residual, *recursive, *history;
   std::vector<uint16_t> staging;
-  Draft(Layer &head, const std::string &dir) : staging(kRows * dim) {
+  Draft(Layer &head, const std::string &dir, bool v4) : staging(kRows * dim) {
     std::ifstream f(dir + "/mtp.tsv", std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(f)), {});
     ensure(digest(text.data(), text.size()) == "00b5f01de6e69769ec9372bf00ffacc7a45f29a8e2749c56f397d1b91ed94e87",
@@ -403,7 +403,7 @@ struct Draft {
     ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
                digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
            "MTP digest");
-    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled());
+    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), v4);
     if (block->gpu_mtp) {
       std::vector<uint8_t>().swap(data);
       std::fprintf(stderr, "NemoChonk MTP MXFP4 card 1: %zu device bytes for experts and scratch\n",
@@ -576,13 +576,14 @@ struct Model::Impl {
   const bool serial = enabled("XEN_NEMO_SERIAL");
   std::vector<float> row;
   int best = -1, pending = -1;
-  Impl(const std::string &dir, int context, int snapshots, bool capture)
+  Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4)
       : base(dir + "/base.gguf"), ctx(context), use_graphs(capture), row(vocab_size) {
     ensure(ctx >= 1 && ctx <= 32768, "expected 1..32768 context");
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
     if (enabled("XEN_NEMO_INT8"))
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 activations\n");
+    std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
     int gpu_blocks = 0;
     Index idx = read_index(dir, gpu_blocks);
     auto dev = sycl::device::get_devices(sycl::info::device_type::gpu);
@@ -598,7 +599,7 @@ struct Model::Impl {
       queues.emplace_back(d, sycl::property::queue::in_order{});
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
-      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i]);
+      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4);
       std::fprintf(stderr, "NemoChonk layer %02d card %d %s %s\n", i, i / 20, b->att ? "DSA" : "GDP",
                    b->experts ? "INT4"
                    : b->moe   ? "MXFP4-host"
@@ -792,11 +793,11 @@ struct Model::Impl {
     pending = -1;
   }
 };
-Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth)
-    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs)) {
+Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth, bool v4)
+    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4)) {
   if (!mtp.empty()) {
     ensure(!snapshots && !graphs, "MTP requires eager execution without prefix cache");
-    impl->draft = std::make_unique<Draft>(*impl->head, mtp);
+    impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
   }
   set_depth(depth);
 }

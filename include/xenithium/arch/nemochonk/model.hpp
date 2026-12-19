@@ -10,7 +10,7 @@ class Model final : public core::StepModel {
 
 public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
-        int depth = 0);
+        int depth = 0, bool v4 = false);
   int snap_capacity() const override;
   int snap_save(int slot) override;
   void snap_restore(int slot, int id) override;

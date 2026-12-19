@@ -17,6 +17,12 @@ inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   return (blocks == 10 && (both("B60") || both("B70"))) || (blocks == 14 && both("B70"));
 }
 
+// One MQA row per attention block, including the separate FP16 sparse index.
+// Packed keys use one FP32 scale, values use eight BF16 scales.
+inline constexpr int64_t cache_bytes(bool v4) {
+  return 128 * 2 + (v4 ? 256 + 4 + 128 + 8 * 2 : 2 * 256 * 2);
+}
+
 // USM workspaces, excluding model weights, GDP state and the KV/index cache.
 // Each query has its own rank buffer and segmented attention partials.
 inline constexpr int kPrefillRows = 32;

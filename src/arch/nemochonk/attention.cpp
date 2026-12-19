@@ -2,6 +2,7 @@
 
 #include "../../kernels/attention/topk_wg.hpp"
 
+#include <sycl/ext/intel/math.hpp>
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -92,11 +93,12 @@ void select_tokens(sycl::queue &q, const uint32_t *ranks, int32_t *selected, int
   });
 }
 
-// Unrotated MQA with FP16 cache and FP32 arithmetic. Only selected positions
+// Unrotated MQA with inline KV decoding and FP32 arithmetic. Only selected positions
 // participate in either softmax or the value reduction. Segment maxima keep
 // both the local and cross-segment normalisation numerically stable.
-void attend(sycl::queue &q, const float *query, const sycl::half *keys, const sycl::half *values,
-            const int32_t *selected, int pos, int rows, float *partials, float *result) {
+template <class Cache>
+void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *selected, int pos, int rows,
+            float *partials, float *result) {
   const int segments = selected ? kTop / kSegment : pos / kSegment + 1;
   q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float> scores(kSegment, h);
@@ -116,7 +118,7 @@ void attend(sycl::queue &q, const float *query, const sycl::half *keys, const sy
                        const int p = selected ? selected[row * (kTop + 1) + start + r] : start + r;
                        float dot = 0;
                        for (int j = lane; j < kDim; j += kSG)
-                         dot += query[head * kDim + j] * float(keys[p * kDim + j]);
+                         dot += query[head * kDim + j] * cache.key(p, j);
                        dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
                        if (lane == 0) {
                          scores[r] = dot * (1.f / 16.f);
@@ -133,7 +135,7 @@ void attend(sycl::queue &q, const float *query, const sycl::half *keys, const sy
                      sycl::group_barrier(group);
                      float y = 0;
                      for (int r = 0; r < n; ++r)
-                       y += scores[r] * float(values[positions[r] * kDim + i]);
+                       y += scores[r] * cache.value(positions[r], i);
                      if (segments == 1) {
                        result[head * kDim + i] = y / denom;
                      } else {
@@ -166,12 +168,59 @@ void attend(sycl::queue &q, const float *query, const sycl::half *keys, const sy
 
 } // namespace
 
-Attention::Attention(Layer &l) : owner_(&l) {
+void PackedKV::allocate(Layer &l) {
+  keys = l.alloc<int8_t>(l.ctx * kDim);
+  values = l.alloc<uint8_t>(l.ctx * kDim / 2);
+  ks = l.alloc<float>(l.ctx);
+  vs = l.alloc<bf16>(l.ctx * kDim / 32);
+}
+
+// Match QSA's int8-v4 quantizer. Each subgroup covers one 32-value group,
+// with adjacent dimensions packed by the same lane. Every append replaces
+// both scales and codes, including rewrites after speculative rollback.
+void PackedKV::append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const {
+  const auto out = *this;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float> inv(9, h);
+    h.parallel_for(sycl::nd_range<1>(rows * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      namespace math = sycl::ext::intel::math;
+      const int row = it.get_group_linear_id(), p = pos + row;
+      const int i = it.get_local_linear_id(), j = row * kDim + 2 * i;
+      const float a = key[j], b = key[j + 1], c = value[j], d = value[j + 1];
+      const float ka =
+          sycl::reduce_over_group(it.get_group(), sycl::fmax(sycl::fabs(a), sycl::fabs(b)), sycl::maximum<float>());
+      const float va =
+          sycl::reduce_over_group(it.get_sub_group(), sycl::fmax(sycl::fabs(c), sycl::fabs(d)), sycl::maximum<float>());
+      if (i == 0)
+        inv[8] = ka > 0 ? math::fdiv_rn(127.f, ka) : 0.f;
+      if (i == 64)
+        out.ks[p] = ka > 0 ? math::fdiv_rn(ka, 127.f) : 0.f;
+      if (i % 16 == 0) {
+        const bf16 scale(va > 0 ? math::fdiv_rn(va, 7.f) : 0.f);
+        out.vs[p * 8 + i / 16] = scale;
+        inv[i / 16] = float(scale) > 0 ? math::fdiv_rn(1.f, float(scale)) : 0.f;
+      }
+      sycl::group_barrier(it.get_group());
+      const float ki = inv[8], vi = inv[i / 16];
+      out.keys[p * kDim + 2 * i] = int8_t(sycl::clamp(sycl::rint(a * ki), -127.f, 127.f));
+      out.keys[p * kDim + 2 * i + 1] = int8_t(sycl::clamp(sycl::rint(b * ki), -127.f, 127.f));
+      const int lo = int(sycl::clamp(sycl::rint(c * vi), -7.f, 7.f));
+      const int hi = int(sycl::clamp(sycl::rint(d * vi), -7.f, 7.f));
+      out.values[p * 128 + i] = uint8_t((lo & 15) | ((hi & 15) << 4));
+    });
+  });
+}
+
+Attention::Attention(Layer &l, bool v4) : owner_(&l) {
   if (l.ctx < 1 || l.ctx > (1 << 20) || !l.q.is_in_order()) {
     throw std::invalid_argument("invalid NemoChonk attention context or queue");
   }
-  keys_ = l.alloc<sycl::half>(l.ctx * kDim);
-  values_ = l.alloc<sycl::half>(l.ctx * kDim);
+  if (v4)
+    packed_.allocate(l);
+  else {
+    half_.keys = l.alloc<sycl::half>(l.ctx * kDim);
+    half_.values = l.alloc<sycl::half>(l.ctx * kDim);
+  }
   index_keys_ = l.alloc<sycl::half>(l.ctx * kIndexDim);
   query_ = l.alloc<float>(kRows * kHeads * kDim);
   key_ = l.alloc<float>(kRows * kDim);
@@ -199,14 +248,18 @@ void Attention::append(Layer &l, const float *x, int pos, int rows) {
     throw std::out_of_range("attention position");
   l.mv("attn_k.weight", x, key_, rows);
   l.mv("attn_v.weight", x, value_, rows);
-  auto *keys = keys_ + pos * kDim;
-  auto *values = values_ + pos * kDim;
-  const auto *key = key_;
-  const auto *value = value_;
-  l.q.parallel_for(sycl::range<1>(rows * kDim), [=](sycl::id<1> i) {
-    keys[i] = sycl::half(key[i]);
-    values[i] = sycl::half(value[i]);
-  });
+  if (packed_.keys) {
+    packed_.append(l.q, key_, value_, pos, rows);
+  } else {
+    auto *keys = half_.keys + pos * kDim;
+    auto *values = half_.values + pos * kDim;
+    const auto *key = key_;
+    const auto *value = value_;
+    l.q.parallel_for(sycl::range<1>(rows * kDim), [=](sycl::id<1> i) {
+      keys[i] = sycl::half(key[i]);
+      values[i] = sycl::half(value[i]);
+    });
+  }
   l.mv("indexer.attn_k.weight", x, index_key_, rows);
   layer_norm<kIndexDim>(l.q, index_key_, l.param("indexer.k_norm.weight"), l.param("indexer.k_norm.bias"),
                         index_keys_ + pos * kIndexDim, rows);
@@ -232,8 +285,14 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
                    ranks_, start, n, l.ctx);
       select_tokens(l.q, ranks_, selected_, start, n, l.ctx);
     }
-    attend(l.q, query_ + r * kHeads * kDim, keys_, values_, sparse ? selected_ : nullptr, start, n, partials_,
-           result_ + r * kHeads * kDim);
+    auto run = [&](auto cache) {
+      attend(l.q, query_ + r * kHeads * kDim, cache, sparse ? selected_ : nullptr, start, n, partials_,
+             result_ + r * kHeads * kDim);
+    };
+    if (packed_.keys)
+      run(packed_);
+    else
+      run(half_);
     r += n;
   }
   l.mv("attn_output.weight", result_, out, rows);

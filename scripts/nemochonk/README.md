@@ -309,6 +309,30 @@ For a numerical smoke test use offline job mode 5 with a fresh output directory 
 
 The GPU tests `nemochonk-gdp` and `nemochonk-mtp` cover the chunk solve and slab reuse without weights. `nemochonk-experts` also checks A8 layout agreement using the first prepared expert pair. Set `XEN_NEMO_TEST_MODEL` and `XEN_NEMO_TEST_MTP` for real-model tests.
 
+### Layer-split prompts and TP2 decoding
+
+Enable these options before loading the model. Start the offline runner or use `--plan` with the same settings and `--prefill-chunk 4096 --kv int8-v4 --graphs 0`. Leave `XEN_NEMO_SPLIT_PREFILL` unset for the original placement.
+
+```bash
+export XEN_NEMO_INT8=1 XEN_NEMO_KV=int8-v4 XEN_NEMO_TP_HEAD=1
+export XEN_NEMO_TP_BACKBONE=1 XEN_NEMO_TP_GDP=1 XEN_NEMO_SPLIT_PREFILL=1
+export XEN_NEMO_BATCH=1024 XEN_NEMO_CHUNK=4096 XEN_NEMO_BIN_ROWS=8
+export XEN_NEMO_TP_EXPERTS=0 XEN_NEMO_EP=0 XEN_NEMO_OVERLAP_EP=0
+export XEN_NEMO_FUSE_STREAMS=1 XEN_NEMO_HOST_WORKER=1 XEN_NEMO_VERIFY_DEVICE=1
+```
+
+The owner of each layer keeps the second packed output plane locally as well as on its peer. For the 24-block INT8 target, this costs about 0.90 GiB per card before scratch savings. Prompt processing uses both halves locally, including one-row tails. Wide BF16-activation projections use one grid to write the final output columns directly. Decoding and MTP verification use both GPUs for eligible dense projections and the output head. The peer projection workspace covers up to four decode rows. KV, GDP recurrence and prefix snapshots stay with the original layers. The configuration above keeps INT4 experts on the layer owner in both phases.
+
+For distributed experts during **both** phases use `XEN_NEMO_TP_EXPERTS=1 XEN_NEMO_EP=1 XEN_NEMO_OVERLAP_EP=1`. For strictly layer-owned prefill followed by distributed whole-expert decode, additionally set `XEN_NEMO_SWITCH_EP=1`. This experimental switch pairs layers on opposite cards and exchanges the upper 256 experts in place using 16 MiB of temporary space per card. On the 24-block model each transition moves 9.28 GiB in each direction. The first decode step pays for distribution and the next prefill pays for restoration. Further chunks or decode steps in the same phase do not exchange weights again. Measure entire requests, including the next prompt, before choosing this mode. With `XEN_NEMO_PREFILL_TRACE=1`, `expert_exchange` reports direction, bytes per card and wall milliseconds separately from normal prompt copies.
+
+### Keeping staged experts on the GPU
+
+With `XEN_NEMO_STAGE=1`, `XEN_NEMO_STAGE_KEEP=N` reserves space for up to N expert pairs **per host-backed target layer**. The default is zero. Values from 1 to 512 enable the cache. Check the plan and measured free VRAM before increasing it. Each slot takes 3.1875 MiB plus a small shared list of routes per layer. For the 24-block model, 16 slots per layer add about 102 MiB per GPU. The planner includes this in scratch because the cache only accelerates prefill.
+
+The device cache stores immutable MXFP4 weights across requests. The host keeps slot assignments and routing counts. Routing counts decay by one quarter each batch. Existing entries get a retention bonus to reduce churn. Hits run before any replacements. New entries come from the current device slab without another upload. Decode, MTP and prefix-cache behavior are independent of these slots. Keep staging disabled for CPU-reference comparisons because GPU arithmetic can change predictions.
+
+The prompt profiler reports `hits` and `uploads` as distinct expert pairs per layer and physical batch, `hit_routes` as the number of routed assignments served from the cache, and `fills` as new cache entries. `staged_bytes` counts uploaded matrices and route metadata. Local copies that populate the cache add work without increasing host upload bytes. Compare an identical job file with and without retention and verify the saved logits against uncached staging as well as the CPU reference.
+
 ### Measure prompt processing independently
 
 Use `profile_prefill.py` on Linux with one offline mode-5 job per line and a new output directory. Each job starts a fresh sequence. Use unique names for warmup and measured repeats. The example shows the job format only. Use a representative long prompt for measurements.

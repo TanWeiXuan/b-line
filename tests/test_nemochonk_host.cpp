@@ -6,6 +6,7 @@
 #include "xenithium/util/json.hpp"
 #include <algorithm>
 #include "../src/arch/nemochonk/host.hpp"
+#include "../src/arch/nemochonk/host_worker.hpp"
 #include "../src/arch/nemochonk/prefill.hpp"
 #include "../src/arch/nemochonk/placement.hpp"
 #include <cmath>
@@ -88,6 +89,25 @@ static void check_cpu_routes() {
   check(rejected, "invalid expert accepted");
 }
 
+static void check_worker() {
+  nemochonk::HostWorker worker;
+  std::thread::id first, second;
+  worker.submit([&] { first = std::this_thread::get_id(); }).join();
+  check(first != std::this_thread::get_id(), "expert job ran on submitter");
+  bool caught = false;
+  try {
+    worker.submit([] { throw std::runtime_error("expert failure"); }).join();
+  } catch (const std::runtime_error &) {
+    caught = true;
+  }
+  check(caught, "worker swallowed exception");
+  {
+    // Simulate leaving the stage before the normal join.
+    auto ticket = worker.submit([&] { second = std::this_thread::get_id(); });
+  }
+  check(first == second, "worker not reused or joined");
+}
+
 int main() try {
   using arch::nemochonk::supported_pair;
   constexpr auto b60 = "Intel(R) Arc(TM) Pro B60 Graphics", b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
@@ -113,6 +133,7 @@ int main() try {
             dense_bytes("ffn_up_exps.weight", false, 16, 512, 4096, true) == 0,
         "exclude host embeddings and separately counted experts");
   check_cpu_routes();
+  check_worker();
   const auto &entries = model::arch_registry();
   check(std::count_if(entries.begin(), entries.end(),
                       [](const auto &a) { return a.id == "nemochonk" && a.model_type == "nemochonk"; }) == 1,

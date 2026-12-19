@@ -10,6 +10,7 @@
 #include "gdp.hpp"
 #include "attention.hpp"
 #include "host.hpp"
+#include "host_worker.hpp"
 #include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -426,7 +427,12 @@ struct HotExperts {
     }), "expert_hot_merge");
   }
 };
+struct HostRequest {
+  std::optional<sycl::event> ready;
+  std::optional<HostWorker::Ticket> job;
+};
 struct Block {
+  HostWorker *worker = nullptr;
   std::unique_ptr<Layer> peer;
   Layer l;
   std::unique_ptr<Gdp> gdp;
@@ -541,19 +547,43 @@ struct Block {
     l.record(route(l, logits, ids, weights, rows), "route");
     l.mv("ffn_latent_down.weight", skip, z, rows);
   }
-  sycl::event readback(int rows) {
+  void compute_host(int rows, Phase *profile, sycl::event ready) {
+    const auto wait_start = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
+    ready.wait_and_throw();
+    if (profile)
+      profile->readback += Phase::seconds(wait_start);
+    auto host = [&](const char *name) { return static_cast<const uint8_t *>(l.tensors.at(name).data); };
+    const auto before = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
+    if (hot && hot->cpu_act)
+      hot->activate(l, rows, ids, h_ids.data());
+    host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
+             h_out.data(), rows, hot ? hot->slots.data() : nullptr);
+    if (profile) {
+      profile->host += Phase::seconds(before);
+      for (int j = 0; j < rows * routes; ++j)
+        ++profile->counts[l.id % 20][h_ids[j]];
+    }
+  }
+  void readback(HostRequest &request, int rows, Phase *profile) {
     router(rows);
     l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
     l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
-    return l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
+    request.ready = l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
+    // The optional hot CPU activation path submits more work to l.q and
+    // must remain on the stage thread after hot->start.
+    if (worker && !(hot && hot->cpu_act)) {
+      request.job.emplace(worker->submit([this, rows, profile, ready = *request.ready] {
+        compute_host(rows, profile, ready);
+      }));
+    }
   }
   void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
     // Start the host expert readback before scheduling attention.
-    std::optional<sycl::event> ready;
+    HostRequest request;
     if (moe) {
       read_streams(l, streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", skip, rows);
       if (!experts)
-        ready = readback(rows);
+        readback(request, rows, profile);
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
     if (gdp)
@@ -570,10 +600,10 @@ struct Block {
         return;
       read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, rows);
     }
-    feed(rows, profile, ready);
+    feed(rows, profile, request);
     write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
   }
-  void feed(int rows, Phase *profile, std::optional<sycl::event> ready) {
+  void feed(int rows, Phase *profile, HostRequest &request) {
     if (gpu_mtp) {
       ensure(rows == 1, "MTP experts require one row");
       router(rows);
@@ -593,21 +623,10 @@ struct Block {
     l.mv(moe ? "ffn_down_shexp.weight" : "ffn_down.weight", hidden, y, rows);
     if (moe) {
       if (!experts && !gpu_mtp) {
-        const auto wait_start = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
-        ready->wait_and_throw();
-        if (profile)
-          profile->readback += Phase::seconds(wait_start);
-        auto host = [&](const char *name) { return static_cast<const uint8_t *>(l.tensors.at(name).data); };
-        const auto before = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
-        if (hot && hot->cpu_act)
-          hot->activate(l, rows, ids, h_ids.data());
-        host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
-                 h_out.data(), rows, hot ? hot->slots.data() : nullptr);
-        if (profile) {
-          profile->host += Phase::seconds(before);
-          for (int j = 0; j < rows * routes; ++j)
-            ++profile->counts[l.id % 20][h_ids[j]];
-        }
+        if (request.job)
+          request.job->join();
+        else
+          compute_host(rows, profile, *request.ready);
         if (hot && hot->cpu_act)
           hot->finish(l, rows, h_ids.data(), h_weights.data(), h_out.data(), reduced);
         else if (hot)
@@ -699,13 +718,13 @@ struct Draft {
     auto &l = b.l;
     auto *r = residual, *y = b.y;
     l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
-    std::optional<sycl::event> ready;
+    HostRequest request;
     if (!b.gpu_mtp)
-      ready = b.readback(1);
+      b.readback(request, 1, phase);
     b.att->step(l, b.x, y, pos);
     l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
     l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
-    b.feed(1, phase, ready);
+    b.feed(1, phase, request);
     l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
     l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
   }
@@ -793,6 +812,7 @@ struct Model::Impl {
   int ctx, pos = 0;
   std::vector<sycl::queue> queues;
   std::array<std::unique_ptr<StageScratch>, 4> pools;
+  std::array<std::unique_ptr<HostWorker>, 2> workers;
   std::array<std::unique_ptr<Block>, 40> blocks;
   std::unique_ptr<Layer> head, peer_head;
   static constexpr int half_vocab = vocab_size / 2;
@@ -964,6 +984,12 @@ struct Model::Impl {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
                                   tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get());
+      if (!b->h_in.empty() && enabled("XEN_NEMO_HOST_WORKER")) {
+        auto &worker = workers[i / 20];
+        if (!worker)
+          worker = std::make_unique<HostWorker>();
+        b->worker = worker.get();
+      }
       std::fprintf(stderr, "NemoChonk layer %02d card %d %s %s\n", i, i / 20, b->att ? "DSA" : "GDP",
                    b->experts ? "INT4"
                    : b->moe   ? "MXFP4-host"
@@ -1221,6 +1247,12 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
   if (!mtp.empty()) {
     ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
+    if (!impl->draft->block->gpu_mtp && enabled("XEN_NEMO_HOST_WORKER")) {
+      auto &worker = impl->workers[1];
+      if (!worker)
+        worker = std::make_unique<HostWorker>();
+      impl->draft->block->worker = worker.get();
+    }
     impl->init_shortlist(dir);
   }
   set_depth(depth);

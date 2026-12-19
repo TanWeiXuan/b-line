@@ -86,7 +86,7 @@ static void check(sycl::queue &q, int n) {
 // reference starts with unpacked signed weights and rounds the BF16 inputs
 // independently. Include zero rows and a partial final row tile.
 static void check_dense(sycl::queue &q) {
-  constexpr int rows = 128, k = 3072, n = 64;
+  constexpr int rows = 1024, k = 3072, n = 64;
   StageScratch pool(q, rows);
   Layer l(q, 0, rows, &pool);
   std::vector<int8_t> w(n * k), packed(n * k);
@@ -107,6 +107,21 @@ static void check_dense(sycl::queue &q) {
   q.memcpy(a, input.data(), input.size() * sizeof(Layer::bf));
   q.memcpy(b, packed.data(), packed.size());
   q.memcpy(scale, scales.data(), n * sizeof(float));
+  // Check a full physical grid and tails against the step primitive.
+  // Poison the destination to catch missing stores past the first 64 rows.
+  auto *ref = l.alloc<float>(rows * n);
+  std::vector<float> expected(rows * n);
+  for (int first = 0; first < rows; first += 64)
+    l.gemm(64, a + first * k, b, scale, n, k, ref + first * n);
+  q.memcpy(expected.data(), ref, rows * n * sizeof(float)).wait_and_throw();
+  for (int m : {129, 511, 1023, 1024}) {
+    q.memset(out, 0xff, rows * n * sizeof(float));
+    l.gemm(m, a, b, scale, n, k, out);
+    q.memcpy(got.data(), out, rows * n * sizeof(float)).wait_and_throw();
+    if (!std::equal(got.begin(), got.begin() + m * n, expected.begin()) ||
+        (m < rows && !std::isnan(got[m * n])))
+      throw std::runtime_error("wide dense grid or tail mismatch");
+  }
   for (int m : {4, 37, 128}) {
     l.prefill = true;
     l.gemm(m, a, b, scale, n, k, out);

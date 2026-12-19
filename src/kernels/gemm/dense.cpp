@@ -174,10 +174,10 @@ sycl::event launch(sycl::queue &q, const bf16 *xin, const DenseWeights &dw, floa
 // rows per call (rows >= live read 0 and are not stored). A row's sum is the same chain over the same operands in the
 // same k order as in its 8-row launch, the parts summed in part order: the same bits. The halves / quarters form above
 // loads and widens the tile once per half or quarter.
-template <DenseKind KIND, int KS, int R>
+template <DenseKind KIND, int KS, int R, bool Multi>
 class DenseC;
-template <DenseKind KIND, int KS, int R>
-sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeights &dw, float *yout) {
+template <DenseKind KIND, int KS, int R, bool Multi>
+sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeights &dw, float *yout) {
   static_assert(R == 16 || R == 32 || R == 64, "dense C form: 16, 32 or 64 rows");
   // 64 rows = eight 8-row chains on each widened call (one weight read for the step),
   // A in two 32-row 2D loads (the 2D block's height limit), the k parts reduced per 32-row half (SLM).
@@ -185,11 +185,17 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
   const void *w = dw.w;
   const float *scale = dw.scale;
   constexpr int NCH = R / 8;
+  const int blocks = Multi ? (rows + R - 1) / R : 1;
   return q.submit([&](sycl::handler &h) {
-    h.parallel_for<DenseC<KIND, KS, R>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+    h.parallel_for<DenseC<KIND, KS, R, Multi>>(sycl::nd_range<1>(static_cast<size_t>(tiles) * blocks * KS, KS), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
       if constexpr (KS > 1) esimd::slm_init<KS * (R > 32 ? 32 : R) * kW * sizeof(float)>();
-      const int t = static_cast<int>(it.get_group(0)), part = static_cast<int>(it.get_local_id(0));
-      const auto *x16 = reinterpret_cast<const uint16_t *>(xin);
+      // Adjacent groups can reuse the same weight tile across prompt
+      // blocks. Each block has its own SLM and keeps the decode K order.
+      const int gidx = static_cast<int>(it.get_group(0));
+      const int t = gidx / blocks, part = static_cast<int>(it.get_local_id(0));
+      const int first = (gidx % blocks) * R;
+      const int live = rows - first < R ? rows - first : R;
+      const auto *x16 = reinterpret_cast<const uint16_t *>(xin + size_t(first) * k);
       const int g0 = part * groups / KS, g1 = (part + 1) * groups / KS;
       esimd::simd<float, 8 * kW> c0(0.f), c1(0.f), c2(0.f), c3(0.f), c4(0.f), c5(0.f), c6(0.f), c7(0.f);
       constexpr int kLR = R > 32 ? 32 : R;  // rows of one 2D A load
@@ -233,7 +239,7 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
       }
       auto store = [&](int r, esimd::simd<float, kW> v) SYCL_ESIMD_FUNCTION {
         if constexpr (KIND == DenseKind::i8) v *= esimd::block_load<float, kW>(scale + t * kW);
-        v.copy_to(yout + static_cast<size_t>(r) * n + t * kW);
+        v.copy_to(yout + static_cast<size_t>(first + r) * n + t * kW);
       };
       // rows [r0, r0 + HR) from four (or two) chains: stored, or the k parts summed in part order
       constexpr int HR = R > 32 ? 32 : R, kHAcc = HR * kW;
@@ -267,13 +273,13 @@ sycl::event launch_c(sycl::queue &q, int live, const bf16 *xin, const DenseWeigh
     });
   });
 }
-template <DenseKind KIND, int R>
+template <DenseKind KIND, int R, bool Multi = false>
 sycl::event dispatch_c(sycl::queue &q, int live, const bf16 *x, const DenseWeights &w, float *y, int ks) {
-  if (ks >= 16) return launch_c<KIND, 16, R>(q, live, x, w, y);
-  if (ks >= 8) return launch_c<KIND, 8, R>(q, live, x, w, y);
-  if (ks >= 4) return launch_c<KIND, 4, R>(q, live, x, w, y);
-  if (ks >= 2) return launch_c<KIND, 2, R>(q, live, x, w, y);
-  return launch_c<KIND, 1, R>(q, live, x, w, y);
+  if (ks >= 16) return launch_c<KIND, 16, R, Multi>(q, live, x, w, y);
+  if (ks >= 8) return launch_c<KIND, 8, R, Multi>(q, live, x, w, y);
+  if (ks >= 4) return launch_c<KIND, 4, R, Multi>(q, live, x, w, y);
+  if (ks >= 2) return launch_c<KIND, 2, R, Multi>(q, live, x, w, y);
+  return launch_c<KIND, 1, R, Multi>(q, live, x, w, y);
 }
 // the 2D A loads want a 64-byte aligned base (the row pitch, 2 k bytes, is a multiple of 32)
 bool a2d_ok(const bf16 *x) { return reinterpret_cast<uintptr_t>(x) % 64 == 0; }
@@ -395,6 +401,24 @@ int dense_auto_ksplit(int n, int k) {
 }
 
 sycl::event dense_gemm_m4(sycl::queue &q, const bf16 *x, const DenseWeights &w, float *y, int ksplit) { return run<kDenseRows>(q, x, w, y, ksplit); }
+
+sycl::event dense_prompt_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
+  if (rows < 1 || rows > 1024 || !w.valid()) throw std::invalid_argument("invalid dense prompt shape");
+  int ks = ksplit <= 0 ? dense_auto_ksplit(w.n, w.k) : ksplit;
+  ks = std::clamp(ks, 1, std::max(1, w.k / kGroup));
+  if (rows > kMaxShape && w.kind != DenseKind::i2 && a2d_ok(x) && ks <= 16) {
+    return w.kind == DenseKind::i8 ? dispatch_c<DenseKind::i8, 64, true>(q, rows, x, w, y, ks)
+                                    : dispatch_c<DenseKind::bf16, 64, true>(q, rows, x, w, y, ks);
+  }
+  // The 32-way K split and unaligned inputs still need the step kernel.
+  while (rows > kMaxShape) {
+    dense_gemm(q, kMaxShape, x, w, y, ksplit);
+    rows -= kMaxShape;
+    x += kMaxShape * w.k;
+    y += kMaxShape * w.n;
+  }
+  return dense_gemm(q, rows, x, w, y, ksplit);
+}
 
 sycl::event dense_gemm(sycl::queue &q, int rows, const bf16 *x, const DenseWeights &w, float *y, int ksplit) {
   if (rows < 1 || rows > kMaxShape) throw std::invalid_argument("dense_gemm: rows 1.." + std::to_string(kMaxShape) + ", got " + std::to_string(rows));

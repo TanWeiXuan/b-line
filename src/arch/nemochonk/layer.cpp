@@ -14,7 +14,8 @@ bf *Layer::cast_input(const float *x, int rows, int k) {
 sycl::event Layer::gemm(int rows, const bf *a, const void *w, const float *scale, int n, int k, float *out, int split) {
   const kernels::DenseWeights weights{w, scale, scale ? kernels::DenseKind::i8 : kernels::DenseKind::bf16, n, k};
   if (!prefill || !dense_a8 || rows <= 4 || !scale || k % 32)
-    return kernels::dense_gemm(q, rows, a, weights, out, split);
+    return rows > kernels::kMaxShape ? kernels::dense_prompt_gemm(q, rows, a, weights, out, split)
+                                     : kernels::dense_gemm(q, rows, a, weights, out, split);
   if (k > 12288 || rows > capacity)
     throw std::logic_error("NemoChonk dense A8 capacity");
   if (!quantized) {

@@ -13,6 +13,8 @@
 #include "attention.hpp"
 #include "host.hpp"
 #include "host_worker.hpp"
+#include "batch_overlap.hpp"
+#include <functional>
 #include "host_replay.hpp"
 #include "staging.hpp"
 #include <openssl/evp.h>
@@ -646,7 +648,8 @@ struct Block {
       }));
     }
   }
-  void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
+  void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false,
+               const std::function<void()> &independent = {}) {
     // Start the host expert readback before scheduling attention.
     HostRequest request;
     std::optional<sycl::event> expert_done;
@@ -667,6 +670,10 @@ struct Block {
       } else if (!experts) {
         request.pos = pos;
         readback(request, rows, profile);
+        // For a pure host layer the in-order downloads are the last users
+        // of router scratch. The worker reads private host buffers only.
+        if (independent)
+          independent();
       }
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
@@ -1081,7 +1088,8 @@ struct Model::Impl {
   sycl::ext::oneapi::bfloat16 *emb;
   using Streams = std::array<float, dim * 3>;
   const int outer;
-  float *alternate = nullptr;
+  float *alternate = nullptr, *consumer_slot = nullptr;
+  BatchOverlap overlap_plan[2]{};
   const int batch = configured_prefill_rows();
   const int row_capacity = std::max(kRows, batch);
   std::vector<Streams> transfer = std::vector<Streams>(row_capacity);
@@ -1101,6 +1109,13 @@ struct Model::Impl {
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");
+    const bool overlap = enabled("XEN_NEMO_OVERLAP_BATCHES");
+    if (overlap)
+      ensure(batch < outer && outer >= 1024 && !serial && !detailed && !capture &&
+                 enabled("XEN_NEMO_SPLIT_PREFILL") && enabled("XEN_NEMO_HOST_WORKER") &&
+                 !enabled("XEN_NEMO_TP_EXPERTS") && !enabled("XEN_NEMO_STAGE"),
+             "XEN_NEMO_OVERLAP_BATCHES requires pipelined split prefill with layer-owned experts, "
+             "host workers and no staging, graphs or event profiling");
     const bool int8 = enabled("XEN_NEMO_INT8");
     std::fprintf(stderr, "NemoChonk prefill window=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
                  outer, int8 && enabled("XEN_NEMO_DENSE_A8"), enabled("XEN_NEMO_EXPERT_A8"),
@@ -1158,6 +1173,23 @@ struct Model::Impl {
       std::fprintf(stderr, "NemoChonk asynchronous whole experts per stage\n");
     }
     const auto hot = hot_map(idx);
+    if (overlap) {
+      for (int card = 0; card < 2; ++card) {
+        const int start = card * 20;
+        std::vector<int> host;
+        for (int j = start; j < start + 20; ++j) {
+          ensure(hot[j].empty(), "XEN_NEMO_OVERLAP_BATCHES cannot share hot expert scratch");
+          for (const auto &s : idx[j])
+            if (s.key == "ffn_up_exps.weight" && s.sha == "-")
+              host.push_back(j);
+        }
+        ensure(host.size() == 2 && host[1] + 2 < start + 20,
+               "XEN_NEMO_OVERLAP_BATCHES requires two host expert layers followed by a GPU suffix on each card");
+        overlap_plan[card] = {start, host[0], host[1], start + 20};
+        std::fprintf(stderr, "NemoChonk overlapping prefill card=%d host=%d,%d gpu_suffix=%d..%d\n",
+                     card, host[0], host[1], host[1] + 1, start + 19);
+      }
+    }
     const int keep = configured_stage_keep();
     if (enabled("XEN_NEMO_STAGE")) {
       ensure(!std::any_of(hot.begin(), hot.end(), [](const auto &v) { return !v.empty(); }),
@@ -1228,6 +1260,8 @@ struct Model::Impl {
     if (outer >= 1024 && batch < outer && !serial && !detailed)
       alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
+    if (overlap)
+      consumer_slot = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
     gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
     emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(row_capacity * dim);
@@ -1247,21 +1281,24 @@ struct Model::Impl {
     for (auto &b : blocks)
       b->reset();
   }
-  sycl::event first_card(const int32_t *tokens, int position, Streams *out, int rows, int offset = 0) {
-    auto *phase = profile ? &phases[0][decoding] : nullptr;
-    const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+  void embed_batch(const int32_t *tokens, int rows, int offset, float *first) {
     const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
     for (int i = 0; i < rows; ++i) {
       ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
       std::memcpy(embedding_rows.data() + (offset + i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
     }
     auto *e = emb;
-    auto *first = stream[0];
     queues[0].memcpy(e, embedding_rows.data() + offset * dim, rows * dim * 2);
     queues[0].parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) {
       int i = j[0];
       first[i * 3] = first[i * 3 + 1] = first[i * 3 + 2] = float(e[i]);
     });
+  }
+  sycl::event first_card(const int32_t *tokens, int position, Streams *out, int rows, int offset = 0) {
+    auto *phase = profile ? &phases[0][decoding] : nullptr;
+    const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+    auto *first = stream[0];
+    embed_batch(tokens, rows, offset, first);
     stage(0, position, rows, phase);
     auto done = out ? queues[0].memcpy(out, first, rows * sizeof(Streams)) : queues[0].ext_oneapi_submit_barrier();
     if (out)
@@ -1272,17 +1309,20 @@ struct Model::Impl {
     }
     return done;
   }
+  void prime_batch(float *residual, int position, int rows, const int32_t *tokens) {
+    if (depth) {
+      read_streams(*head, residual, "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
+      if (!verifying)
+        draft->prime(position, tokens, rows);
+    }
+  }
   void second_card(const Streams *in, int position, int rows, const int32_t *tokens) {
     auto *phase = profile ? &phases[1][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     if (in)
       queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
     stage(1, position, rows, phase);
-    if (depth) {
-      read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
-      if (!verifying)
-        draft->prime(position, tokens, rows);
-    }
+    prime_batch(stream[1], position, rows, tokens);
     // Device 1 can still have queued work when submission ends.
     if (phase) {
       phase->rows += rows;
@@ -1373,6 +1413,82 @@ struct Model::Impl {
     out.resize(size_t(rows) * vocab_size);
     queues[1].memcpy(out.data(), gpu_logits, out.size() * sizeof(float)).wait_and_throw();
   }
+  // The stage-local workspace is shared across layers on one in-order
+  // queue. Only the residual must survive a switch to the other batch.
+  void overlap_pipeline(const int32_t *tokens, int n) {
+    const int count = (n + batch - 1) / batch;
+    const auto rows = [&](int i) { return std::min(batch, n - i * batch); };
+    auto run = [&](int card, auto wait, auto send) {
+      auto &q = queues[card];
+      auto *phase = profile ? &phases[card][0] : nullptr;
+      const auto &plan = overlap_plan[card];
+      for (int j = plan.begin; j < plan.end; ++j) {
+        blocks[j]->l.prefill = true;
+        if (blocks[j]->peer)
+          blocks[j]->peer->prefill = true;
+      }
+      // Keep the last consumer residual in stream[1] for deferred logits.
+      auto residual = [&](int i) {
+        if (card)
+          return (count - 1 - i) % 2 ? consumer_slot : stream[1];
+        return i % 2 ? alternate : stream[0];
+      };
+      auto gpu = [&](int i, int begin, int end) {
+        for (int j = begin; j < end; ++j)
+          blocks[j]->forward(residual(i), pos + i * batch, rows(i), phase);
+      };
+      auto host = [&](int i, int j, auto work) {
+        blocks[j]->forward(residual(i), pos + i * batch, rows(i), phase, false, work);
+      };
+      auto finish = [&](int i) {
+        if (card)
+          prime_batch(residual(i), pos + i * batch, rows(i), tokens + i * batch);
+        else
+          send(q.ext_oneapi_submit_barrier());
+      };
+      for (int i = 0; i < count; ++i) {
+        const int offset = i * batch;
+        const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
+        PrefillTrace stats;
+        stats.sync = sync_copies;
+        TraceScope scope(trace ? &stats : nullptr);
+        if (trace)
+          stats.begin(pos + offset ? previous_end[card] : PrefillTrace::Clock::time_point{});
+        if (card) {
+          // Resolve cross-device dependencies on the submitting threads.
+          // A slot is readable only after all producer kernels finish,
+          // and writable again only after the peer copy has completed.
+          wait(i).wait_and_throw();
+          send(peer_copy(PrefillTrace::stage, q, residual(i), i % 2 ? alternate : stream[0],
+                         rows(i) * sizeof(Streams)));
+        } else {
+          if (i >= 2)
+            wait(i - 2).wait_and_throw();
+          embed_batch(tokens + offset, rows(i), offset, residual(i));
+        }
+        plan.step(i, count, gpu, host, finish);
+        if (trace) {
+          // A step includes the prior batch's suffix and the final drain.
+          if (stats.sync)
+            q.wait_and_throw();
+          previous_end[card] = PrefillTrace::Clock::now();
+          stats.report(card, pos + offset, rows(i));
+        }
+        if (phase) {
+          phase->rows += rows(i);
+          phase->elapsed += Phase::seconds(before);
+        }
+      }
+    };
+    try {
+      overlap_stages<sycl::event>(count, run);
+    } catch (...) {
+      // Both submitters and all host tickets have joined before draining.
+      for (auto &q : queues)
+        q.wait();
+      throw;
+    }
+  }
   // Keep both residual buffers on device 0. The consumer copies directly
   // into its in-order stream. Only reuse a slot after that copy completes.
   // Each embedding upload has a distinct host slice for the full chunk.
@@ -1426,7 +1542,9 @@ struct Model::Impl {
       for (auto &block : blocks)
         block->host_prefill.split_team = n > batch && !serial;
     }
-    if (!decoding && alternate && n > batch) {
+    if (!decoding && consumer_slot && n > batch) {
+      overlap_pipeline(tokens, n);
+    } else if (!decoding && alternate && n > batch) {
       pipeline(tokens, n);
     } else if (!decoding && wide_handoff && n <= batch) {
       // A single physical prompt batch needs no producer thread or second

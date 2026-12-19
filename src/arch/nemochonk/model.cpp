@@ -241,13 +241,23 @@ void read_streams(Layer &l, const float *s, const char *read, const char *norm, 
   });
   l.rms(x, l.param(norm), x, dim, epsilon, rows);
 }
-void write_streams(Layer &l, float *s, const char *mix, const char *write, const float *x, int rows) {
+// Carry the updated streams in registers into the next read. Preserve the
+// separate RMS reduction and the stored streams for the subsequent mix.
+template <bool Read = false>
+void write_streams(Layer &l, float *s, const char *mix, const char *write, const float *x, int rows,
+                   const float *read = nullptr, float *next = nullptr) {
   auto m = l.param(mix), w = l.param(write);
   l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> idx) {
     int i = idx[0];
     float a = s[i * 3], b = s[i * 3 + 1], c = s[i * 3 + 2];
-    for (int j = 0; j < 3; ++j)
-      s[i * 3 + j] = m[3 * j] * a + m[3 * j + 1] * b + m[3 * j + 2] * c + w[j] * x[i];
+    float updated[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      updated[j] = m[3 * j] * a + m[3 * j + 1] * b + m[3 * j + 2] * c + w[j] * x[i];
+      s[i * 3 + j] = updated[j];
+    }
+    if constexpr (Read)
+      next[i] = updated[0] * read[0] + updated[1] * read[1] + updated[2] * read[2];
   });
 }
 // Bias adjusts selection only. Unbiased sigmoid scores receive normalized mass.
@@ -430,6 +440,7 @@ struct Block {
   std::vector<float> h_in, h_out;
   std::vector<int> h_ids;
   std::vector<float> h_weights;
+  const bool fuse_streams = enabled("XEN_NEMO_FUSE_STREAMS");
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
         bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
@@ -549,10 +560,16 @@ struct Block {
       gdp->step(l, x, y, pos, rows, verify);
     else
       att->step(l, x, y, pos, rows);
-    write_streams(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows);
-    if (!ff)
-      return;
-    read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, rows);
+    if (ff && fuse_streams) {
+      write_streams<true>(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows,
+                          l.param("hc_ffn_read.weight"), x);
+      l.rms(x, l.param("ffn_norm.weight"), x, dim, epsilon, rows);
+    } else {
+      write_streams(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows);
+      if (!ff)
+        return;
+      read_streams(l, streams, "hc_ffn_read.weight", "ffn_norm.weight", x, rows);
+    }
     feed(rows, profile, ready);
     write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
   }

@@ -3,6 +3,7 @@
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "layer.hpp"
+#include "selection.hpp"
 #include "placement.hpp"
 #include "experts.hpp"
 #include "mtp_experts.hpp"
@@ -43,12 +44,6 @@ bool enabled(const char *key) {
   const auto *value = std::getenv(key);
   return value && std::string_view(value) == "1";
 }
-// Return one FP32 winner per row, retaining the smallest token ID on ties.
-// A non-finite score anywhere in a row invalidates the entire reduction.
-struct Winner {
-  int id;
-  float score, second;
-};
 float draft_margin() {
   const char *v = std::getenv("XEN_NEMO_DRAFT_MARGIN");
   if (!v || !*v)
@@ -58,8 +53,10 @@ float draft_margin() {
   ensure(!*end && std::isfinite(m) && m >= 0, "invalid XEN_NEMO_DRAFT_MARGIN");
   return m;
 }
+} // namespace
+
 void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, Winner *winners,
-               bool runner_up = false) {
+               bool runner_up) {
   ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= 4, "invalid pick shape");
   const int groups = cols / 256;
   auto first = l.q.parallel_for(sycl::nd_range<1>(rows * cols, 256), [=](sycl::nd_item<1> it) {
@@ -105,6 +102,8 @@ void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, 
   });
   l.record(last, "pick");
 }
+
+namespace {
 // The shortlist is used for recursive draft proposals only. Sorting keeps
 // the usual smallest-token-ID tie rule after gathering the original rows.
 std::vector<int> draft_ids() {
@@ -1053,12 +1052,11 @@ struct Model::Impl {
     queues[0].memcpy(peer_results.data(), peer_winners, rows * sizeof(Winner)).wait_and_throw();
     local.wait_and_throw();
     for (int r = 0; r < rows; ++r) {
-      auto lo = peer_results[r], hi = local_results[r];
-      ensure(unsigned(lo.id) < half_vocab && unsigned(hi.id) < half_vocab, "non-finite logit");
-      best = hi.score > lo.score ? hi.id + half_vocab : lo.id;
+      const auto winner = merge_winners(peer_results[r], local_results[r], half_vocab);
+      ensure(winner.id >= 0, "non-finite logit");
+      best = winner.id;
       if (confidence)
-        margin = hi.score > lo.score ? hi.score - std::max(lo.score, hi.second)
-                                     : lo.score - std::max(hi.score, lo.second);
+        margin = winner.score - winner.second;
       if (out)
         out[r] = best;
     }

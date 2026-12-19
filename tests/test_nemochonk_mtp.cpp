@@ -1,6 +1,8 @@
 #include "../src/arch/nemochonk/host.hpp"
 #include "../src/arch/nemochonk/mtp_experts.hpp"
 #include "../src/arch/nemochonk/layer.hpp"
+#include "../src/arch/nemochonk/selection.hpp"
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -9,9 +11,44 @@
 
 using namespace xenithium::nemochonk;
 
+static void check_picks(Layer &l) {
+  constexpr int width = 131072, rows = 4;
+  std::vector<float> scores(rows * width, -5.f);
+  scores[5] = scores[6] = 3.f;                         // tie in one work-group
+  scores[width + 12] = scores[width + 600] = 4.f;     // tie across groups
+  scores[2 * width + 7] = 6.f;
+  scores[2 * width + 7 + 65536] = 6.0001f;             // same thread, distinct FP32 values
+  scores[3 * width + 17] = std::numeric_limits<float>::quiet_NaN();
+  auto *x = l.alloc<float>(scores.size());
+  auto *scratch = l.alloc<int>(rows * width / 256);
+  auto *out = l.alloc<Winner>(rows);
+  l.q.memcpy(x, scores.data(), scores.size() * sizeof(float));
+  Winner got[rows];
+  for (int n = 1; n <= rows; ++n) {
+    pick_rows(l, x, n, width, scratch, out, true);
+    l.q.memcpy(got, out, n * sizeof(Winner)).wait_and_throw();
+    if (got[0].id != 5 || got[0].second != 3.f ||
+        (n >= 2 && (got[1].id != 12 || got[1].second != 4.f)) ||
+        (n >= 3 && (got[2].id != 65543 || got[2].score != 6.0001f || got[2].second != 6.f)) ||
+        (n >= 4 && got[3].id != -1))
+      throw std::runtime_error("batched vocabulary picks");
+  }
+  auto merged = merge_winners(got[0], got[2], width);
+  if (merged.id != width + 65543 || merged.second != 6.f ||
+      merge_winners(got[0], got[0], width).id != 5 || merge_winners(got[3], got[0], width).id != -1)
+    throw std::runtime_error("TP head pick");
+  scores[0] = std::numeric_limits<float>::infinity();
+  l.q.memcpy(x, scores.data(), 256 * sizeof(float));
+  pick_rows(l, x, 1, 256, scratch, out);
+  l.q.memcpy(got, out, sizeof(Winner)).wait_and_throw();
+  if (got[0].id != -1)
+    throw std::runtime_error("non-finite shortlist score");
+}
+
 int main() try {
   sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
   Layer layer(q, 41, 1);
+  check_picks(layer);
   // Only access the first ten experts, deliberately vary both planes, the
   // exponents, the router order and the up/down input strides.
   std::vector<uint8_t> source(2 * 10 * 4096 * 408);

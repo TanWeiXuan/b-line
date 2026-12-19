@@ -3,6 +3,7 @@
 // depth (only with an MTP directory), token IDs.
 #include "xenithium/arch/nemochonk/model.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,8 @@ int main(int argc, char **argv) try {
   const bool v4 = kv && string(kv) == "int8-v4";
   if (kv && !v4 && string(kv) != "fp16")
     throw invalid_argument("XEN_NEMO_KV must be fp16 or int8-v4");
+  const auto *timing = std::getenv("XEN_NEMO_VERIFY_TIMING");
+  const bool time_verify = timing && string(timing) == "1";
   double start = now();
   printf("phase %.6f load\n", start);
   xenithium::nemochonk::Model native(argv[1], ctx, 0,
@@ -165,6 +168,7 @@ int main(int argc, char **argv) try {
       }
       continue;
     }
+    std::array<vector<double>, 4> verify_ms;
     fill();
     int32_t token = model.prefill_pick();
     double first = now();
@@ -199,8 +203,11 @@ int main(int argc, char **argv) try {
       copy(drafts.begin(), drafts.end(), inputs + 1);
       int rows = 1 + int(drafts.size());
       proposed += rows - 1;
+      const double before = time_verify ? now() : 0;
       model.verify({{0, inputs, rows}});
       model.picks(rows, picks);
+      if (time_verify)
+        verify_ms[rows - 1].push_back(1000 * (now() - before));
       int keep = 0;
       while (keep < rows) {
         token = picks[keep++];
@@ -216,6 +223,12 @@ int main(int argc, char **argv) try {
     }
     double elapsed = now() - first;
     reply.close();
+    // Print samples outside the timed interval. No extra queue synchronization.
+    if (time_verify) {
+      for (int i = 0; i < 4; ++i)
+        for (double ms : verify_ms[i])
+          printf("verify_ms %s %d %.6f\n", name.c_str(), i + 1, ms);
+    }
     if (proposed)
       printf("draft_ms %s %.6f %.6f\n", name.c_str(), 1000 * native.draft_seconds(),
              1000 * native.draft_seconds() / proposed);

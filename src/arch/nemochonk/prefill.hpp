@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 namespace xenithium::nemochonk {
-inline constexpr int kMaxRows = 128;
+inline constexpr int kMaxRows = 1024;
 
 inline bool prefill_option(const char *key) {
   const char *v = std::getenv(key);
@@ -42,7 +42,7 @@ inline int configured_prefill_rows() {
   char *end = nullptr;
   const long n = std::strtol(value, &end, 10);
   if (*end || n < 1 || n > kMaxRows)
-    throw std::invalid_argument("XEN_NEMO_BATCH must be 1..128");
+    throw std::invalid_argument("XEN_NEMO_BATCH must be 1..1024");
   return static_cast<int>(n);
 }
 } // namespace xenithium::nemochonk

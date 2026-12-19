@@ -98,7 +98,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const bool shared = rows > kPrefillRows;
   const int expert_buffers = shared ? 1 : gpu;
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
-  if (::xenithium::nemochonk::configured_chunk(o.prefill_chunk) == 1024)
+  if (::xenithium::nemochonk::configured_chunk(o.prefill_chunk) == 1024 && rows < 1024)
     p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
   if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
     p.scratch_gib += ::xenithium::nemochonk::PrefillStage::scratch(rows) / gib;
@@ -138,7 +138,10 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     p.kv_gib += layer_kv;
     p.state_gib += 1.5 * snapshot_gib(false);
     p.host_other_gib += 1872648192. / gib;
-    p.scratch_gib += 0.0625 * rows / kPrefillRows;
+    // The draft reuses the owner's attention and block slots in wide
+    // mode. Its embedding, concat, residual and history remain private.
+    p.scratch_gib += shared ? (rows * 3072. * 18 + 2 * 3072 * sizeof(float)) / gib
+                            : 0.0625 * rows / kPrefillRows;
   }
   p.prefix_gib = snapshots(o) * snapshot_gib(!o.mtp.empty());
   const auto host = util::host_mem();

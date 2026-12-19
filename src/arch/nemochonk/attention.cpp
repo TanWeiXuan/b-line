@@ -272,17 +272,20 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
     half_.values = l.alloc<sycl::half>(l.ctx * kDim);
   }
   index_keys_ = l.alloc<sycl::half>(l.ctx * kIndexDim);
-  query_ = l.alloc<float>(l.capacity * kHeads * kDim);
-  key_ = l.alloc<float>(l.capacity * kDim);
-  value_ = l.alloc<float>(l.capacity * kDim);
-  result_ = l.alloc<float>(l.capacity * kHeads * kDim);
-  partials_ = l.work<float>(Slot::partials, l.capacity * kHeads * (kTop / kSegment) * kPartial);
-  index_key_ = l.alloc<float>(l.capacity * kIndexDim);
-  normal_ = l.alloc<float>(l.capacity * kChannels);
-  index_query_ = l.alloc<float>(l.capacity * kIndexHeads * kIndexDim);
-  head_weights_ = l.alloc<float>(l.capacity * kIndexHeads);
-  ranks_ = l.work<uint32_t>(Slot::ranks, l.capacity * l.ctx);
-  selected_ = l.alloc<int32_t>(l.capacity * (kTop + 1));
+  query_ = l.work<float>(Slot::att_query, l.capacity * kHeads * kDim);
+  key_ = l.work<float>(Slot::att_key, l.capacity * kDim);
+  value_ = l.work<float>(Slot::att_value, l.capacity * kDim);
+  result_ = l.work<float>(Slot::att_result, l.capacity * kHeads * kDim);
+  // Only ranks, segmented reductions and selected indices are reused
+  // within the layer. Project and append the entire physical batch once.
+  const int tile = std::min(l.capacity, kSegment);
+  partials_ = l.work<float>(Slot::partials, tile * kHeads * (kTop / kSegment) * kPartial);
+  index_key_ = l.work<float>(Slot::att_index_key, l.capacity * kIndexDim);
+  normal_ = l.work<float>(Slot::att_normal, l.capacity * kChannels);
+  index_query_ = l.work<float>(Slot::att_index_query, l.capacity * kIndexHeads * kIndexDim);
+  head_weights_ = l.work<float>(Slot::att_head_weights, l.capacity * kIndexHeads);
+  ranks_ = l.work<uint32_t>(Slot::ranks, size_t(tile) * l.ctx);
+  selected_ = l.work<int32_t>(Slot::att_selected, tile * (kTop + 1));
 }
 
 void Attention::reset(Layer &l) {
@@ -325,12 +328,11 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     l.mv("indexer.proj.weight", x, head_weights_, rows);
   }
   // Batch queries with the same number of causal reduction segments.
-  // At most one boundary can fall within a 128-row batch. Rows beyond
-  // kTop use a separate, chronological selection list for each query.
+  // Bound temporary selection storage even at the context ceiling.
   for (int r = 0; r < rows;) {
     const int start = pos + r;
     const bool sparse = start >= kTop;
-    const int n = sparse ? rows - r : std::min(rows - r, kSegment - start % kSegment);
+    const int n = sparse ? std::min(kSegment, rows - r) : std::min(rows - r, kSegment - start % kSegment);
     if (sparse) {
       auto scores = index_scores(l.q, index_query_ + r * kIndexHeads * kIndexDim, index_keys_,
                                  head_weights_ + r * kIndexHeads, ranks_, start, n, l.ctx);

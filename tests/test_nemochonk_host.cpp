@@ -154,6 +154,19 @@ int main() try {
     check(device_scratch(card, kMaxContext, 4, 14, 0, 0) - device_scratch(card, 32768, 4, 14, 0, 0) ==
               4 * int64_t(kPrefillRows) * (kMaxContext - 32768) * 4,
           "scratch grows by the rank columns only");
+  check(device_scratch(1, kMaxContext, 4, 12, 2, 2, 1024) - device_scratch(1, 32768, 4, 12, 2, 2, 1024) ==
+            128LL * (kMaxContext - 32768) * 4, "bounded sparse scratch");
+  setenv("XEN_NEMO_BATCH", "1024", 1);
+  check(nemochonk::configured_prefill_rows() == 1024, "physical prompt capacity");
+  setenv("XEN_NEMO_BATCH", "1025", 1);
+  bool rejected_rows = false;
+  try {
+    nemochonk::configured_prefill_rows();
+  } catch (const std::invalid_argument &) {
+    rejected_rows = true;
+  }
+  unsetenv("XEN_NEMO_BATCH");
+  check(rejected_rows, "physical capacity overflow");
   check_cpu_routes();
   check_worker();
   const auto &entries = model::arch_registry();

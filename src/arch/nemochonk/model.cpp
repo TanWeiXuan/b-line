@@ -502,21 +502,21 @@ struct Block {
       gdp = std::make_unique<Gdp>(l);
     else
       att = std::make_unique<Attention>(l, v4);
-    x = l.alloc<float>(l.capacity * dim);
-    y = l.alloc<float>(l.capacity * dim);
+    x = l.work<float>(Slot::block_x, l.capacity * dim);
+    y = l.work<float>(Slot::block_y, l.capacity * dim);
     ff = l.tensors.contains("ffn_norm.weight");
     moe = !up.empty();
     if (ff)
-      hidden = l.alloc<float>(l.capacity * (moe ? width : 12288));
+      hidden = l.work<float>(moe ? Slot::shared_ff : Slot::dense_ff, l.capacity * (moe ? width : 12288));
     if (!moe)
       return;
-    skip = l.alloc<float>(l.capacity * dim);
-    logits = l.alloc<float>(l.capacity * 512);
-    ids = l.alloc<int>(l.capacity * routes);
-    weights = l.alloc<float>(l.capacity * routes);
-    z = l.alloc<float>(l.capacity * latent);
-    reduced = l.alloc<float>(l.capacity * latent);
-    routed = l.alloc<float>(l.capacity * dim);
+    skip = l.work<float>(Slot::block_skip, l.capacity * dim);
+    logits = l.work<float>(Slot::block_logits, l.capacity * 512);
+    ids = l.work<int>(Slot::block_ids, l.capacity * routes);
+    weights = l.work<float>(Slot::block_weights, l.capacity * routes);
+    z = l.work<float>(Slot::block_z, l.capacity * latent);
+    reduced = l.work<float>(Slot::block_reduced, l.capacity * latent);
+    routed = l.work<float>(Slot::block_routed, l.capacity * dim);
     if (device_draft) {
       // The entire sidecar has already passed its pinned digest. Only the
       // two MXFP4 tensors still point into its host allocation.
@@ -1005,6 +1005,7 @@ struct Model::Impl {
   bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
   const bool serial = enabled("XEN_NEMO_SERIAL");
   bool device_verify = false;
+  bool wide_handoff = false;
   std::vector<float> row;
   int best = -1, pending = -1;
   Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4, int chunk)
@@ -1042,6 +1043,7 @@ struct Model::Impl {
         std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
       // Only a shared context can submit cross-device USM copies with
       // event dependencies. Keep the staged diagnostic and graph paths.
+      wide_handoff = !serial && !detailed && !capture && batch > 128;
       device_verify = !serial && !detailed && !capture && enabled("XEN_NEMO_VERIFY_DEVICE");
       sycl::context shared(dev);
       for (int i = 0; i < (tp ? 4 : 2); ++i)
@@ -1107,7 +1109,7 @@ struct Model::Impl {
       load_tensor(*head, s, base.data);
     }
     stream[0] = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
-    if (outer == 1024 && !serial && !detailed)
+    if (outer == 1024 && batch < outer && !serial && !detailed)
       alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
@@ -1303,6 +1305,17 @@ struct Model::Impl {
     ensure(n > 0 && n <= ctx - pos, "context exhausted");
     if (!decoding && alternate && n > batch) {
       pipeline(tokens, n);
+    } else if (!decoding && wide_handoff && n <= batch) {
+      // A single physical prompt batch needs no producer thread or second
+      // buffer. The prefill completion wait below fences embedding reuse.
+      auto ready = first_card(tokens, pos, nullptr, n);
+      PrefillTrace stats;
+      stats.sync = sync_copies;
+      TraceScope scope(trace ? &stats : nullptr);
+      peer_copy(PrefillTrace::stage, queues[1], stream[1], stream[0], n * sizeof(Streams), ready);
+      if (trace)
+        stats.report(1, pos, 0);
+      second_card(nullptr, pos, n, tokens);
     } else if (n <= batch || serial || decoding) {
       for (int i = 0; i < n; i += batch) {
         int count = std::min(batch, n - i);

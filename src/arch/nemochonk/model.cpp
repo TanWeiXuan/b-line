@@ -1151,8 +1151,7 @@ void Model::picks(int n, int32_t *out) {
 void Model::logits(int n, std::vector<float> &out) {
   if (impl->verifying) {
     ensure(n == impl->verifying, "verify logit rows");
-    out.resize(n * vocab_size);
-    impl->queues[1].memcpy(out.data(), impl->gpu_logits, out.size() * sizeof(float)).wait_and_throw();
+    impl->copy_logits(out, n);
     return;
   }
   ensure(n == 1, "logit rows");

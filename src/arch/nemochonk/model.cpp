@@ -435,7 +435,12 @@ struct Block {
         bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
         sycl::queue *other = nullptr)
       : l(q, i, ctx) {
-    l.tile_router = enabled("XEN_NEMO_ROUTER_ROWS");
+    if (const char *flag = std::getenv("XEN_NEMO_ROUTER_ROWS")) {
+      if (std::string_view(flag) == "1")
+        l.router_min_rows = 2;
+      else if (std::string_view(flag) == "wide")
+        l.router_min_rows = 5;
+    }
     if (other && enabled("XEN_NEMO_TP_BACKBONE")) {
       peer = std::make_unique<Layer>(*other, i, ctx);
       l.peer = peer.get();

@@ -67,7 +67,7 @@ void Layer::mv(const std::string &key, const float *x, float *y, int rows) {
   const float *w = static_cast<const float *>(t.data);
   const bf *h = static_cast<const bf *>(t.data);
   const bool half = t.bf16;
-  if (tile_router && !half && rows > 1 && key == "ffn_gate_inp.weight") {
+  if (rows >= router_min_rows && !half && key == "ffn_gate_inp.weight") {
     // Keep the scalar kernel's 128 lanes and FMA order for each score.
     // Only the weight load is shared across input rows. Zero padding
     // belongs in registers, never past the last input row.

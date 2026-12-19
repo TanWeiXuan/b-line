@@ -23,7 +23,7 @@ struct Tensor {
 struct Layer {
   sycl::queue &q;
   int id, ctx;
-  bool tile_router = false;
+  int router_min_rows = kRows + 1;
   // The owning layer retains GDP state, cache and unsharded parameters.
   // Metadata on the owner describes the full logical matrix.
   Layer *peer = nullptr;

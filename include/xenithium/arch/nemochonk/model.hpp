@@ -24,6 +24,7 @@ public:
   int max_rows() const override;
   int draft_depth(int sequences) const override;
   void set_depth(int depth);
+  double draft_seconds() const;
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segments) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override;

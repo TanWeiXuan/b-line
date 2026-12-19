@@ -202,6 +202,9 @@ int main(int argc, char **argv) try {
     }
     double elapsed = now() - first;
     reply.close();
+    if (proposed)
+      printf("draft_ms %s %.6f %.6f\n", name.c_str(), 1000 * native.draft_seconds(),
+             1000 * native.draft_seconds() / proposed);
     if (eos > 1)
       printf("to_eos %s %d %.5f %.5f\n", name.c_str(), eos, to_eos, (eos - 1) / to_eos);
     printf("spec %s %d %d %d %d %d %d %d %d\n", name.c_str(), depth, steps, proposed, accepted, commits[0], commits[1],

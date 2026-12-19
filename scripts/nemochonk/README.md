@@ -34,7 +34,7 @@ OMP_NUM_THREADS=8 python3 scripts/nemochonk/bake_b70.py "$MIXED" "$ALL"
 
 The second directory links to the mixed weights, metadata and license. Keep both directories in place. The converter searches 21 clipping thresholds per group of 128, rounds the scale to FP16 and uses signed codes from −7 to 7. It checks each new stack against its pinned SHA-256 before renaming it. Re-run the same command to resume. If a hash fails, keep the original files and report the compiler and CPU. The loader only accepts the two pinned layouts. B60s can use the mixed layout only.
 
-After building, run the server command below with `--plan` first, once with `MODEL="$MIXED"` and once with `MODEL="$ALL"`. Compare the estimate with free memory **on each GPU**. The plan assumes BF16 dense weights and excludes driver overhead. The embedding remains host mapped. Optional MTP has separate CPU experts. Leave MTP off for the first comparison. The additional eight blocks change precision as well as placement, so generated tokens can differ.
+After building, run the server command below with `--plan` first, once with `MODEL="$MIXED"` and once with `MODEL="$ALL"`. Compare the estimate with free memory **on each GPU**. The plan assumes BF16 dense weights and excludes driver overhead. The embedding remains host mapped. Optional MTP has independent expert placement. Leave MTP off for the first comparison. The additional eight blocks change precision as well as placement, so generated tokens can differ.
 
 For comparable profiles, use the same prompt file, BF16 defaults and 32K allocation for both runs. See the timing section for the tokenizer dependency. These commands use fresh output directories.
 
@@ -116,9 +116,13 @@ HF_HUB_OFFLINE=1 python "$LLAMA/convert_hf_to_gguf.py" "$SOURCE" \
 python scripts/nemochonk/prepare_mtp.py "$HOME/models/nano-mtp.gguf" "$MTP"
 ```
 
-The extractor keeps only the 27 tensors of block 40. The loader verifies the SHA-256 of both the index and the 1,872,648,192-byte payload. The intermediate GGUF can be removed after extraction. The native NextN block reuses the target's input embeddings and output head. Its routed experts use CPU MXFP4. Its projections and independent indexed attention run on the second GPU. The INT8 option applies to eligible draft projections as well as the target.
+The extractor keeps only the 27 tensors of block 40. The loader verifies the SHA-256 of both the index and the 1,872,648,192-byte payload. The intermediate GGUF can be removed after extraction. The native NextN block reuses the target's input embeddings and output head. Its routed experts use CPU MXFP4 by default. Its projections and independent indexed attention run on the second GPU. The INT8 option applies to eligible draft projections as well as the target.
 
 For the server, add `--mtp "$MTP" --mtp-depth 2 --lookup 0` to the command above and export `XEN_NEMO_INT8=1` for the tested precision. Keep `--drafter 0 --prefix-cache 0 --graphs 0`. Omitting the MTP directory preserves direct decoding. Depths 1 through 3 propose a chain with one recursive prediction block. The scheduler can shorten drafts. The offline runner requests fixed depths until the output cap approaches.
+
+To place the prediction block’s routed experts on GPU 1, export `XEN_NEMO_MTP_GPU=1` before running either the server or offline runner with MTP. This uses the same verified sidecar. The two 512-expert stacks keep their original packed MXFP4 representation and take another 1.594 GiB on that card, plus 190 KiB of device scratch. The host staging allocation is released after upload. Check `--plan` with the flag set, especially on B70s with all target experts on the GPUs. A device allocation failure aborts loading. Unset the flag or use `0` to return to CPU drafting experts. The target’s expert placement is unchanged.
+
+The GPU kernel computes a single routed row at each proposal. Run `cmake --build build --target xenithium-test-nemochonk-mtp` and `ctest --test-dir build -R '^nemochonk-mtp$' -V` to compare with the CPU reference on synthetic MXFP4 data without the checkpoint. Small floating-point differences can change proposals. The target still verifies each token.
 
 The target verifies the current token and up to three proposals together. It saves intermediate GDP states on each GPU. On rejection it restores the last committed state and rewinds the indexed attention cache. Draft KV is rebuilt from committed target hidden states paired with their following input tokens. The first prediction after a prompt comes from the target.
 
@@ -129,7 +133,7 @@ XEN_NEMO_INT8=1 build/xenithium-nemochonk "$MODEL" 32768 results-mtp/jobs result
 python3 scripts/nemochonk/check_mtp.py results-mtp
 ```
 
-The optional final argument enables one extra integer before the input IDs in each job. Depth 0 runs the target alone. Mode 4 forces commits of one through four rows and compares full target logits, the next step and freshly primed draft picks. The generated check crosses token 2,048. The `spec` line gives job, depth, target calls, proposed tokens, confirmed proposals and counts of one- through four-row commits. Decode includes drafting, verification and cache repair. It excludes the first token. Compare the saved token IDs as well as throughput. For fixed-budget runs, `to_eos` gives job, first EOS position, elapsed decode seconds and tokens/s through that EOS.
+The optional final argument enables one extra integer before the input IDs in each job. Depth 0 runs the target alone. Mode 4 forces commits of one through four rows and compares full target logits, the next step and freshly primed draft picks. The generated check crosses token 2,048. The `spec` line gives job, depth, target calls, proposed tokens, confirmed proposals and counts of one- through four-row commits. The `draft_ms` line gives the job, total proposal time and milliseconds per proposal, including the shared output head, greedy pick and any pending queue work. Decode includes drafting, verification and cache repair. It excludes the first token. Compare the saved token IDs as well as throughput. For fixed-budget runs, `to_eos` gives job, first EOS position, elapsed decode seconds and tokens/s through that EOS.
 
 ## Reproduce the timing jobs
 

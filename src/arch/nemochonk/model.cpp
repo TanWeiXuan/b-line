@@ -4,6 +4,7 @@
 #include "xenithium/kernels/pack.hpp"
 #include "layer.hpp"
 #include "experts.hpp"
+#include "mtp_experts.hpp"
 #include "gdp.hpp"
 #include "attention.hpp"
 #include "host.hpp"
@@ -230,13 +231,15 @@ struct Block {
   std::unique_ptr<Gdp> gdp;
   std::unique_ptr<Attention> att;
   std::unique_ptr<Experts> experts;
+  std::optional<MtpExperts> gpu_mtp;
   float *x, *y, *skip, *hidden, *z, *logits, *weights, *reduced, *routed;
   int *ids;
   std::vector<float> h_in, h_out;
   std::vector<int> h_ids;
   std::vector<float> h_weights;
   bool moe = false, ff = false;
-  Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors)
+  Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
+        bool device_draft = false)
       : l(q, i, ctx) {
     std::string up, down;
     for (const auto &s : tensors) {
@@ -266,7 +269,20 @@ struct Block {
     z = l.alloc<float>(kRows * latent);
     reduced = l.alloc<float>(kRows * latent);
     routed = l.alloc<float>(kRows * dim);
-    if (up == "-") {
+    if (device_draft) {
+      // The entire sidecar has already passed its pinned digest. Only the
+      // two MXFP4 tensors still point into its host allocation.
+      auto upload = [&](const char *name) {
+        auto &t = l.tensors.at(name);
+        ensure(t.bytes == MtpExperts::stack_bytes && t.experts == 512, "invalid MTP stack");
+        auto *dst = l.alloc<uint8_t>(t.bytes);
+        q.memcpy(dst, t.data, t.bytes).wait_and_throw();
+        t.data = dst;
+        return dst;
+      };
+      gpu_mtp.emplace(MtpExperts{upload("ffn_up_exps.weight"), upload("ffn_down_exps.weight"),
+                                 l.alloc<float>(routes * width), l.alloc<float>(routes * latent)});
+    } else if (up == "-") {
       h_in.resize(kRows * latent);
       h_out.resize(kRows * latent);
       h_ids.resize(kRows * routes);
@@ -319,7 +335,11 @@ struct Block {
     write_streams(l, streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", y, rows);
   }
   void feed(int rows, Phase *profile, std::optional<sycl::event> ready) {
-    if (experts) {
+    if (gpu_mtp) {
+      ensure(rows == 1, "MTP experts require one row");
+      router(rows);
+      gpu_mtp->step(l.q, z, ids, weights, reduced);
+    } else if (experts) {
       router(rows);
       experts->step(z, ids, weights, reduced, rows);
     }
@@ -331,7 +351,7 @@ struct Block {
     });
     l.mv(moe ? "ffn_down_shexp.weight" : "ffn_down.weight", hidden, y, rows);
     if (moe) {
-      if (!experts) {
+      if (!experts && !gpu_mtp) {
         const auto wait_start = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
         ready->wait_and_throw();
         if (profile)
@@ -383,7 +403,13 @@ struct Draft {
     ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
                digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
            "MTP digest");
-    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors);
+    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled());
+    if (block->gpu_mtp) {
+      std::vector<uint8_t>().swap(data);
+      std::fprintf(stderr, "NemoChonk MTP MXFP4 card 1: %zu device bytes for experts and scratch\n",
+                   2 * MtpExperts::stack_bytes + MtpExperts::scratch_bytes);
+    } else
+      std::fprintf(stderr, "NemoChonk MTP MXFP4 host\n");
     auto &l = block->l;
     table = static_cast<const uint16_t *>(head.tensors.at("token_embd.weight").data);
     emb = l.alloc<BF>(kRows * dim);
@@ -432,7 +458,9 @@ struct Draft {
     auto &l = b.l;
     auto *r = residual, *y = b.y;
     l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
-    auto ready = b.readback(1);
+    std::optional<sycl::event> ready;
+    if (!b.gpu_mtp)
+      ready = b.readback(1);
     b.att->step(l, b.x, y, pos);
     l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
     l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
@@ -454,6 +482,7 @@ struct Model::Impl {
   Phase phases[2][2];
   bool decoding = false;
   int depth = 0, verifying = 0;
+  double draft_time = 0;
   std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
     for (auto &q : queues)
@@ -591,6 +620,7 @@ struct Model::Impl {
   }
   void reset() {
     verifying = 0;
+    draft_time = 0;
     if (draft)
       draft->block->reset();
     pos = 0;
@@ -742,6 +772,7 @@ struct Model::Impl {
   std::vector<int32_t> propose(int32_t token, int count) {
     ensure(depth && pos > 0 && count >= 0 && count <= depth && !verifying, "invalid draft request");
     std::vector<int32_t> result;
+    const auto start = Phase::Clock::now();
     for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
       draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i);
       head->mv("output.weight", draft->recursive, gpu_logits);
@@ -749,6 +780,8 @@ struct Model::Impl {
       token = best;
       result.push_back(token);
     }
+    if (!result.empty())
+      draft_time += Phase::seconds(start);
     best = -1;
     return result;
   }
@@ -766,6 +799,9 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     impl->draft = std::make_unique<Draft>(*impl->head, mtp);
   }
   set_depth(depth);
+}
+double Model::draft_seconds() const {
+  return impl->draft_time;
 }
 int Model::max_rows() const {
   return impl->depth ? 4 : 1;

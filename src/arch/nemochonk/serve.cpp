@@ -7,6 +7,7 @@
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <cstdio>
 #include "gdp.hpp"
+#include "mtp_experts.hpp"
 namespace xenithium::arch::nemochonk {
 namespace {
 constexpr double snapshot_gib = 32. * ::xenithium::nemochonk::Gdp::snapshot_floats * sizeof(float) / 1073741824.;
@@ -103,7 +104,13 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.host_other_gib = 2. * cpu * 2 * 816. / 1024 + 1.5 + 0.125;
   if (!o.mtp.empty()) {
     // Conservative maxima on card 1, plus three rollback prefixes per card.
-    p.weights_gib += (1872648192. - 2. * 855638016.) / gib;
+    using ::xenithium::nemochonk::MtpExperts;
+    p.weights_gib += (1872648192. - 2. * MtpExperts::stack_bytes) / gib;
+    if (MtpExperts::enabled()) {
+      p.weights_gib += 2. * MtpExperts::stack_bytes / gib;
+      p.scratch_gib += MtpExperts::scratch_bytes / gib;
+    }
+    // Both placements stage the full sidecar for checksum verification.
     p.kv_gib += 1280. * o.context / gib;
     p.state_gib += 1.5 * snapshot_gib;
     p.host_other_gib += 1872648192. / gib;

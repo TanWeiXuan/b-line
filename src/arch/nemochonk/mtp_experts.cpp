@@ -1,0 +1,63 @@
+#include "mtp_experts.hpp"
+#include <limits>
+
+namespace xenithium::nemochonk {
+namespace {
+// Twice the E2M1 magnitudes in ascending code order, packed low to high.
+// Multiplication by 0.5 is exact. Retain the sign bit even on zero.
+inline float decode(unsigned code) {
+  const unsigned magnitude = (0xc8643210u >> (4 * (code & 7))) & 15;
+  return (code & 8 ? -0.5f : 0.5f) * float(magnitude);
+}
+
+template <bool Up>
+void project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *input, float *output) {
+  constexpr int n = Up ? 4096 : 768, k = Up ? 768 : 4096;
+  constexpr int lanes = 16;
+  // One SIMD16 subgroup per output row. The two planes are 16 positions
+  // apart in GGML (not adjacent nibbles in logical input order).
+  q.parallel_for(sycl::nd_range<1>(10 * n * lanes, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id();
+    const int index = it.get_group_linear_id() * 8 + sg.get_group_linear_id();
+    const int route = index / n;
+    const unsigned expert = ids[route];
+    if (expert >= 512) {
+      if (!lane)
+        output[index] = std::numeric_limits<float>::quiet_NaN();
+      return;
+    }
+    auto x = input + (Up ? 0 : route * k);
+    auto p = stack + (expert * n + index % n) * (k / 32 * 17);
+    float acc = 0;
+#pragma unroll 4
+    for (int j = 0; j < k; j += 32, p += 17) {
+      const unsigned pair = p[1 + lane];
+      const float scale = sycl::bit_cast<float>(unsigned(p[0]) << 23);
+      float v = sycl::fma(decode(pair), x[j + lane], decode(pair >> 4) * x[j + lane + 16]);
+      acc = sycl::fma(v, scale, acc);
+    }
+    for (int offset = 8; offset > 0; offset /= 2)
+      acc += sycl::permute_group_by_xor(sg, acc, offset);
+    if (!lane) {
+      if constexpr (Up) {
+        float v = acc <= 0.f ? 0.f : 16.f * sycl::tanh(acc * (1.f / 16.f));
+        acc = v * v;
+      }
+      output[index] = acc;
+    }
+  });
+}
+} // namespace
+void MtpExperts::step(sycl::queue &q, const float *input, const int *ids, const float *weights, float *output) const {
+  project<true>(q, up, ids, input, hidden);
+  project<false>(q, down, ids, hidden, projected);
+  auto *values = projected;
+  q.parallel_for(sycl::range<1>(768), [=](sycl::id<1> j) {
+    float sum = 0;
+    for (int r = 0; r < 10; ++r)
+      sum = sycl::fma(weights[r], values[r * 768 + j], sum);
+    output[j] = sum;
+  });
+}
+} // namespace xenithium::nemochonk

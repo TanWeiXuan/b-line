@@ -1,4 +1,3 @@
-#include "prefill_trace.hpp"
 // NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
 // contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
 #include "xenithium/arch/nemochonk/model.hpp"
@@ -7,6 +6,8 @@
 #include "layer.hpp"
 #include "selection.hpp"
 #include "placement.hpp"
+#include "prefill_trace.hpp"
+#include "checkpoint.hpp"
 #include "experts.hpp"
 #include "mtp_experts.hpp"
 #include "gdp.hpp"
@@ -17,11 +18,6 @@
 #include <functional>
 #include "host_replay.hpp"
 #include "staging.hpp"
-#include <openssl/evp.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <array>
 #include <future>
 #include <optional>
@@ -31,25 +27,17 @@
 #include <cstdlib>
 #include <bit>
 #include <cstdio>
-#include <fstream>
 #include <cstring>
 #include <cmath>
-#include <sstream>
 #include <algorithm>
-#include <filesystem>
 
 namespace xenithium::nemochonk {
 namespace {
 constexpr int dim = kHiddenDim, vocab_size = 262144, latent = 768, width = 4096, routes = 10;
 constexpr float epsilon = 1e-5f;
-constexpr size_t file_bytes = 58024733888ull;
 void ensure(bool ok, const std::string &s) {
   if (!ok)
     throw std::runtime_error("NemoChonk: " + s);
-}
-bool enabled(const char *key) {
-  const auto *value = std::getenv(key);
-  return value && std::string_view(value) == "1";
 }
 float draft_margin() {
   const char *v = std::getenv("XEN_NEMO_DRAFT_MARGIN");
@@ -111,86 +99,6 @@ void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, 
 }
 
 namespace {
-// The shortlist is used for recursive draft proposals only. Sorting keeps
-// the usual smallest-token-ID tie rule after gathering the original rows.
-std::vector<int> draft_ids() {
-  const char *path = std::getenv("XEN_NEMO_DRAFT_IDS");
-  if (!path || !*path)
-    return {};
-  std::ifstream in(path);
-  ensure(bool(in), "cannot open draft token IDs");
-  std::vector<int> ids;
-  while (in >> std::ws && !in.eof()) {
-    int id;
-    ensure(bool(in >> id) && unsigned(id) < vocab_size && ids.size() < vocab_size, "invalid draft token ID");
-    ids.push_back(id);
-  }
-  std::sort(ids.begin(), ids.end());
-  ensure(!in.bad() && ids.size() >= 256 && ids.size() < vocab_size && ids.size() % 256 == 0 &&
-             std::adjacent_find(ids.begin(), ids.end()) == ids.end(),
-         "draft IDs require distinct tokens in multiples of 256");
-  return ids;
-}
-struct Mapping {
-  const uint8_t *data;
-  explicit Mapping(const std::string &path) {
-    ensure(std::filesystem::file_size(path) == file_bytes, "unexpected GGUF length");
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    ensure(fd >= 0, "open " + path);
-    void *p = mmap(nullptr, file_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    ensure(p != MAP_FAILED, "mmap failed");
-    data = static_cast<const uint8_t *>(p);
-    ensure(!memcmp(data, "GGUF", 4), "invalid GGUF");
-  }
-  ~Mapping() { munmap(const_cast<uint8_t *>(data), file_bytes); }
-};
-struct Spec {
-  std::string key, type, sha;
-  int k, n, e;
-  size_t offset, bytes;
-};
-using Index = std::array<std::vector<Spec>, 41>;
-std::string digest(const void *data, size_t bytes) {
-  unsigned char md[32];
-  unsigned int size = 0;
-  ensure(EVP_Digest(data, bytes, md, &size, EVP_sha256(), nullptr) == 1 && size == 32, "index digest");
-  char actual[65];
-  for (int i = 0; i < 32; i++)
-    std::sprintf(actual + 2 * i, "%02x", md[i]);
-  return actual;
-}
-Index read_index(const std::string &dir, int &gpu_blocks) {
-  std::ifstream f(dir + "/tensors.tsv", std::ios::binary);
-  std::string text((std::istreambuf_iterator<char>(f)), {});
-  gpu_blocks = arch::nemochonk::gpu_blocks_per_card(text);
-  std::istringstream input(text);
-  Index idx;
-  Spec s;
-  while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha) {
-    int layer = 40;
-    if (s.key.starts_with("blk.")) {
-      auto end = s.key.find('.', 4);
-      layer = std::stoi(s.key.substr(4, end - 4));
-      s.key.erase(0, end + 1);
-    }
-    idx.at(layer).push_back(s);
-  }
-  return idx;
-}
-std::vector<Spec> read_mtp_index(const std::string &dir) {
-  std::ifstream f(dir + "/mtp.tsv", std::ios::binary);
-  std::string text((std::istreambuf_iterator<char>(f)), {});
-  ensure(digest(text.data(), text.size()) == "00b5f01de6e69769ec9372bf00ffacc7a45f29a8e2749c56f397d1b91ed94e87",
-         "unsupported MTP index");
-  std::istringstream input(text);
-  std::vector<Spec> tensors;
-  Spec s;
-  while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha)
-    tensors.push_back(s);
-  return tensors;
-}
-
 // DPAS expects VNNI tiles. Stream the 1.5 GiB output projection by row slices
 // into the final packed allocation rather than retaining a second full head.
 void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
@@ -201,7 +109,7 @@ void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
     // Experimental W8A16. Quantise only aligned BF16 projections. FP32
     // router parameters, indexer, embeddings, shared and routed experts
     // stay in the original representations. Limit host staging by tile.
-    const bool w8 = int8_projection(s.key, t.bf16, s.n, enabled("XEN_NEMO_INT8"));
+    const bool w8 = int8_projection(s.key, t.bf16, s.n, prefill_option("XEN_NEMO_INT8"));
     if (w8)
       t.row_scale = l.alloc<float>(s.n);
     auto dst = l.alloc<uint8_t>(w8 ? s.bytes / 2 : s.bytes);
@@ -337,37 +245,14 @@ struct Phase {
     }
   }
 };
-using HotMap = std::array<std::vector<int>, 40>;
-HotMap hot_map(const Index &index) {
-  HotMap map;
-  const char *path = std::getenv("XEN_NEMO_HOT_MAP");
-  if (!path || !*path)
-    return map;
-  std::ifstream in(path);
-  ensure(bool(in), "cannot open hot expert map");
-  while (in >> std::ws && !in.eof()) {
-    int layer, expert;
-    ensure(bool(in >> layer >> expert) && unsigned(layer) < map.size() && unsigned(expert) < 512, "invalid hot expert");
-    auto &list = map[layer];
-    if (list.empty())
-      ensure(std::any_of(index[layer].begin(), index[layer].end(), [](const Spec &s) {
-        return s.key == "ffn_up_exps.weight" && s.sha == "-" && s.type == "MXFP4";
-      }), "hot map references a non-host layer");
-    ensure(std::find(list.begin(), list.end(), expert) == list.end(), "duplicate hot expert");
-    list.push_back(expert);
-  }
-  ensure(!in.bad(), "hot map read error");
-  return map;
-}
-
 constexpr size_t mx_bytes = MtpExperts::stack_bytes / 512;
-constexpr size_t hot_per_row = (MtpExperts::scratch_bytes + routes * latent * sizeof(float));
+static_assert(MtpExperts::scratch_bytes == kMtpScratchBytes);
 struct HotExperts {
   std::array<int, 512> slots;
   int *map;
   float *cold;
   MtpExperts gpu{};
-  const bool cpu_act = enabled("XEN_NEMO_HOT_CPU_ACT");
+  const bool cpu_act = prefill_option("XEN_NEMO_HOT_CPU_ACT");
   std::vector<float> mid, result, merged;
   std::optional<sycl::event> activation_ready;
   HotExperts(Layer &l, const std::vector<int> &list) {
@@ -473,9 +358,9 @@ struct Block {
   std::vector<float> h_in, h_out;
   std::vector<int> h_ids;
   std::vector<float> h_weights;
-  HostPrefill host_prefill{enabled("XEN_NEMO_HOST_EIGHT"), enabled("XEN_NEMO_HOST_COUNT"),
-                                 enabled("XEN_NEMO_HOST_FUSED"), false, enabled("XEN_NEMO_HOST_PANEL")};
-  const bool fuse_streams = enabled("XEN_NEMO_FUSE_STREAMS");
+  HostPrefill host_prefill{prefill_option("XEN_NEMO_HOST_EIGHT"), prefill_option("XEN_NEMO_HOST_COUNT"),
+                                 prefill_option("XEN_NEMO_HOST_FUSED"), false, prefill_option("XEN_NEMO_HOST_PANEL")};
+  const bool fuse_streams = prefill_option("XEN_NEMO_FUSE_STREAMS");
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
         bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
@@ -488,7 +373,7 @@ struct Block {
       else if (std::string_view(flag) == "wide")
         l.router_min_rows = 5;
     }
-    if (other && enabled("XEN_NEMO_TP_BACKBONE")) {
+    if (other && prefill_option("XEN_NEMO_TP_BACKBONE")) {
       peer = std::make_unique<Layer>(*other, i, ctx, peer_pool);
       l.peer = peer.get();
     }
@@ -573,7 +458,7 @@ struct Block {
       }
       experts = std::make_unique<Experts>(stage ? stage->owner : q, prefix + "up_exps.weight.i4",
                                           prefix + "down_exps.weight.i4", up, down,
-                                          enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr, enabled("XEN_NEMO_EP"),
+                                          prefill_option("XEN_NEMO_TP_EXPERTS") ? other : nullptr, prefill_option("XEN_NEMO_EP"),
                                           pool, peer_pool, configured_expert_switch());
     }
   }
@@ -758,14 +643,7 @@ struct Draft {
   std::vector<uint16_t> staging;
   Draft(Layer &head, const std::string &dir, bool v4) : staging(head.capacity * dim) {
     const auto tensors = read_mtp_index(dir);
-    constexpr size_t bytes = 1872648192;
-    std::ifstream bin(dir + "/mtp.bin", std::ios::binary | std::ios::ate);
-    ensure(bin.tellg() == std::streampos(bytes), "MTP length");
-    data.resize(bytes);
-    bin.seekg(0);
-    ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
-               digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
-           "MTP digest");
+    data = read_mtp_weights(dir);
     block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), v4,
                                     std::vector<int>{}, nullptr, head.scratch);
     if (block->gpu_mtp) {
@@ -834,46 +712,6 @@ struct Draft {
   }
 };
 } // namespace
-Placement plan_placement(const std::string &dir, const std::string &mtp) {
-  Placement plan;
-  plan.tp = enabled("XEN_NEMO_TP_BACKBONE");
-  plan.split_prefill = enabled("XEN_NEMO_SPLIT_PREFILL");
-  ensure(!plan.split_prefill || plan.tp, "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
-  plan.tp_experts = enabled("XEN_NEMO_TP_EXPERTS");
-  plan.whole_experts = plan.tp_experts && enabled("XEN_NEMO_EP");
-  plan.tp_gdp = plan.tp && enabled("XEN_NEMO_INT8") && enabled("XEN_NEMO_TP_GDP");
-  const auto index = read_index(dir, plan.gpu_blocks);
-  const auto hot = hot_map(index);
-  for (size_t i = 0; i < hot.size(); ++i)
-    if (!hot[i].empty()) {
-      plan.hot[i / 20] += hot[i].size();
-      plan.hot_scratch[i / 20] += std::max(kRows, configured_prefill_rows()) * hot_per_row + 512 * sizeof(int);
-    }
-  const bool int8 = enabled("XEN_NEMO_INT8");
-  auto count = [&](int card, const std::vector<Spec> &tensors, bool trunk = false) {
-    for (const auto &s : tensors) {
-      const auto bytes = dense_bytes(s.key, s.type == "BF16", s.n, s.e, s.bytes, int8);
-      if ((s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) ||
-          trunk_plane(s.key, s.type == "BF16", s.n, s.k, s.e, trunk && plan.tp)) {
-        plan.dense[0] += bytes / 2;
-        plan.dense[1] += bytes / 2;
-        if (trunk && plan.split_prefill)
-          plan.dense[card] += bytes / 2;
-      } else {
-        plan.dense[card] += bytes;
-      }
-    }
-  };
-  for (size_t i = 0; i < index.size(); ++i)
-    count(i < 20 ? 0 : 1, index[i], i < 40); // the shared output head is at index 40
-  if (!mtp.empty()) {
-    count(1, read_mtp_index(mtp));
-    const int n = static_cast<int>(draft_ids().size());
-    plan.dense[1] += dense_bytes("output.weight", true, n, 1, size_t(n) * dim * 2, int8);
-  }
-  return plan;
-}
-
 namespace sx = sycl::ext::oneapi::experimental;
 struct Model::Impl {
   // Both KV prefixes stay in place. The host stores GDP state and, for
@@ -883,10 +721,10 @@ struct Model::Impl {
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
-  const bool detailed = enabled("XEN_NEMO_EVENTS");
-  const bool trace = enabled("XEN_NEMO_PREFILL_TRACE");
-  const bool sync_copies = enabled("XEN_NEMO_SYNC_COPIES");
-  const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
+  const bool detailed = prefill_option("XEN_NEMO_EVENTS");
+  const bool trace = prefill_option("XEN_NEMO_PREFILL_TRACE");
+  const bool sync_copies = prefill_option("XEN_NEMO_SYNC_COPIES");
+  const bool profile = detailed || prefill_option("XEN_NEMO_PROFILE");
   KernelTimes times[2][2], draft_kernels;
   KernelTimes peer_draft, peer_times[2][2];
   Phase draft_phase;
@@ -1089,16 +927,16 @@ struct Model::Impl {
   using Streams = std::array<float, dim * 3>;
   const int outer;
   float *alternate = nullptr, *consumer_slot = nullptr;
-  BatchOverlap overlap_plan[2]{};
+  OverlapPlan overlap_plan{};
   const int batch = configured_prefill_rows();
   const int row_capacity = std::max(kRows, batch);
   std::vector<Streams> transfer = std::vector<Streams>(row_capacity);
   std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(outer * dim);
   int *d_pick = nullptr;
   Winner *d_winners = nullptr;
-  bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
-  const bool serial = enabled("XEN_NEMO_SERIAL");
-  const bool split_host_team = enabled("XEN_NEMO_HOST_SPLIT_TEAM");
+  bool device_pick = !prefill_option("XEN_NEMO_HOST_PICK");
+  const bool serial = prefill_option("XEN_NEMO_SERIAL");
+  const bool split_host_team = prefill_option("XEN_NEMO_HOST_SPLIT_TEAM");
   bool device_verify = false;
   bool wide_handoff = false;
   std::vector<float> row;
@@ -1109,17 +947,11 @@ struct Model::Impl {
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");
-    const bool overlap = enabled("XEN_NEMO_OVERLAP_BATCHES");
-    if (overlap)
-      ensure(batch < outer && outer >= 1024 && !serial && !detailed && !capture &&
-                 enabled("XEN_NEMO_SPLIT_PREFILL") && enabled("XEN_NEMO_HOST_WORKER") &&
-                 !enabled("XEN_NEMO_TP_EXPERTS") && !enabled("XEN_NEMO_STAGE"),
-             "XEN_NEMO_OVERLAP_BATCHES requires pipelined split prefill with layer-owned experts, "
-             "host workers and no staging, graphs or event profiling");
-    const bool int8 = enabled("XEN_NEMO_INT8");
+    const bool overlap = prefill_option("XEN_NEMO_OVERLAP_BATCHES");
+    const bool int8 = prefill_option("XEN_NEMO_INT8");
     std::fprintf(stderr, "NemoChonk prefill window=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
-                 outer, int8 && enabled("XEN_NEMO_DENSE_A8"), enabled("XEN_NEMO_EXPERT_A8"),
-                 enabled("XEN_NEMO_STAGE"), enabled("XEN_NEMO_GDP_CHUNK"));
+                 outer, int8 && prefill_option("XEN_NEMO_DENSE_A8"), prefill_option("XEN_NEMO_EXPERT_A8"),
+                 prefill_option("XEN_NEMO_STAGE"), prefill_option("XEN_NEMO_GDP_CHUNK"));
     if (int8)
       std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 decode activations\n");
     std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
@@ -1133,12 +965,12 @@ struct Model::Impl {
            "expected matching dual B60 or B70 devices (28 GPU blocks require B70s), got " + first + " and " + second);
     std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
-    const bool tp = enabled("XEN_NEMO_TP_BACKBONE") || enabled("XEN_NEMO_TP_EXPERTS");
+    const bool tp = prefill_option("XEN_NEMO_TP_BACKBONE") || prefill_option("XEN_NEMO_TP_EXPERTS");
     ensure(!tp || !capture, "TP2 backbone requires eager execution");
-    if (enabled("XEN_NEMO_SPLIT_PREFILL")) {
-      ensure(enabled("XEN_NEMO_TP_BACKBONE"), "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
+    if (prefill_option("XEN_NEMO_SPLIT_PREFILL")) {
+      ensure(prefill_option("XEN_NEMO_TP_BACKBONE"), "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
       std::fprintf(stderr, "NemoChonk backbone prefill=layer decode=tp2 experts=%s\n",
-                   enabled("XEN_NEMO_TP_EXPERTS") ? "distributed" : "layer");
+                   prefill_option("XEN_NEMO_TP_EXPERTS") ? "distributed" : "layer");
     }
     queues.reserve(tp ? 4 : 2);
     ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
@@ -1151,22 +983,22 @@ struct Model::Impl {
       // Only a shared context can submit cross-device USM copies with
       // event dependencies. Keep the staged diagnostic and graph paths.
       wide_handoff = !serial && !detailed && !capture && batch > 128;
-      device_verify = !serial && !detailed && !capture && enabled("XEN_NEMO_VERIFY_DEVICE");
+      device_verify = !serial && !detailed && !capture && prefill_option("XEN_NEMO_VERIFY_DEVICE");
       sycl::context shared(dev);
       for (int i = 0; i < (tp ? 4 : 2); ++i)
         queues.emplace_back(shared, dev[i % 2], props);
       std::fprintf(stderr, "NemoChonk TP2 dense=%d experts=%d, layer-owned state\n",
-                   enabled("XEN_NEMO_TP_BACKBONE"), enabled("XEN_NEMO_TP_EXPERTS"));
+                   prefill_option("XEN_NEMO_TP_BACKBONE"), prefill_option("XEN_NEMO_TP_EXPERTS"));
     } else {
       for (auto &d : dev)
         queues.emplace_back(d, props);
     }
-    if (enabled("XEN_NEMO_VERIFY_DEVICE"))
+    if (prefill_option("XEN_NEMO_VERIFY_DEVICE"))
       std::fprintf(stderr, "NemoChonk verification transfer=%s\n", device_verify ? "device" : "host");
     if (batch > kRows)
       for (size_t i = 0; i < queues.size(); ++i)
         pools[i] = std::make_unique<StageScratch>(queues[i], batch);
-    if (enabled("XEN_NEMO_OVERLAP_EP") && enabled("XEN_NEMO_TP_EXPERTS") && enabled("XEN_NEMO_EP") &&
+    if (prefill_option("XEN_NEMO_OVERLAP_EP") && prefill_option("XEN_NEMO_TP_EXPERTS") && prefill_option("XEN_NEMO_EP") &&
         !serial && !detailed) {
       for (int i = 0; i < 2; ++i)
         expert_stages[i] = std::make_unique<ExpertStage>(queues[i], queues[3 - i], row_capacity);
@@ -1174,24 +1006,13 @@ struct Model::Impl {
     }
     const auto hot = hot_map(idx);
     if (overlap) {
-      for (int card = 0; card < 2; ++card) {
-        const int start = card * 20;
-        std::vector<int> host;
-        for (int j = start; j < start + 20; ++j) {
-          ensure(hot[j].empty(), "XEN_NEMO_OVERLAP_BATCHES cannot share hot expert scratch");
-          for (const auto &s : idx[j])
-            if (s.key == "ffn_up_exps.weight" && s.sha == "-")
-              host.push_back(j);
-        }
-        ensure(host.size() == 2 && host[1] + 2 < start + 20,
-               "XEN_NEMO_OVERLAP_BATCHES requires two host expert layers followed by a GPU suffix on each card");
-        overlap_plan[card] = {start, host[0], host[1], start + 20};
+      overlap_plan = plan_overlap(idx, hot, batch, outer, capture);
+      for (const auto &plan : overlap_plan)
         std::fprintf(stderr, "NemoChonk overlapping prefill card=%d host=%d,%d gpu_suffix=%d..%d\n",
-                     card, host[0], host[1], host[1] + 1, start + 19);
-      }
+                     plan.begin / 20, plan.first, plan.second, plan.second + 1, plan.end - 1);
     }
     const int keep = configured_stage_keep();
-    if (enabled("XEN_NEMO_STAGE")) {
+    if (prefill_option("XEN_NEMO_STAGE")) {
       ensure(!std::any_of(hot.begin(), hot.end(), [](const auto &v) { return !v.empty(); }),
              "XEN_NEMO_STAGE requires an empty hot map");
       if (keep)
@@ -1205,7 +1026,7 @@ struct Model::Impl {
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
                                   tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get(),
                                   expert_stages[i / 20].get());
-      if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
+      if (!b->h_in.empty() && !b->hot && prefill_option("XEN_NEMO_STAGE")) {
         auto &stage = staging[i / 20];
         if (!stage)
           stage = std::make_unique<PrefillStage>(b->l.q, row_capacity);
@@ -1213,7 +1034,7 @@ struct Model::Impl {
         if (keep)
           b->cache = std::make_unique<PrefillStage::Cache>(b->l, row_capacity, keep);
       }
-      if (!b->h_in.empty() && enabled("XEN_NEMO_HOST_WORKER")) {
+      if (!b->h_in.empty() && prefill_option("XEN_NEMO_HOST_WORKER")) {
         auto &worker = workers[i / 20];
         if (!worker)
           worker = std::make_unique<HostWorker>();
@@ -1239,7 +1060,7 @@ struct Model::Impl {
     }
     head = std::make_unique<Layer>(queues[1], 40, ctx, pools[1].get());
     for (auto s : idx[40]) {
-      if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
+      if (s.key == "output.weight" && prefill_option("XEN_NEMO_TP_HEAD")) {
         ensure(device_pick, "TP head requires device picks");
         ensure(s.n == vocab_size && s.k == dim && s.type == "BF16", "unsupported output matrix");
         peer_head = std::make_unique<Layer>(queues[0], 40, ctx);
@@ -1649,7 +1470,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
   if (!mtp.empty()) {
     ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
-    if (!impl->draft->block->gpu_mtp && enabled("XEN_NEMO_HOST_WORKER")) {
+    if (!impl->draft->block->gpu_mtp && prefill_option("XEN_NEMO_HOST_WORKER")) {
       auto &worker = impl->workers[1];
       if (!worker)
         worker = std::make_unique<HostWorker>();

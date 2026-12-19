@@ -26,7 +26,7 @@ int snapshots(const serve::Options &o) {
 }
 void check(const serve::Options &o) {
   if (o.tp != 2 || o.card != 0)
-    throw serve::OptionError("NemoChonk requires a fixed layer split over devices 0 and 1");
+    throw serve::OptionError("NemoChonk requires --tp 2 on devices 0 and 1");
   if (o.kv != "fp16" && o.kv != "int8-v4")
     throw serve::OptionError("NemoChonk Preview supports --kv fp16 or int8-v4");
   if (o.slots != 1 || !context_supported(o.context, 128))
@@ -50,14 +50,23 @@ public:
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 0.; }
-  bool layer_split() const override { return true; }
+  bool layer_split() const override {
+    // A hybrid prompt can be layer-owned while decode still runs TP2.
+    using ::xenithium::nemochonk::prefill_option;
+    return !prefill_option("XEN_NEMO_TP_BACKBONE") && !prefill_option("XEN_NEMO_TP_EXPERTS") &&
+           !prefill_option("XEN_NEMO_TP_HEAD");
+  }
   std::string drafter() const override { return model_.draft_depth(1) ? "mtp" : "none"; }
   std::vector<server::Device> devices() const override {
     std::vector<server::Device> result;
     for (auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
-      auto bytes = d.get_info<sycl::info::device::global_mem_size>();
-      result.push_back(
-          {d.get_info<sycl::info::device::name>(), bytes, 24, {}, d.get_info<sycl::info::device::driver_version>()});
+      const auto name = d.get_info<sycl::info::device::name>();
+      const auto bytes = d.get_info<sycl::info::device::global_mem_size>();
+      const auto pci_id = d.has(sycl::aspect::ext_intel_device_id)
+                              ? d.get_info<sycl::ext::intel::info::device::device_id>() : 0u;
+      const auto *spec = util::identify_card(pci_id, name, 0, bytes).spec;
+      result.push_back({name, bytes, util::nominal_vram_gb(spec, bytes), {},
+                        d.get_info<sycl::info::device::driver_version>()});
     }
     return result;
   }
@@ -77,7 +86,8 @@ public:
 std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
   check(o);
   constexpr double gib = 1073741824.;
-  const auto placement = ::xenithium::nemochonk::plan_placement(cfg.dir(), o.mtp);
+  const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
+  const auto placement = ::xenithium::nemochonk::plan_placement(cfg.dir(), o.mtp, window, o.graphs);
   const int gpu = placement.gpu_blocks;
   const int cpu = 14 - gpu;
   serve::MemPlan p;
@@ -104,7 +114,6 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
   // Count the prefill-only cache separately from always-resident decode experts.
   p.scratch_gib += cpu * ::xenithium::nemochonk::PrefillStage::cache_bytes(rows, keep) / gib;
-  const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
   // Per-card maximum: one alternate residual on the producer, and also
   // one on the consumer with XEN_NEMO_OVERLAP_BATCHES. Never two on one card.
   if (window >= 1024 && rows < window)

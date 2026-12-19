@@ -10,8 +10,6 @@ namespace xenithium::arch::nemochonk {
 // SafeTensors. Pass an empty model::Checkpoint to Arch::validate and budget.
 model::ArchEntry entry();
 
-// Validate the exact tensor layout before trusting offsets or placement.
-int gpu_blocks_per_card(std::string_view index);
 inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   auto both = [&](std::string_view sku) { return a.find(sku) != a.npos && b.find(sku) != b.npos; };
   // Some UMD versions report the card only by its PCI id, "Intel(R) Graphics [0xe223]" / "[0xe211]",

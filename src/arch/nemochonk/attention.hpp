@@ -19,7 +19,7 @@ struct PackedKV {
   float *ks{};
   bf16 *vs{};
   void allocate(Layer &l);
-  void append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const;
+  sycl::event append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const;
   float key(int p, int i) const { return float(keys[p * 256 + i]) * ks[p]; }
   float value(int p, int i) const {
     const int code = (values[p * 128 + i / 2] >> (4 * (i & 1))) & 15;

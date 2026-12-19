@@ -8,6 +8,7 @@
 
 namespace xenithium::nemochonk {
 
+class KernelTimes;
 struct Experts {
   // Load both 512-expert stacks from signed g128 .i4 files, verifying their
   // SHA-256 digests during upload. The queue must be in order.
@@ -20,7 +21,8 @@ struct Experts {
   // One token. All arguments are device-accessible USM on the same queue.
   // ids[10] are indices in [0,512). weights[10] already include the router's
   // normalization and routed scale. latent[768] and out[768] may alias.
-  void step(const float *latent, const int *ids, const float *weights, float *out, int rows = 1);
+  void step(const float *latent, const int *ids, const float *weights, float *out, int rows = 1,
+            KernelTimes *events = nullptr);
 
 private:
   struct Impl;

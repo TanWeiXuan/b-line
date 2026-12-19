@@ -157,9 +157,9 @@ void write_streams(Layer &l, float *s, const char *mix, const char *write, const
   });
 }
 // Bias adjusts selection only. Unbiased sigmoid scores receive normalized mass.
-void route(Layer &l, const float *all_logits, int *all_ids, float *all_weights, int rows) {
+sycl::event route(Layer &l, const float *all_logits, int *all_ids, float *all_weights, int rows) {
   auto bias = l.param("exp_probs_b.bias");
-  l.q.submit([&](sycl::handler &h) {
+  return l.q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> scores(512, h);
     h.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> it) {
       int j = it.get_local_id(0);
@@ -305,7 +305,7 @@ struct Block {
   }
   void router(int rows) {
     l.mv("ffn_gate_inp.weight", skip, logits, rows);
-    route(l, logits, ids, weights, rows);
+    l.record(route(l, logits, ids, weights, rows), "route");
     l.mv("ffn_latent_down.weight", skip, z, rows);
   }
   sycl::event readback(int rows) {
@@ -338,10 +338,10 @@ struct Block {
     if (gpu_mtp) {
       ensure(rows == 1, "MTP experts require one row");
       router(rows);
-      gpu_mtp->step(l.q, z, ids, weights, reduced);
+      gpu_mtp->step(l.q, z, ids, weights, reduced, l.events);
     } else if (experts) {
       router(rows);
-      experts->step(z, ids, weights, reduced, rows);
+      experts->step(z, ids, weights, reduced, rows, l.events);
     }
     l.mv(moe ? "ffn_up_shexp.weight" : "ffn_up.weight", x, hidden, rows);
     auto h = hidden;
@@ -452,7 +452,7 @@ struct Draft {
     }
     b.l.q.memcpy(history, history + rows * dim, dim * sizeof(float));
   }
-  void propose(const float *h, int32_t token, int pos) {
+  void propose(const float *h, int32_t token, int pos, Phase *phase) {
     project(h, &token, 1);
     auto &b = *block;
     auto &l = b.l;
@@ -464,7 +464,7 @@ struct Draft {
     b.att->step(l, b.x, y, pos);
     l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
     l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
-    b.feed(1, nullptr, ready);
+    b.feed(1, phase, ready);
     l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
     l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
   }
@@ -478,7 +478,10 @@ struct Model::Impl {
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
-  const bool profile = enabled("XEN_NEMO_PROFILE");
+  const bool detailed = enabled("XEN_NEMO_EVENTS");
+  const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
+  KernelTimes times[2][2], draft_kernels;
+  Phase draft_phase;
   Phase phases[2][2];
   bool decoding = false;
   int depth = 0, verifying = 0;
@@ -491,6 +494,14 @@ struct Model::Impl {
       for (int c = 0; c < 2; ++c)
         for (int d = 0; d < 2; ++d)
           phases[c][d].report(c, d ? "decode" : "prefill");
+    if (detailed) {
+      for (int c = 0; c < 2; ++c)
+        for (int d = 0; d < 2; ++d)
+          times[c][d].report(c, d ? "decode" : "prefill");
+      draft_kernels.report(1, "draft");
+      std::fprintf(stderr, "NemoChonk draft proposals=%lld host_ms=%.3f readback_ms=%.3f\n",
+                   static_cast<long long>(draft_phase.rows), draft_phase.host * 1000, draft_phase.readback * 1000);
+    }
   }
   Mapping base;
   int ctx, pos = 0;
@@ -507,6 +518,16 @@ struct Model::Impl {
   void stage(int card, int position, int rows, Phase *phase) {
     float *x = stream[card];
     const int end = (card + 1) * 20;
+    if (detailed) {
+      auto *events = &times[card][decoding];
+      for (int i = card * 20; i < end; ++i)
+        blocks[i]->l.events = events;
+      if (card == 1) {
+        head->events = events;
+        if (draft)
+          draft->block->l.events = events;
+      }
+    }
     auto eligible = [&](int i) {
       const auto &b = blocks[i];
       return b->gdp && (!b->moe || b->experts);
@@ -595,8 +616,14 @@ struct Model::Impl {
     std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
     queues.reserve(2);
-    for (auto &d : dev)
-      queues.emplace_back(d, sycl::property::queue::in_order{});
+    ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
+    for (auto &d : dev) {
+      if (detailed)
+        queues.emplace_back(
+            d, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
+      else
+        queues.emplace_back(d, sycl::property::queue::in_order{});
+    }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4);
@@ -677,7 +704,7 @@ struct Model::Impl {
       // Greedy requests need only the smallest index of the maximum. Reserve
       // -1 for any non-finite logit. Fetch the full row lazily for sampling.
       auto *picks = d_pick;
-      queues[1].parallel_for(sycl::nd_range<1>(vocab_size, 256), [=](sycl::nd_item<1> it) {
+      auto first_pick = queues[1].parallel_for(sycl::nd_range<1>(vocab_size, 256), [=](sycl::nd_item<1> it) {
         int i = it.get_global_id(0);
         float v = logits[i];
         auto g = it.get_group();
@@ -686,7 +713,8 @@ struct Model::Impl {
         if (!it.get_local_id(0))
           picks[it.get_group(0)] = j;
       });
-      queues[1].parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
+      head->record(first_pick, "pick");
+      auto final_pick = queues[1].parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
         auto g = it.get_group();
         int j = vocab_size;
         float v = -INFINITY;
@@ -706,6 +734,7 @@ struct Model::Impl {
         if (!it.get_local_id(0))
           picks[1024] = k;
       });
+      head->record(final_pick, "pick");
       queues[1].memcpy(&best, d_pick + 1024, sizeof(best)).wait_and_throw();
       ensure(unsigned(best) < vocab_size, "non-finite logit");
       return;
@@ -774,12 +803,20 @@ struct Model::Impl {
     ensure(depth && pos > 0 && count >= 0 && count <= depth && !verifying, "invalid draft request");
     std::vector<int32_t> result;
     const auto start = Phase::Clock::now();
+    // Attribute recursive proposals (including their use of the shared
+    // output matrix) separately from target verification and KV repair.
+    if (detailed)
+      head->events = draft->block->l.events = &draft_kernels;
     for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
-      draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i);
+      draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i, detailed ? &draft_phase : nullptr);
       head->mv("output.weight", draft->recursive, gpu_logits);
       select(gpu_logits);
       token = best;
       result.push_back(token);
+    }
+    if (detailed) {
+      draft_phase.rows += result.size();
+      head->events = draft->block->l.events = &times[1][decoding];
     }
     if (!result.empty())
       draft_time += Phase::seconds(start);
@@ -793,7 +830,8 @@ struct Model::Impl {
     pending = -1;
   }
 };
-Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth, bool v4)
+Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
+             bool v4)
     : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4)) {
   if (!mtp.empty()) {
     ensure(!snapshots && !graphs, "MTP requires eager execution without prefix cache");

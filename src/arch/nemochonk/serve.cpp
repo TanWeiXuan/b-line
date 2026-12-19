@@ -32,7 +32,7 @@ void check(const serve::Options &o) {
     throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128. No external "
                              "drafter, vision or KV spill.");
   if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context)
-    throw serve::OptionError("NemoChonk has one fixed FP16 cache at --context");
+    throw serve::OptionError("NemoChonk has one fixed KV cache at --context");
 }
 class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
@@ -130,7 +130,7 @@ serve::BackendEntry serve_entry() {
           {"nemochonk"},
           [](const serve::Options &o, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> {
             check(o);
-            std::fprintf(stderr, "NemoChonk: fixed FP16 K/V+indexer, FP32 recurrence, signed INT4 target overlays\n");
+            std::fprintf(stderr, "NemoChonk: FP16 indexer, FP32 recurrence, signed INT4 target overlays\n");
             return std::make_unique<Backend>(o);
           },
           plan,

@@ -1,5 +1,5 @@
 #pragma once
-#include <sycl/sycl.hpp>
+#include "events.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <string>
 #include <unordered_map>
@@ -23,6 +23,11 @@ struct Tensor {
 struct Layer {
   sycl::queue &q;
   int id, ctx;
+  KernelTimes *events = nullptr;
+  void record(const sycl::event &ev, const char *op) const {
+    if (events)
+      events->add(ev, op);
+  }
   std::vector<void *> owned;
   sycl::ext::oneapi::bfloat16 *converted = nullptr;
   std::unordered_map<std::string, Tensor> tensors;

@@ -116,7 +116,7 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
 
   // Three raw samples per channel. The newest sample uses tap 3. Each
   // Q/K group spans one head, so the normalization is entirely local.
-  l.q.parallel_for(sycl::nd_range<1>(channels, key), [=](sycl::nd_item<1> it) {
+  auto conv_event = l.q.parallel_for(sycl::nd_range<1>(channels, key), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_linear_id();
     const float *w = conv + 4 * i;
     // Three projection planes, each row-major. Keep this channel's rolling
@@ -156,12 +156,14 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
     history[channels + i] = x1;
     history[2 * channels + i] = x2;
   });
+  l.record(conv_event, "gdp_conv");
 
   // Each subgroup owns one [head, value] row. Keep the 128 coefficients
   // in registers across all three updates. Padding V to a square state
   // would add 64 independent, permanently zero rows per head.
   constexpr int lanes = 16, span = key / lanes;
-  l.q.parallel_for(sycl::nd_range<1>(v_width * lanes, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+  auto state_event = l.q.parallel_for(sycl::nd_range<1>(v_width * lanes, 128),
+                                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
     const auto sg = it.get_sub_group();
     const int lane = sg.get_local_linear_id();
     const int row = it.get_group_linear_id() * (128 / lanes) + sg.get_group_linear_id();
@@ -199,14 +201,16 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
     for (int i = 0; i < span; ++i)
       s[i * lanes] = acc[i];
   });
+  l.record(state_event, "gdp_state");
 
   // Apply the output gate before per-head RMS normalization.
-  l.q.parallel_for(sycl::nd_range<1>(rows * v_width, value), [=](sycl::nd_item<1> it) {
+  auto norm_event = l.q.parallel_for(sycl::nd_range<1>(rows * v_width, value), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_linear_id();
     const float y = result[i];
     const float ss = sycl::reduce_over_group(it.get_group(), y * y, sycl::plus<float>());
     result[i] = y * sycl::rsqrt(ss / value + 1e-5f) * norm[i % v_width];
   });
+  l.record(norm_event, "gdp_norm");
   l.mv("attn_output.weight", result, out, rows);
   next_ += rows;
 }

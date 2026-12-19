@@ -43,11 +43,11 @@ void layer_norm(sycl::queue &q, const float *x, const float *scale, const float 
 
 // One sub-group per live key. ReLU precedes the signed per-head weights.
 // Sortable uint32 keys allow reuse of B-Line's radix selector for signed scores.
-void index_scores(sycl::queue &q, const float *query, const sycl::half *keys, const float *weights, uint32_t *ranks,
-                  int pos, int rows, int stride) {
+sycl::event index_scores(sycl::queue &q, const float *query, const sycl::half *keys, const float *weights,
+                         uint32_t *ranks, int pos, int rows, int stride) {
   constexpr int rows_per_group = kWG / kSG;
   const size_t groups = (pos + rows + rows_per_group - 1) / rows_per_group;
-  q.parallel_for(sycl::nd_range<1>(rows * groups * kWG, kWG),
+  return q.parallel_for(sycl::nd_range<1>(rows * groups * kWG, kWG),
                  [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
                    const auto sg = it.get_sub_group();
                    const int r = it.get_group_linear_id() / groups;
@@ -75,9 +75,9 @@ void index_scores(sycl::queue &q, const float *query, const sycl::half *keys, co
                  });
 }
 
-void select_tokens(sycl::queue &q, const uint32_t *ranks, int32_t *selected, int pos, int rows, int stride) {
+sycl::event select_tokens(sycl::queue &q, const uint32_t *ranks, int32_t *selected, int pos, int rows, int stride) {
   namespace tk = xenithium::kernels::topk;
-  q.submit([&](sycl::handler &h) {
+  return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t> hist(512, h);
     sycl::local_accessor<int32_t> scratch(8, h);
     h.parallel_for(sycl::nd_range<1>(rows * tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
@@ -98,9 +98,9 @@ void select_tokens(sycl::queue &q, const uint32_t *ranks, int32_t *selected, int
 // both the local and cross-segment normalisation numerically stable.
 template <class Cache>
 void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *selected, int pos, int rows,
-            float *partials, float *result) {
+            float *partials, float *result, KernelTimes *events) {
   const int segments = selected ? kTop / kSegment : pos / kSegment + 1;
-  q.submit([&](sycl::handler &h) {
+  auto att = q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float> scores(kSegment, h);
     sycl::local_accessor<int32_t> positions(kSegment, h);
     h.parallel_for(sycl::nd_range<1>(rows * kHeads * segments * kWG, kWG),
@@ -148,9 +148,11 @@ void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *sele
                      }
                    });
   });
+  if (events)
+    events->add(att, "attention");
   if (segments == 1)
     return;
-  q.parallel_for(sycl::range<1>(rows * kHeads * kDim), [=](sycl::id<1> id) {
+  auto merge = q.parallel_for(sycl::range<1>(rows * kHeads * kDim), [=](sycl::id<1> id) {
     const int i = id[0];
     const float *p = partials + (i / kDim) * segments * kPartial;
     float maximum = p[kDim];
@@ -164,6 +166,8 @@ void attend(sycl::queue &q, const float *query, Cache cache, const int32_t *sele
     }
     result[i] = sum / denom;
   });
+  if (events)
+    events->add(merge, "attention_merge");
 }
 
 } // namespace
@@ -178,9 +182,9 @@ void PackedKV::allocate(Layer &l) {
 // Match QSA's int8-v4 quantizer. Each subgroup covers one 32-value group,
 // with adjacent dimensions packed by the same lane. Every append replaces
 // both scales and codes, including rewrites after speculative rollback.
-void PackedKV::append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const {
+sycl::event PackedKV::append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const {
   const auto out = *this;
-  q.submit([&](sycl::handler &h) {
+  return q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float> inv(9, h);
     h.parallel_for(sycl::nd_range<1>(rows * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
       namespace math = sycl::ext::intel::math;
@@ -249,16 +253,17 @@ void Attention::append(Layer &l, const float *x, int pos, int rows) {
   l.mv("attn_k.weight", x, key_, rows);
   l.mv("attn_v.weight", x, value_, rows);
   if (packed_.keys) {
-    packed_.append(l.q, key_, value_, pos, rows);
+    l.record(packed_.append(l.q, key_, value_, pos, rows), "kv_store");
   } else {
     auto *keys = half_.keys + pos * kDim;
     auto *values = half_.values + pos * kDim;
     const auto *key = key_;
     const auto *value = value_;
-    l.q.parallel_for(sycl::range<1>(rows * kDim), [=](sycl::id<1> i) {
+    auto store = l.q.parallel_for(sycl::range<1>(rows * kDim), [=](sycl::id<1> i) {
       keys[i] = sycl::half(key[i]);
       values[i] = sycl::half(value[i]);
     });
+    l.record(store, "kv_store");
   }
   l.mv("indexer.attn_k.weight", x, index_key_, rows);
   layer_norm<kIndexDim>(l.q, index_key_, l.param("indexer.k_norm.weight"), l.param("indexer.k_norm.bias"),
@@ -281,13 +286,14 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     const bool sparse = start >= kTop;
     const int n = sparse ? rows - r : std::min(rows - r, kSegment - start % kSegment);
     if (sparse) {
-      index_scores(l.q, index_query_ + r * kIndexHeads * kIndexDim, index_keys_, head_weights_ + r * kIndexHeads,
-                   ranks_, start, n, l.ctx);
-      select_tokens(l.q, ranks_, selected_, start, n, l.ctx);
+      auto scores = index_scores(l.q, index_query_ + r * kIndexHeads * kIndexDim, index_keys_,
+                                 head_weights_ + r * kIndexHeads, ranks_, start, n, l.ctx);
+      l.record(scores, "index_scores");
+      l.record(select_tokens(l.q, ranks_, selected_, start, n, l.ctx), "index_select");
     }
     auto run = [&](auto cache) {
       attend(l.q, query_ + r * kHeads * kDim, cache, sparse ? selected_ : nullptr, start, n, partials_,
-             result_ + r * kHeads * kDim);
+             result_ + r * kHeads * kDim, l.events);
     };
     if (packed_.keys)
       run(packed_);

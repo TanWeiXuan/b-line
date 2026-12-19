@@ -83,12 +83,12 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
 // output columns) tile. Match the one-row W4A16 B-Line DPAS body, including
 // the deterministic group split and the order of the FP32 partial sums.
 template <bool Up>
-void project(sycl::queue &q, Matrix w, const int *ids, const float *latent, const bf16 *hidden, float *out) {
+sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *latent, const bf16 *hidden, float *out) {
   constexpr int n = Up ? kHidden : kLatent;
   constexpr int k = Up ? kLatent : kHidden;
   constexpr int tiles = n / kWidth, groups = k / kGroup;
   constexpr int split = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
-  q.parallel_for(
+  return q.parallel_for(
       sycl::nd_range<1>(kRoutes * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
         esimd::slm_init<split * kWidth * sizeof(float)>();
         const int index = static_cast<int>(it.get_group(0));
@@ -128,8 +128,8 @@ void project(sycl::queue &q, Matrix w, const int *ids, const float *latent, cons
 // A bin contains at most four routes to one expert. Slot order within
 // the bin has no effect on the final sum, which uses original route order.
 constexpr int bin_rows = 4;
-void make_bins(sycl::queue &q, const int *ids, int rows, int *bins) {
-  q.parallel_for(sycl::nd_range<1>(kExperts, kExperts), [=](sycl::nd_item<1> it) {
+sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins) {
+  return q.parallel_for(sycl::nd_range<1>(kExperts, kExperts), [=](sycl::nd_item<1> it) {
     int e = it.get_local_id(0), count = 0;
     for (int i = 0; i < rows * kRoutes; ++i)
       count += ids[i] == e;
@@ -152,12 +152,12 @@ void make_bins(sycl::queue &q, const int *ids, int rows, int *bins) {
 // Reuse each packed 16-column tile across the routes in one bin. The
 // single-token kernel and this kernel split K and sum partials identically.
 template <bool Up>
-void project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, const float *latent,
-                  const bf16 *hidden, float *out) {
+sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, const float *latent,
+                         const bf16 *hidden, float *out) {
   constexpr int n = Up ? kHidden : kLatent, k = Up ? kLatent : kHidden;
   constexpr int tiles = n / kWidth, groups = k / kGroup, width = bin_rows * kWidth;
   constexpr int split = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
-  q.parallel_for(
+  return q.parallel_for(
       sycl::nd_range<1>(rows * kRoutes * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
         esimd::slm_init<split * width * sizeof(float)>();
         const int idx = it.get_group(0), tile = idx % tiles, bin = idx / tiles;
@@ -248,32 +248,38 @@ Experts::Experts(sycl::queue &q, const std::string &up_path, const std::string &
 
 Experts::~Experts() = default;
 
-void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows) {
+void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows,
+                   KernelTimes *events) {
   if (rows < 1 || rows > kRows)
     throw std::invalid_argument("bad expert row count");
   auto &s = *impl_;
   auto *pre = s.pre;
   auto *hidden = s.hidden;
   auto *values = s.values;
-  if (rows == 1)
-    project<true>(s.q, s.up, ids, latent, nullptr, pre);
-  else {
-    make_bins(s.q, ids, rows, s.bins);
-    project_bins<true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
+  if (rows > 1) {
+    auto ev_bins = make_bins(s.q, ids, rows, s.bins);
+    if (events)
+      events->add(ev_bins, "expert_bins");
   }
+  auto ev_up = rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
+                         : project_bins<true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
+  if (events)
+    events->add(ev_up, "expert_up");
   // NemoChonk's activation first soft-caps the projection, then applies
   // squared ReLU in FP32. Round only the next projection's input to BF16.
-  s.q.parallel_for(sycl::range<1>(rows * kRoutes * kHidden), [=](sycl::id<1> j) {
+  auto ev_act = s.q.parallel_for(sycl::range<1>(rows * kRoutes * kHidden), [=](sycl::id<1> j) {
     float z = 16.0f * sycl::tanh(pre[j] * 0.0625f);
     if (z < 0.f)
       z = 0.f;
     hidden[j] = bf16(z * z);
   });
-  if (rows == 1)
-    project<false>(s.q, s.down, ids, nullptr, hidden, values);
-  else
-    project_bins<false>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
-  s.q.parallel_for(sycl::range<1>(rows * kLatent), [=](sycl::id<1> j) {
+  if (events)
+    events->add(ev_act, "expert_act");
+  auto ev_down = rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
+                           : project_bins<false>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
+  if (events)
+    events->add(ev_down, "expert_down");
+  auto ev_reduce = s.q.parallel_for(sycl::range<1>(rows * kLatent), [=](sycl::id<1> j) {
     float y = 0;
     const int base = (j[0] / kLatent) * kRoutes;
     // Keep the original multiply-add chain. A predicate on the product
@@ -286,6 +292,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     }
     out[j] = valid ? y : std::numeric_limits<float>::quiet_NaN();
   });
+  if (events)
+    events->add(ev_reduce, "expert_reduce");
 }
 
 } // namespace xenithium::nemochonk

@@ -1,4 +1,5 @@
 #include "mtp_experts.hpp"
+#include "events.hpp"
 #include <limits>
 
 namespace xenithium::nemochonk {
@@ -11,12 +12,13 @@ inline float decode(unsigned code) {
 }
 
 template <bool Up>
-void project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *input, float *output) {
+sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *input, float *output) {
   constexpr int n = Up ? 4096 : 768, k = Up ? 768 : 4096;
   constexpr int lanes = 16;
   // One SIMD16 subgroup per output row. The two planes are 16 positions
   // apart in GGML (not adjacent nibbles in logical input order).
-  q.parallel_for(sycl::nd_range<1>(10 * n * lanes, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+  return q.parallel_for(sycl::nd_range<1>(10 * n * lanes, 128),
+                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
     auto sg = it.get_sub_group();
     const int lane = sg.get_local_linear_id();
     const int index = it.get_group_linear_id() * 8 + sg.get_group_linear_id();
@@ -49,15 +51,22 @@ void project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *
   });
 }
 } // namespace
-void MtpExperts::step(sycl::queue &q, const float *input, const int *ids, const float *weights, float *output) const {
-  project<true>(q, up, ids, input, hidden);
-  project<false>(q, down, ids, hidden, projected);
+void MtpExperts::step(sycl::queue &q, const float *input, const int *ids, const float *weights, float *output,
+                      KernelTimes *events) const {
+  auto ev_up = project<true>(q, up, ids, input, hidden);
+  if (events)
+    events->add(ev_up, "expert_up");
+  auto ev_down = project<false>(q, down, ids, hidden, projected);
+  if (events)
+    events->add(ev_down, "expert_down");
   auto *values = projected;
-  q.parallel_for(sycl::range<1>(768), [=](sycl::id<1> j) {
+  auto ev_reduce = q.parallel_for(sycl::range<1>(768), [=](sycl::id<1> j) {
     float sum = 0;
     for (int r = 0; r < 10; ++r)
       sum = sycl::fma(weights[r], values[r * 768 + j], sum);
     output[j] = sum;
   });
+  if (events)
+    events->add(ev_reduce, "expert_reduce");
 }
 } // namespace xenithium::nemochonk

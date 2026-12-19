@@ -94,7 +94,8 @@ static void check_cpu_routes() {
   }
   for (int n = 5; n <= rows; ++n)
     for (auto policy : {nemochonk::HostPrefill{true, false}, {false, true}, {true, true},
-                        {false, false, true}, {true, true, true}, {true, true, true, true}}) {
+                        {false, false, true}, {true, true, true}, {true, true, true, true},
+                        {true, true, false, false, true}, {false, false, false, false, true}}) {
       nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), grouped.data(), n,
                           nullptr, policy);
       check(!std::memcmp(single.data(), grouped.data(), n * k * sizeof(float)), "wide CPU grouping mismatch");

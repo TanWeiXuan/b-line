@@ -7,7 +7,7 @@ void host_merge(float *out, const float *hot, const float *cold, const float *we
 // Only populated for wide prompt batches. Verification and draft code use
 // the original grouping, independent of the prompt policy.
 struct HostPrefill {
-  bool eight = false, counting = false, fused = false, split_team = false;
+  bool eight = false, counting = false, fused = false, split_team = false, panel = false;
 };
 // With resident != nullptr, emit one unweighted 768-vector per cold route
 // into out[rows][10][768]. The GPU owns the other slots and the reduction.

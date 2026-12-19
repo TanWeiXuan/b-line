@@ -159,7 +159,9 @@ public:
   std::string_view id() const override { return "nemochonk"; }
   std::string describe() const override {
     const std::string placement =
-        cards_[0].host_moe ? "20 GPU INT4 blocks and 8 CPU MXFP4 blocks" : "28 GPU INT4 blocks (experimental dual B70)";
+        cards_[0].host_moe ? std::to_string(2 * cards_[0].gpu_moe) + " GPU INT4 blocks and " +
+                                std::to_string(2 * cards_[0].host_moe) + " CPU MXFP4 blocks"
+                           : "28 GPU INT4 blocks (experimental dual B70)";
     return "NemoChonk Nano 95B A7B Preview, text, 40 blocks (32 GDP + 8 sparse MQA), 28 MoE\n"
            "Contiguous layers 0-19 / 20-39. " +
            placement +
@@ -230,7 +232,8 @@ public:
     b.floor_ms = step / (p.bandwidth_gbs * 1e6);
     b.notes = {"Reports the larger device budget, card " + std::to_string(i) +
                    ". One sequence, up to 32 prefill rows. Fixed layer ownership and FP16 index.",
-               card.host_moe ? "Host weights include 12.75 GiB MXFP4 plus 1.5 GiB embedding."
+               card.host_moe ? "Host weights include " + std::to_string(2 * card.host_moe * 1632) +
+                                   " MiB MXFP4 plus 1.5 GiB embedding."
                              : "Only the 1.5 GiB embedding is host mapped for target execution.",
                "Single-card traffic estimate only. CPU work, synchronization and cross-card transfer are excluded."};
     if (b.hot_experts_fit < b.experts_per_card)
@@ -254,8 +257,10 @@ int gpu_blocks_per_card(std::string_view text) {
   }
   if (sha == kIndex)
     return 10;
+  if (sha == "2c375d7fc23b9a9775be19d36cf3c35d31fff3bcdef9dcb3fd8889d619839ea5")
+    return 12;
   require(sha == "a2bf8012c7b1ea7ec50f5747e5b4d272aff9589ab795b97003eb54ba2687378b",
-          "unexpected tensors.tsv, expected the pinned mixed or 28-block INT4 layout");
+          "unexpected tensors.tsv, expected a pinned 20-, 24- or 28-block INT4 layout");
   return 14;
 }
 

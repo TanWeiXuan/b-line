@@ -61,6 +61,8 @@ int main() try {
   using arch::nemochonk::supported_pair;
   constexpr auto b60 = "Intel(R) Arc(TM) Pro B60 Graphics", b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
   check(supported_pair(b60, b60, 10) && supported_pair(b70, b70, 10), "mixed placement");
+  check(supported_pair(b60, b60, 12) && supported_pair(b70, b70, 12) && !supported_pair(b60, b70, 12) &&
+            !supported_pair(b60, b60, 13), "24-block placement");
   check(supported_pair(b70, b70, 14) && !supported_pair(b60, b60, 14), "full target placement");
   check(!supported_pair(b60, b70, 10) && !supported_pair("iGPU", b70, 14) && !supported_pair(b70, b70, 11),
         "unsupported pair");

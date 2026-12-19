@@ -19,6 +19,34 @@ python3 scripts/nemochonk/download.py "$MODEL" --verify-only
 
 The 53.13 GiB transfer omits 31.875 GiB of superseded expert tensors. The installer verifies each asset against a pinned SHA-256 manifest. Run the same command to resume at the last complete asset. The last step installs a sparse `base.gguf` at the offsets expected by this loader. It has holes at the omitted tensors. Use it only with this branch and the accompanying `int4/` directory. A generic GGUF loader would see zeros for those weights. Preserve sparse files when copying (for example, `cp -a --sparse=always`). The `base_sha256` config field identifies the complete source GGUF. Use the manifest for checking the installed files.
 
+## Optional 12 expert blocks per B60
+
+Start with the mixed download above. The offline converter can move four more target
+MoE blocks to the GPUs, for 12 per card and four remaining on the CPU. It reads
+the original MXFP4 projections for layers 4, 5, 23 and 24 and builds eight signed
+INT4 g128 stacks. Layers 3, 7, 20 and 22 retain their original CPU experts.
+This changes the numerical representation and can affect generated tokens.
+
+Use a separate output directory, Python 3.11+ and a recent g++ with OpenMP.
+Allow 6.19 GiB plus temporary space. Existing extra stacks in the input
+`int4/` directory are linked after SHA-256 verification. Repeating the same
+command verifies completed stacks and resumes missing ones. Keep both directories.
+
+```bash
+export MIXED="$HOME/models/nemo-b60-v1"
+export MODEL="$HOME/models/nemo-b60-24"
+OMP_NUM_THREADS=8 python3 scripts/nemochonk/bake_b70.py "$MIXED" "$MODEL" --gpu-blocks 24
+export XEN_NEMO_INT8=1 XEN_NEMO_MTP_GPU=0
+```
+
+Use the build and run section below with this `MODEL` and replace `--kv fp16`
+with `--kv int8-v4`. The offline equivalent is `XEN_NEMO_KV=int8-v4`. For
+native MTP, use the separate sidecar with depth 2 and CPU draft experts.
+Each GPU needs about 3.11 GiB more than the original placement at the same
+precision. Check both cards for adequate free memory. The current `--plan`
+estimate uses BF16 dense sizes even when INT8 is enabled. To revert the
+placement, set `MODEL="$MIXED"`.
+
 ## Testing a pair of B70s
 
 Experimental. Use two matching Arc Pro B70s with 32 GiB each. The runtime uses a contiguous layer split and stages the boundary through system RAM. Peer access is unnecessary. First try the mixed download above. It runs 10 target expert blocks on each card and eight on the CPU across both stages. Use the same build and launch commands as for B60.
@@ -32,7 +60,7 @@ python3 scripts/nemochonk/download.py "$MIXED" --verify-only
 OMP_NUM_THREADS=8 python3 scripts/nemochonk/bake_b70.py "$MIXED" "$ALL"
 ```
 
-The second directory links to the mixed weights, metadata and license. Keep both directories in place. The converter searches 21 clipping thresholds per group of 128, rounds the scale to FP16 and uses signed codes from −7 to 7. It checks each new stack against its pinned SHA-256 before renaming it. Re-run the same command to resume. If a hash fails, keep the original files and report the compiler and CPU. The loader only accepts the two pinned layouts. B60s can use the mixed layout only.
+The second directory links to the mixed weights, metadata and license. Keep both directories in place. The converter searches 21 clipping thresholds per group of 128, rounds the scale to FP16 and uses signed codes from −7 to 7. It checks each new stack against its pinned SHA-256 before renaming it. Re-run the same command to resume. If a hash fails, keep the original files and report the compiler and CPU. The loader accepts the pinned 20- and 24-block layouts on either matched pair. The 28-block layout requires two B70s.
 
 After building, run the server command below with `--plan` first, once with `MODEL="$MIXED"` and once with `MODEL="$ALL"`. Compare the estimate with free memory **on each GPU**. The plan assumes BF16 dense weights and excludes driver overhead. The embedding remains host mapped. Optional MTP has independent expert placement. Leave MTP off for the first comparison. The additional eight blocks change precision as well as placement, so generated tokens can differ.
 
@@ -59,7 +87,7 @@ The original full text base was locally converted from Mistral revision `734979e
 
 Use a local text GGUF of exactly 58,024,733,888 bytes with the SHA-256 in `prepare.py`, the release's `tekken.json`, and the signed INT4 overlays from the mixed experiment. The preparation script needs Python 3.11+ with gguf-py. It creates symlinks, a config and an offset index. Keep the inputs in place. Re-run preparation after moving or changing an input. The loader checks the index digest plus the overlay hashes. The base content and tokenizer hashes are checked at preparation time.
 
-* The 40-block tensor order has 32 GDP blocks and eight indexed attention blocks. Blocks 0–19 live on device 0, the rest and output head on device 1. Host expert blocks are 3, 4, 5, 7, 20, 22, 23 and 24. The embedding is host mapped.
+* The 40-block tensor order has 32 GDP blocks and eight indexed attention blocks. Blocks 0–19 live on device 0, the rest and output head on device 1. In the original mixed layout, host expert blocks are 3, 4, 5, 7, 20, 22, 23 and 24. The embedding is host mapped.
 * The remaining 20 routed blocks each have `blk.N.ffn_{up,down}_exps.weight.i4`. Each file contains 512 expert matrices in row order. Each group along the input axis contains a little-endian FP16 scale and 64 bytes of signed, two's-complement nibble pairs, low nibble first. Each file is 792 MiB. The hash list contains one tensor name without the .i4 extension followed by its SHA-256 per line. This preparation step produces the mixed layout.
 * A stock GGUF, SafeTensors directory, or Qwen bake alone cannot be used. This patch contains neither weights nor the original conversion pipeline.
 

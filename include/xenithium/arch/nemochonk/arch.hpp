@@ -14,7 +14,7 @@ model::ArchEntry entry();
 int gpu_blocks_per_card(std::string_view index);
 inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   auto both = [&](std::string_view sku) { return a.find(sku) != a.npos && b.find(sku) != b.npos; };
-  return (blocks == 10 && (both("B60") || both("B70"))) || (blocks == 14 && both("B70"));
+  return ((blocks == 10 || blocks == 12) && (both("B60") || both("B70"))) || (blocks == 14 && both("B70"));
 }
 
 // One MQA row per attention block, including the separate FP16 sparse index.

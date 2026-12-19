@@ -211,7 +211,10 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
       bins[nb++] = {i, j - i};
       i = j;
     }
-#pragma omp parallel num_threads(8)
+    // Static partition for a two-stage prompt pipeline on eight cores.
+    // Each team still uses dynamic scheduling within its own queue.
+    const int threads = options.split_team ? 4 : 8;
+#pragma omp parallel num_threads(threads)
     {
       if (options.fused) {
         fused_bins(up, down, latent, result, ids, order, bins, nb);

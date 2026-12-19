@@ -1,6 +1,6 @@
 # Experimental NemoChonk Nano 95B A7B Preview
 
-This build serves one text sequence on two Arc Pro B60 GPUs. It requires Linux, the Intel SYCL toolchain with OpenMP, OpenSSL development headers and a host with room for mapped weights. The mixed checkpoint is specific to Mistral revision `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The server uses the B-Line model interface, scheduler, sampler and HTTP implementation. GGUF is only a tensor container here.
+This build serves one text sequence on two Arc Pro B60 GPUs and has an experimental dual-B70 option. It requires Linux, the Intel SYCL toolchain with OpenMP, OpenSSL development headers and a host with room for mapped weights. The mixed checkpoint is specific to Mistral revision `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The server uses the B-Line model interface, scheduler, sampler and HTTP implementation. GGUF is only a tensor container here.
 
 ## Download the mixed checkpoint
 
@@ -19,14 +19,48 @@ python3 scripts/nemochonk/download.py "$MODEL" --verify-only
 
 The 53.13 GiB transfer omits 31.875 GiB of superseded expert tensors. The installer verifies each asset against a pinned SHA-256 manifest. Run the same command to resume at the last complete asset. The last step installs a sparse `base.gguf` at the offsets expected by this loader. It has holes at the omitted tensors. Use it only with this branch and the accompanying `int4/` directory. A generic GGUF loader would see zeros for those weights. Preserve sparse files when copying (for example, `cp -a --sparse=always`). The `base_sha256` config field identifies the complete source GGUF. Use the manifest for checking the installed files.
 
+## Testing a pair of B70s
+
+Experimental. Use two matching Arc Pro B70s with 32 GiB each. The runtime uses a contiguous layer split and stages the boundary through system RAM. Peer access is unnecessary. First try the mixed download above. It runs 10 target expert blocks on each card and eight on the CPU across both stages. Use the same build and launch commands as for B60.
+
+To place all **28 target expert blocks** on the two B70s (14 per card), run the offline upgrade below from the branch root. It reads only the eight retained MXFP4 blocks from the mixed base and writes 16 new projections. No second GGUF download is needed. Allow an extra 12.375 GiB plus temporary space. Use Linux, Python 3.11+ and a recent g++ with OpenMP and `_Float16` support.
+
+```bash
+export MIXED="$HOME/models/nemo-b60-v1"
+export ALL="$HOME/models/nemo-b70-int4"
+python3 scripts/nemochonk/download.py "$MIXED" --verify-only
+OMP_NUM_THREADS=8 python3 scripts/nemochonk/bake_b70.py "$MIXED" "$ALL"
+```
+
+The second directory links to the mixed weights, metadata and license. Keep both directories in place. The converter searches 21 clipping thresholds per group of 128, rounds the scale to FP16 and uses signed codes from −7 to 7. It checks each new stack against its pinned SHA-256 before renaming it. Re-run the same command to resume. If a hash fails, keep the original files and report the compiler and CPU. The loader only accepts the two pinned layouts. B60s can use the mixed layout only.
+
+After building, run the server command below with `--plan` first, once with `MODEL="$MIXED"` and once with `MODEL="$ALL"`. Compare the estimate with free memory **on each GPU**. The plan assumes BF16 dense weights and excludes driver overhead. The embedding remains host mapped. Optional MTP has separate CPU experts. Leave MTP off for the first comparison. The additional eight blocks change precision as well as placement, so generated tokens can differ.
+
+For comparable profiles, use the same prompt file, BF16 defaults and 32K allocation for both runs. See the timing section for the tokenizer dependency. These commands use fresh output directories.
+
+```bash
+python3 scripts/nemochonk/bench_jobs.py "$MIXED" --long > b70.jobs
+for layout in mixed all; do
+  model="$MIXED"
+  if [ "$layout" = all ]; then model="$ALL"; fi
+  mkdir "profile-$layout" || exit 1
+  XEN_NEMO_PROFILE=1 build/xenithium-nemochonk "$model" 32768 b70.jobs "profile-$layout" \
+    > "profile-$layout/timing.log" 2> "profile-$layout/profile.log" || exit 1
+done
+```
+
+Please include the commit, CPU, kernel, Intel compute-runtime version, PCIe link speed and width per card, available VRAM per device, timing lines and stage profiles. The all-INT4 run has no CPU target expert routes to tally. For the 32K stress job, distinguish throughput through the first EOS from throughput over all 512 generated tokens.
+
 ## Optional preparation from existing inputs
 
 Skip this section when using the download.
 
+The original full text base was locally converted from Mistral revision `734979ee6f2e51b194a223139ce58b00f7a6dde2` using llama.cpp `14e7c7adc73efa66de842a1f89802fa03d6c34a6` with a streaming expert writer, `--mistral-format --outtype bf16` and no MTP. The full base SHA-256 is `3ab2a4c131d728ff6e4f20505a727510b805766bec7771d92d83584a42f71da1`. Similar file sizes or quantization labels do not establish compatible tensor offsets.
+
 Use a local text GGUF of exactly 58,024,733,888 bytes with the SHA-256 in `prepare.py`, the release's `tekken.json`, and the signed INT4 overlays from the mixed experiment. The preparation script needs Python 3.11+ with gguf-py. It creates symlinks, a config and an offset index. Keep the inputs in place. Re-run preparation after moving or changing an input. The loader checks the index digest plus the overlay hashes. The base content and tokenizer hashes are checked at preparation time.
 
 * The 40-block tensor order has 32 GDP blocks and eight indexed attention blocks. Blocks 0–19 live on device 0, the rest and output head on device 1. Host expert blocks are 3, 4, 5, 7, 20, 22, 23 and 24. The embedding is host mapped.
-* The remaining 20 routed blocks each have `blk.N.ffn_{up,down}_exps.weight.i4`. Each file contains 512 expert matrices in row order. Each group along the input axis contains a little-endian FP16 scale and 64 bytes of signed, two's-complement nibble pairs, low nibble first. Each file is 792 MiB. The hash list contains one tensor name without the .i4 extension followed by its SHA-256 per line. Only the exact mixed bake is accepted.
+* The remaining 20 routed blocks each have `blk.N.ffn_{up,down}_exps.weight.i4`. Each file contains 512 expert matrices in row order. Each group along the input axis contains a little-endian FP16 scale and 64 bytes of signed, two's-complement nibble pairs, low nibble first. Each file is 792 MiB. The hash list contains one tensor name without the .i4 extension followed by its SHA-256 per line. This preparation step produces the mixed layout.
 * A stock GGUF, SafeTensors directory, or Qwen bake alone cannot be used. This patch contains neither weights nor the original conversion pipeline.
 
 ```bash
@@ -49,7 +83,7 @@ build/xenithium-server --host 127.0.0.1 --port 19184 --served-model-name nemocho
   --prefix-cache 0 --prefill-chunk 128 --warmup 1 --threads 8 --temperature 0
 ```
 
-Add `--plan` for a host-only estimate. The device selector must expose exactly the two B60s. The runtime uses a layer split with a host copy at the boundary. Prefill pipelines chunks of up to 128 tokens through the split. Within each stage, each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. Multiple simultaneous requests, TP sharding and vision remain unsupported.
+Add `--plan` for a host-only estimate. The device selector must expose exactly the two matching B60s or B70s. The runtime uses a layer split with a host copy at the boundary. Prefill pipelines chunks of up to 128 tokens through the split. Within each stage, each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. Multiple simultaneous requests, TP sharding and vision remain unsupported.
 
 * `XEN_NEMO_BATCH=1` forces one-row projections. `XEN_NEMO_SERIAL=1` disables overlap. `XEN_NEMO_HOST_PICK=1` restores host greedy selection.
 * `--prefix-cache 1` enables reuse of the current slot’s common token prefix. K/V and index keys stay in place. Host snapshots save GDP state and convolution history. The smaller of 32 snapshots or the amount allowed by `--prefix-cache-gib` is used, at 30.19 MiB per snapshot. This cache is volatile.

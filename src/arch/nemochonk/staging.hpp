@@ -4,6 +4,7 @@
 #include "mtp_experts.hpp"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <optional>
 
 namespace xenithium::nemochonk {
@@ -14,13 +15,15 @@ template <int slots, int experts> struct StagingSlabs {
   static constexpr size_t bytes = MtpExperts::stack_bytes / 512;
   static constexpr int wave = 128; // at most 1024 hidden rows, regardless of routing skew
   static constexpr int max_tiles(int rows) { return rows * 10 / StagedTile::width + slots; }
+  static constexpr size_t slab_bytes(int rows) {
+    return 2 * slots * bytes + max_tiles(rows) * sizeof(StagedTile);
+  }
   static constexpr size_t scratch(int rows) {
-    return 2 * (2 * slots * bytes + max_tiles(rows) * sizeof(StagedTile)) +
+    return 2 * slab_bytes(rows) +
            (wave * StagedTile::width * 4096 + rows * 10 * 768) * sizeof(float);
   }
   struct Slab {
-    uint8_t *up, *down;
-    StagedTile *tiles;
+    uint8_t *device, *upload;
     std::vector<StagedTile> host;
     std::optional<sycl::event> uploaded, consumed;
   };
@@ -33,9 +36,11 @@ template <int slots, int experts> struct StagingSlabs {
   StagingSlabs(sycl::queue &q, int capacity)
       : capacity(capacity), storage(q, -1, 0), copy(q.get_context(), q.get_device(), sycl::property::queue::in_order{}) {
     for (auto &s : slabs) {
-      s.up = storage.alloc<uint8_t>(slots * bytes);
-      s.down = storage.alloc<uint8_t>(slots * bytes);
-      s.tiles = storage.alloc<StagedTile>(max_tiles(capacity));
+      s.device = storage.alloc<uint8_t>(slab_bytes(capacity));
+      s.upload = sycl::malloc_host<uint8_t>(slab_bytes(capacity), q);
+      if (!s.upload)
+        throw std::bad_alloc();
+      storage.owned.push_back(s.upload);
       s.host.reserve(max_tiles(capacity));
     }
     hidden = storage.alloc<float>(wave * StagedTile::width * 4096);
@@ -95,24 +100,29 @@ template <int slots, int experts> struct StagingSlabs {
           s.host.push_back(tile);
         }
       }
+      // Never submit the mapped GGUF pages directly to the copy engine.
+      // Pack only the live matrices and route tiles into one host USM
+      // allocation. The upload event protects it until the DMA completes.
+      static_assert(bytes % alignof(StagedTile) == 0);
+      const size_t plane = n * bytes;
+      for (int i = 0; i < n; ++i) {
+        const int id = order[first + i];
+        std::memcpy(s.upload + i * bytes, up + id * bytes, bytes);
+        std::memcpy(s.upload + plane + i * bytes, down + id * bytes, bytes);
+      }
+      const size_t metadata = s.host.size() * sizeof(StagedTile);
+      std::memcpy(s.upload + 2 * plane, s.host.data(), metadata);
       if (prompt_trace) {
         prompt_trace->uploads += n;
-        prompt_trace->staged_bytes += 2 * n * bytes + s.host.size() * sizeof(StagedTile);
+        prompt_trace->staged_bytes += 2 * plane + metadata;
       }
-      for (int i = 0, end; i < n; i = end) {
-        const int id = order[first + i];
-        end = i + 1;
-        while (end < n && order[first + end] == id + end - i)
-          ++end;
-        copy.memcpy(s.up + i * bytes, up + id * bytes, (end - i) * bytes);
-        copy.memcpy(s.down + i * bytes, down + id * bytes, (end - i) * bytes);
-      }
-      s.uploaded = copy.memcpy(s.tiles, s.host.data(), s.host.size() * sizeof(StagedTile));
+      s.uploaded = copy.memcpy(s.device, s.upload, 2 * plane + metadata);
       q.ext_oneapi_submit_barrier({*s.uploaded});
       const int length = static_cast<int>(s.host.size());
-      MtpExperts device{s.up, s.down, hidden, values};
+      auto *tiles = reinterpret_cast<const StagedTile *>(s.device + 2 * plane);
+      MtpExperts device{s.device, s.device + plane, hidden, values};
       for (int j = 0; j < length; j += wave)
-        device.staged(q, input, s.tiles + j, std::min(wave, length - j), l.events);
+        device.staged(q, input, tiles + j, std::min(wave, length - j), l.events);
       s.consumed = q.ext_oneapi_submit_barrier();
     }
     if (prompt_trace) {

@@ -128,6 +128,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
   p.host_other_gib = 2. * cpu * 2 * 816. / 1024 + 1.5 + 0.125;
+  if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
+    p.cold_gib += 4. * ::xenithium::nemochonk::PrefillStage::slab_bytes(rows) / gib;
   if (!o.mtp.empty()) {
     // Conservative maxima on card 1, plus three rollback prefixes per card.
     using ::xenithium::nemochonk::MtpExperts;

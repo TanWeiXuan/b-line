@@ -35,7 +35,7 @@ inline bool trunk_plane(std::string_view key, bool bf16, int n, int k, int exper
 
 struct Placement {
   int gpu_blocks = 0;
-  bool tp = false, tp_experts = false, tp_gdp = false;
+  bool tp = false, tp_experts = false, tp_gdp = false, whole_experts = false;
   std::array<size_t, 2> hot{}, hot_scratch{};
   std::array<size_t, 2> dense{};
 };

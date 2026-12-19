@@ -13,7 +13,7 @@ struct Experts {
   // Load both 512-expert stacks from signed g128 .i4 files, verifying their
   // SHA-256 digests during upload. The queue must be in order.
   Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
-          const std::string &down_sha256, sycl::queue *peer = nullptr);
+          const std::string &down_sha256, sycl::queue *peer = nullptr, bool whole = false);
   ~Experts();
   Experts(const Experts &) = delete;
   Experts &operator=(const Experts &) = delete;
@@ -27,6 +27,7 @@ struct Experts {
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_, peer_;
+  bool whole_;
 };
 
 } // namespace xenithium::nemochonk

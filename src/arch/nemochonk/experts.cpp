@@ -38,11 +38,11 @@ void checked(bool ok, const char *why, const std::string &file) {
 }
 
 void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, const std::string &hash,
-            sycl::queue *other, Matrix peer) {
+            sycl::queue *other, Matrix peer, bool whole) {
   // A stack contains 512 matrices in expert order. One 66-byte group in
   // each logical row is an FP16 scale followed by 64 signed nibble pairs.
   constexpr int batch = 8;
-  static_assert(kExperts % batch == 0);
+  static_assert((kExperts / 2) % batch == 0);
   std::ifstream f(file, std::ios::binary);
   checked(bool(f), "open", file);
   checked(hash.size() == 64, "expected SHA-256", file);
@@ -51,7 +51,7 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
   std::vector<uint8_t> raw(batch * kExpertBytes), codes(batch * kCodes);
   std::vector<uint16_t> scales(batch * kScales);
   std::vector<uint32_t> words(kCodes / 4);
-  const int ranks = other ? 2 : 1, local_n = n / ranks;
+  const int ranks = other && !whole ? 2 : 1, local_n = n / ranks;
   const size_t local_codes = kCodes / ranks, local_scales = kScales / ranks;
   for (int base = 0; base < kExperts; base += batch) {
     checked(bool(f.read(reinterpret_cast<char *>(raw.data()), raw.size())), "truncated stack", file);
@@ -75,11 +75,15 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
                                  codes.data() + (rank * batch + i) * local_codes);
     }
     for (int rank = 0; rank < ranks; ++rank) {
-      auto target = rank ? peer : dst;
-      auto &queue = rank ? *other : q;
-      queue.memcpy(target.codes + base * local_codes, codes.data() + rank * batch * local_codes,
+      // Whole-expert placement never splits a load batch. Keep reading
+      // and hashing the original stack in file order in both layouts.
+      const bool remote = whole ? base >= kExperts / 2 : rank != 0;
+      const int first = whole ? base % (kExperts / 2) : base;
+      auto target = remote ? peer : dst;
+      auto &queue = remote ? *other : q;
+      queue.memcpy(target.codes + first * local_codes, codes.data() + rank * batch * local_codes,
                    batch * local_codes).wait_and_throw();
-      queue.memcpy(target.scales + base * local_scales, scales.data() + rank * batch * local_scales,
+      queue.memcpy(target.scales + first * local_scales, scales.data() + rank * batch * local_scales,
                    batch * local_scales * 2).wait_and_throw();
     }
   }
@@ -142,25 +146,27 @@ sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *laten
 // A bin contains at most four routes to one expert. Slot order within
 // the bin has no effect on the final sum, which uses original route order.
 constexpr int bin_rows = 4;
-sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsigned *occupancy) {
+sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsigned *occupancy, int rank = -1) {
   return q.parallel_for(sycl::nd_range<1>(kExperts, kExperts), [=](sycl::nd_item<1> it) {
     int e = it.get_local_id(0), count = 0;
     for (int i = 0; i < rows * kRoutes; ++i)
       count += ids[i] == e;
+    // One writer per expert on an in-order queue. Keep narrow
+    // batches (verification or prefill tails) separate from wide prefill.
+    if (occupancy && count) {
+      auto *hist = occupancy + ((rows > 4 ? kExperts : 0) + e) * bin_rows;
+      hist[3] += count / bin_rows;
+      if (count % bin_rows)
+        ++hist[count % bin_rows - 1];
+    }
+    if (rank >= 0 && e / (kExperts / 2) != rank)
+      count = 0;
     int n = (count + bin_rows - 1) / bin_rows;
     int start = sycl::exclusive_scan_over_group(it.get_group(), n, sycl::plus<int>());
     if (e == kExperts - 1)
       bins[0] = start + n;
     if (!n)
       return;
-    // One writer per expert on an in-order queue. Keep narrow
-    // batches (verification or prefill tails) separate from wide prefill.
-    if (occupancy) {
-      auto *hist = occupancy + ((rows > 4 ? kExperts : 0) + e) * bin_rows;
-      hist[3] += count / bin_rows;
-      if (count % bin_rows)
-        ++hist[count % bin_rows - 1];
-    }
     auto *slots = bins + 1 + start * bin_rows;
     int j = 0;
     for (int i = 0; i < rows * kRoutes; ++i)
@@ -173,7 +179,7 @@ sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsig
 
 // Reuse each packed 16-column tile across the routes in one bin. The
 // single-token kernel and this kernel split K and sum partials identically.
-template <bool Up, bool Tiered, bool Shard = false>
+template <bool Up, bool Tiered, bool Shard = false, bool Whole = false>
 sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, const float *latent,
                          const bf16 *hidden, float *out) {
   constexpr int ranks = Shard ? 2 : 1;
@@ -188,7 +194,8 @@ sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bi
           return;
         const int part = it.get_local_id(0);
         const int *slots = bins + 1 + bin * bin_rows;
-        const size_t e = ids[slots[0]];
+        static_assert(!(Whole && Shard));
+        const size_t e = Whole ? ids[slots[0]] % (kExperts / 2) : ids[slots[0]];
         // The whole work-group agrees on the live slots. Preserve K-splits,
         // the partial sum order and the four-row SLM reservation.
         auto project_rows = [&]<int M>() SYCL_ESIMD_FUNCTION {
@@ -293,16 +300,16 @@ struct Experts::Impl {
     allocations[count++] = ptr;
     return ptr;
   }
-  void init(int ranks, bool remote) {
+  void init(int ranks, bool remote, bool whole) {
     auto matrix = [&] {
       return Matrix{allocate<uint8_t>(kExperts * kCodes / ranks), allocate<sycl::half>(kExperts * kScales / ranks)};
     };
     up = matrix();
     down = matrix();
     bins = allocate<int>(1 + kRows * kRoutes * bin_rows);
-    pre = allocate<float>(kRows * kRoutes * kHidden / ranks);
+    pre = allocate<float>(kRows * kRoutes * kHidden / (whole ? 1 : ranks));
     hidden = allocate<bf16>(kRows * kRoutes * kHidden);
-    values = allocate<float>(kRows * kRoutes * kLatent / (remote ? ranks : 1));
+    values = allocate<float>(kRows * kRoutes * kLatent / (remote && !whole ? ranks : 1));
     if (remote) {
       ids = allocate<int>(kRows * kRoutes);
       input = allocate<float>(kRows * kLatent);
@@ -311,18 +318,18 @@ struct Experts::Impl {
 };
 
 Experts::Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
-                 const std::string &down_sha256, sycl::queue *peer)
-    : impl_(std::make_unique<Impl>(q)) {
+                 const std::string &down_sha256, sycl::queue *peer, bool whole)
+    : impl_(std::make_unique<Impl>(q)), whole_(peer && whole) {
   auto &s = *impl_;
   if (peer) {
     if (peer->get_context() != q.get_context())
       throw std::invalid_argument("TP experts require a shared context");
     peer_ = std::make_unique<Impl>(*peer);
-    peer_->init(2, true);
+    peer_->init(2, true, whole_);
   }
-  s.init(peer ? 2 : 1, false);
-  upload(q, s.up, kHidden, kLatent, up_path, up_sha256, peer, peer ? peer_->up : Matrix{});
-  upload(q, s.down, kLatent, kHidden, down_path, down_sha256, peer, peer ? peer_->down : Matrix{});
+  s.init(peer ? 2 : 1, false, whole_);
+  upload(q, s.up, kHidden, kLatent, up_path, up_sha256, peer, peer ? peer_->up : Matrix{}, whole_);
+  upload(q, s.down, kLatent, kHidden, down_path, down_sha256, peer, peer ? peer_->down : Matrix{}, whole_);
 }
 
 Experts::~Experts() {
@@ -345,17 +352,15 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       s.occupancy = s.allocate<unsigned>(Impl::counters);
       s.q.memset(s.occupancy, 0, Impl::counters * sizeof(unsigned));
     }
-    auto ev_bins = make_bins(s.q, ids, rows, s.bins, s.occupancy);
+    auto ev_bins = make_bins(s.q, ids, rows, s.bins, s.occupancy, whole_ ? 0 : -1);
     if (events)
       events->add(ev_bins, "expert_bins");
   }
-  const bool sharded = bool(peer_);
-  if (sharded) {
-    // Shard both projections on output channels. Exchange hidden halves
-    // before down so every dot product keeps its original K-split and sum.
+  const bool sharded = peer_ && !whole_;
+  if (peer_) {
     auto &p = *peer_;
     const int count = rows * kRoutes;
-    const int plane = count * (kHidden / 2);
+
     if (events) {
       profile_transfer(s.q, ids, p.q, p.ids, count * sizeof(int));
       profile_transfer(s.q, latent, p.q, p.input, rows * kLatent * sizeof(float));
@@ -364,9 +369,51 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
       p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
     }
-    auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr);
+    auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr, whole_ ? 1 : -1);
     if (peer_events)
       peer_events->add(peer_bins, "expert_bins");
+  }
+  if (whole_) {
+    // Each rank holds both projections of its 256 experts. Bins retain
+    // original route slots so no host routing or partial sum is needed.
+    auto run = [&](Impl &rank, int side, const int *route_ids, const float *input, KernelTimes *stats) {
+      auto up = project_bins<true, true, false, true>(rank.q, rank.up, route_ids, rank.bins, rows, input, nullptr,
+                                                      rank.pre);
+      auto *src = rank.pre;
+      auto *dst = rank.hidden;
+      auto act = rank.q.parallel_for(sycl::range<1>(rows * kRoutes * kHidden), [=](sycl::id<1> j) {
+        if (route_ids[j[0] / kHidden] / (kExperts / 2) == side) {
+          float z = 16.0f * sycl::tanh(src[j] * 0.0625f);
+          if (z < 0.f)
+            z = 0.f;
+          dst[j] = bf16(z * z);
+        }
+      });
+      auto down = project_bins<false, true, false, true>(rank.q, rank.down, route_ids, rank.bins, rows, nullptr,
+                                                         rank.hidden, rank.values);
+      if (stats) {
+        stats->add(up, "expert_up");
+        stats->add(act, "expert_act");
+        stats->add(down, "expert_down");
+      }
+      return down;
+    };
+    auto &p = *peer_;
+    run(s, 0, ids, latent, events);
+    auto done = run(p, 1, p.ids, p.input, peer_events);
+    // The owner has finished using pre by the time this in-order copy
+    // executes. Only remote slots are consumed in the ordered sum below.
+    const size_t bytes = size_t(rows) * kRoutes * kLatent * sizeof(float);
+    if (events)
+      profile_transfer(p.q, p.values, s.q, pre, bytes);
+    else
+      s.q.memcpy(pre, p.values, bytes, done);
+  } else if (sharded) {
+    // Shard both projections on output channels. Exchange hidden halves
+    // before down so every dot product keeps its original K-split and sum.
+    auto &p = *peer_;
+    const int count = rows * kRoutes;
+    const int plane = count * (kHidden / 2);
     auto activate = [&](Impl &t, const int *route_ids, const float *input, bf16 *dst, KernelTimes *stats) {
       auto up = project_bins<true, true, true>(t.q, t.up, route_ids, t.bins, rows, input, nullptr, t.pre);
       if (stats)
@@ -426,6 +473,7 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     if (events)
       events->add(ev_down, "expert_down");
   }
+  const bool whole = whole_;
   auto ev_reduce = s.q.parallel_for(sycl::range<1>(rows * kLatent), [=](sycl::id<1> j) {
     float y = 0;
     const int base = (j[0] / kLatent) * kRoutes;
@@ -438,7 +486,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       const int col = j[0] % kLatent;
       const int offset = sharded ? (col / (kLatent / 2) * rows * kRoutes + i) * (kLatent / 2) + col % (kLatent / 2)
                                  : i * kLatent + col;
-      y += weights[i] * values[offset];
+      const auto *result = whole && ids[i] >= kExperts / 2 ? pre : values;
+      y += weights[i] * result[offset];
     }
     out[j] = valid ? y : std::numeric_limits<float>::quiet_NaN();
   });

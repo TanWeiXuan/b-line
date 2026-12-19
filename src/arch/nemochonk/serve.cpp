@@ -95,6 +95,9 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2) / gib;
   if (placement.tp_experts)
     p.scratch_gib += gpu * 4. / 1024; // extra hidden half, route buffers and gathered values
+  // Full up scratch on each side and full down output on the remote side.
+  if (placement.whole_experts)
+    p.scratch_gib += gpu * 32. * 10 * (4096 + 768 / 2) * sizeof(float) / gib;
   if (placement.tp)
     p.scratch_gib += 20. * 32 * (12288 * 4 + 6144 * 4 + 12288 * 2) / gib;
   if (placement.tp_gdp)

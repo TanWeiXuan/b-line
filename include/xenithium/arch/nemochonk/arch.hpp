@@ -20,8 +20,8 @@ inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   return ((blocks == 10 || blocks == 12) && (b60 || b70)) || (blocks == 14 && b70);
 }
 
-// One context ceiling for the planner, the server options and the runtime. Above 32,768 only a pair of
-// B70s has been run (lookups at 65,024, 130,560 and 250,000 tokens). Use --plan to see what fits.
+// One logical context ceiling for the planner, the server options and the runtime.
+// The optional GPU KV working set controls residency independently of this limit.
 inline constexpr int64_t kMaxContext = 262144;
 inline constexpr bool context_supported(int64_t context, int64_t least = 1) {
   return context >= least && context <= kMaxContext;

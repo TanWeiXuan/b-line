@@ -41,14 +41,16 @@ struct Plane {
   float *out;
 };
 namespace esimd = sycl::ext::intel::esimd;
-template <int M>
+template <int M, int Ranks = 1>
 sycl::event project_gdp(sycl::queue &q, const Layer::bf *x, Plane query, Plane keys, Plane values, Plane gate) {
   using bf = Layer::bf;
   constexpr int wg = 8, width = 16, group = 128, groups = q_width / group, span = M * width;
-  constexpr int end_q = q_width / width * 4 / wg;
-  constexpr int end_k = end_q + updates * q_width / width / wg;
-  constexpr int end_v = end_k + updates * v_width / width * 2 / wg;
-  constexpr int end_gate = end_v + v_width / width * 8 / wg;
+  constexpr int qn = q_width / Ranks, vn = v_width / Ranks;
+  static_assert(qn % (wg * width) == 0 && vn % (wg * width) == 0);
+  constexpr int end_q = qn / width * 4 / wg;
+  constexpr int end_k = end_q + updates * qn / width / wg;
+  constexpr int end_v = end_k + updates * vn / width * 2 / wg;
+  constexpr int end_gate = end_v + vn / width * 8 / wg;
   return q.parallel_for(sycl::nd_range<1>(end_gate * wg, wg), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
     esimd::slm_init<wg * span * sizeof(float)>();
     const int block = it.get_group(0), lid = it.get_local_id(0);
@@ -90,14 +92,84 @@ sycl::event project_gdp(sycl::queue &q, const Layer::bf *x, Plane query, Plane k
       }
     };
     if (block < end_q)
-      plane.template operator()<q_width, 4>(query, 0);
+      plane.template operator()<qn, 4>(query, 0);
     else if (block < end_k)
-      plane.template operator()<updates * q_width, 1>(keys, end_q);
+      plane.template operator()<updates * qn, 1>(keys, end_q);
     else if (block < end_v)
-      plane.template operator()<updates * v_width, 2>(values, end_k);
+      plane.template operator()<updates * vn, 2>(values, end_k);
     else
-      plane.template operator()<v_width, 8>(gate, end_v);
+      plane.template operator()<vn, 8>(gate, end_v);
   });
+}
+
+// Each rank produces [Q rows][K rows][V rows][gate rows] with half the
+// columns. Share the cast, the input transfer and the return transfer for
+// all four projections. The wide path keeps each GEMM's original K-split.
+constexpr int half_channels = (channels + v_width) / 2;
+sycl::event project_half(Layer &l, const Layer::bf *input, float *dst, int rows) {
+  auto plane = [&](const char *key, int offset) {
+    const auto &t = l.tensors.at(key);
+    return Plane{static_cast<const int8_t *>(t.data), t.row_scale, dst + rows * (offset / 2)};
+  };
+  auto query = plane("attn_q.weight", 0), keys = plane("attn_k.weight", q_width);
+  auto values = plane("attn_v.weight", v_offset), gate = plane("attn_gate.weight", channels);
+  if (rows <= 4) {
+    auto run = [&]<int M>() { return project_gdp<M, 2>(l.q, input, query, keys, values, gate); };
+    auto ev = rows == 1 ? run.template operator()<1>()
+              : rows == 2 ? run.template operator()<2>()
+              : rows == 3 ? run.template operator()<3>()
+                          : run.template operator()<4>();
+    l.record(ev, "attn_qkv_gate");
+    return ev;
+  }
+  auto gemm = [&](Plane p, int n, const char *name) {
+    auto ev = kernels::dense_gemm(l.q, rows, input, {p.w, p.scale, kernels::DenseKind::i8, n / 2, q_width},
+                                  p.out, kernels::dense_auto_ksplit(n, q_width));
+    l.record(ev, name);
+    return ev;
+  };
+  gemm(query, q_width, "attn_q.weight");
+  gemm(keys, updates * q_width, "attn_k.weight");
+  gemm(values, updates * v_width, "attn_v.weight");
+  return gemm(gate, v_width, "attn_gate.weight");
+}
+
+void project_pair(Layer &l, const Layer::bf *input, float *qkv, float *gate, int rows) {
+  auto &peer = *l.peer;
+  const size_t bytes = size_t(rows) * q_width * sizeof(Layer::bf);
+  if (l.events)
+    profile_transfer(l.q, input, peer.q, peer.converted, bytes);
+  else
+    peer.q.memcpy(peer.converted, input, bytes, l.q.ext_oneapi_submit_barrier());
+
+  auto *left = l.local_plane;
+  const int count = rows * half_channels;
+  auto *right = left + count;
+  project_half(l, input, left, rows);
+  auto done = project_half(peer, peer.converted, l.remote_plane, rows);
+  if (l.events)
+    profile_transfer(peer.q, l.remote_plane, l.q, right, count * sizeof(float));
+  else
+    l.q.memcpy(right, l.remote_plane, count * sizeof(float), done);
+
+  auto join = l.q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
+    const int r = id[0] / half_channels, col = id[0] % half_channels;
+    auto stitch = [&](int start, int width, float *out) {
+      const int j = col - start / 2;
+      const int src = rows * (start / 2) + r * (width / 2) + j;
+      out[r * width + j] = left[src];
+      out[r * width + j + width / 2] = right[src];
+    };
+    if (col < q_width / 2)
+      stitch(0, q_width, qkv);
+    else if (col < v_offset / 2)
+      stitch(q_width, updates * q_width, qkv + rows * q_width);
+    else if (col < channels / 2)
+      stitch(v_offset, updates * v_width, qkv + rows * v_offset);
+    else
+      stitch(channels, v_width, gate);
+  });
+  l.record(join, "tp_join");
 }
 
 inline float sigmoid(float x) {
@@ -115,13 +187,25 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
   check_dims(l, "ssm_alpha.weight", 3072, heads);
   check_dims(l, "ssm_beta.weight", 3072, heads * updates);
   check_dims(l, "attn_output.weight", v_width, 3072);
-  const char *flag = std::getenv("XEN_NEMO_FUSE_GDP");
+  const char *flag = std::getenv(l.peer ? "XEN_NEMO_TP_GDP" : "XEN_NEMO_FUSE_GDP");
   auto matches = [&](const char *name, int split) {
     const auto &t = l.tensors.at(name);
-    return t.row_scale && kernels::dense_auto_ksplit(t.n, t.k) == split;
+    if (!t.row_scale || kernels::dense_auto_ksplit(t.n, t.k) != split)
+      return false;
+    if (!l.peer)
+      return true;
+    const auto &other = l.peer->tensors.at(name);
+    return other.row_scale && other.n * 2 == t.n && other.k == t.k;
   };
-  fuse_ = !l.peer && flag && std::string_view(flag) == "1" && matches("attn_q.weight", 4) && matches("attn_k.weight", 1) &&
+  fuse_ = flag && std::string_view(flag) == "1" && matches("attn_q.weight", 4) && matches("attn_k.weight", 1) &&
           matches("attn_v.weight", 2) && matches("attn_gate.weight", 8);
+  if (fuse_ && l.peer) {
+    // These replace Layer::project's lazy workspaces. Subsequent FFN
+    // projections can need a wider input than GDP.
+    l.local_plane = l.alloc<float>(kRows * 2 * half_channels);
+    l.remote_plane = l.peer->alloc<float>(kRows * half_channels);
+    l.peer->converted = l.peer->alloc<Layer::bf>(kRows * 12288);
+  }
   conv_ = vector_param(l, "ssm_conv1d.weight", 4 * channels);
   a_ = vector_param(l, "ssm_a.weight", heads);
   dt_ = vector_param(l, "ssm_dt.bias", heads);
@@ -189,7 +273,9 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
 
   if (fuse_) {
     const auto *input = l.cast_input(x, rows, q_width);
-    if (rows <= 4) {
+    if (l.peer) {
+      project_pair(l, input, qkv, gate, rows);
+    } else if (rows <= 4) {
       auto plane = [&](const char *key, float *dst) {
         const auto &t = l.tensors.at(key);
         return Plane{static_cast<const int8_t *>(t.data), t.row_scale, dst};

@@ -696,6 +696,7 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
   Placement plan;
   plan.tp = enabled("XEN_NEMO_TP_BACKBONE");
   plan.tp_experts = enabled("XEN_NEMO_TP_EXPERTS");
+  plan.tp_gdp = plan.tp && enabled("XEN_NEMO_INT8") && enabled("XEN_NEMO_TP_GDP");
   const auto index = read_index(dir, plan.gpu_blocks);
   const auto hot = hot_map(index);
   for (size_t i = 0; i < hot.size(); ++i)

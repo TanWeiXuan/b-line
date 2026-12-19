@@ -97,6 +97,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     p.scratch_gib += gpu * 4. / 1024; // extra hidden half, route buffers and gathered values
   if (placement.tp)
     p.scratch_gib += 20. * 32 * (12288 * 4 + 6144 * 4 + 12288 * 2) / gib;
+  if (placement.tp_gdp)
+    p.scratch_gib += 16. * 32 * ((18432 - 12288) + (9216 - 6144)) * sizeof(float) / gib;
   p.scratch_gib += std::max(placement.hot_scratch[0], placement.hot_scratch[1]) / gib;
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.

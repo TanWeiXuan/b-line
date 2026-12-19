@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -166,6 +167,33 @@ int main() try {
         }
         q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
       }
+    }
+    if (*width == '8') {
+      const auto original = input;
+      if (setenv("XEN_NEMO_EXPERT_REG", "1", 1) || unsetenv("XEN_NEMO_EXPERT_A8"))
+        throw std::runtime_error("cannot configure register expert prefill");
+      StageScratch storage(q, kMaxRows);
+      Experts candidate(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down, nullptr, false, &storage);
+      // Include non-BF16 inputs near rounding boundaries. Compare to
+      // the same weights, input and route IDs through the ordinary kernel.
+      for (size_t j = 0; j < input.size(); j += 13)
+        input[j] = (int(j % 173) - 86) / 113.f;
+      q.memcpy(x, input.data(), input.size() * sizeof(float)).wait_and_throw();
+      std::vector<float> baseline(input.size());
+      for (int n : {1, 4, 5, 8, 37, 127, 128, 129, 511, 512, kMaxRows}) {
+        const size_t bytes = n * latent * sizeof(float);
+        candidate.step(x, indices, weights, y, n);
+        q.memcpy(baseline.data(), y, bytes).wait_and_throw();
+        q.memset(y, 0xff, bytes);
+        candidate.step(x, indices, weights, y, n, nullptr, nullptr, true);
+        q.memcpy(out.data(), y, bytes).wait_and_throw();
+        if (std::memcmp(out.data(), baseline.data(), bytes))
+          throw std::runtime_error("register expert mismatch at rows " + std::to_string(n));
+      }
+      input = original;
+      q.memcpy(x, input.data(), input.size() * sizeof(float)).wait_and_throw();
+      if (setenv("XEN_NEMO_EXPERT_A8", "1", 1) || unsetenv("XEN_NEMO_EXPERT_REG"))
+        throw std::runtime_error("cannot reset register expert prefill");
     }
     std::cout << "expert bin width " << width << " OK" << std::endl;
   }

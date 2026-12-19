@@ -364,7 +364,11 @@ struct ExpertA8 {
 #pragma unroll
           for (int r = 0; r < M; ++r) {
             esimd::simd<float, 16> v = dot.template select<16, 1>(r * 16).read();
-            acc.template select<16, 1>(r * 16) += v * float(scale[r]) * ws;
+            // Fix the contraction order across singleton and full DPAS
+            // tiles. Changing a later row must not perturb an earlier one.
+            const esimd::simd<float, 16> scaled = v * float(scale[r]);
+            auto sum = acc.template select<16, 1>(r * 16);
+            sum = esimd::simd<float, 16>(__builtin_elementwise_fma(scaled.data(), ws.data(), sum.read().data()));
           }
         }
 #pragma unroll

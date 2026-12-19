@@ -102,8 +102,13 @@ int main() try {
           if (!(err > 0 && err < 0.0025 * energy))
             throw std::runtime_error("unexpected A8 projection error");
         }
-        if (!std::equal(out.begin(), out.begin() + n * latent, (n > 4 ? quant : ref).begin()))
-          throw std::runtime_error("A8 placement or tail mismatch");
+        const auto &expected = n > 4 ? quant : ref;
+        for (int j = 0; j < n * latent; ++j)
+          if (out[j] != expected[j])
+            throw std::runtime_error("A8 mismatch at width " + std::string(width) + ", layout " +
+                                     std::to_string(mode) + ", rows " + std::to_string(n) + ", index " +
+                                     std::to_string(j) + ", got " + std::to_string(out[j]) +
+                                     ", expected " + std::to_string(expected[j]));
       }
     }
     std::cout << "expert bin width " << width << " OK" << std::endl;

@@ -63,11 +63,11 @@ static void check_replay() {
   reject([&] { run(2); });
 }
 
-// Five token rows per expert exercise a full bin and a singleton tail.
+// Nine rows exercise both widths with singleton tails.
 // Smaller cases exercise each specialization. Vary the input and route
 // order so transposed token/route indexes cannot pass by coincidence.
 static void check_cpu_routes() {
-  constexpr int rows = 5, routes = 10, k = 768;
+  constexpr int rows = 9, routes = 10, k = 768;
   std::vector<uint8_t> weights(routes * 4096 * 408);
   for (size_t off = 0; off < weights.size(); off += 17) {
     weights[off] = 119 + off % 4;
@@ -92,6 +92,12 @@ static void check_cpu_routes() {
     check(std::equal(single.begin(), single.begin() + n * k, grouped.begin()),
           "grouped CPU routes differ from one row");
   }
+  for (int n = 5; n <= rows; ++n)
+    for (auto policy : {nemochonk::HostPrefill{true, false}, {false, true}, {true, true}}) {
+      nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), grouped.data(), n,
+                          nullptr, policy);
+      check(!std::memcmp(single.data(), grouped.data(), n * k * sizeof(float)), "wide CPU grouping mismatch");
+    }
   // Fill every slot of the largest order/bin arrays, including a partial
   // final tile. Repeated rows have the same result as the original row.
   constexpr int cap = nemochonk::kMaxRows;

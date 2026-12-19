@@ -4,7 +4,7 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
-#include <numeric>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #if defined(__AVX512BW__)
@@ -38,7 +38,7 @@ template <int N> inline float dot(const uint8_t *p, const float *x) {
   return sum;
 #endif
 }
-// One packed matrix row shared by up to four routes. Retain the original
+// One packed matrix row shared by up to eight routes. Retain the original
 // pairwise FMA and reduction order for each input independently.
 template <bool Up, int R>
 void tile(const uint8_t *matrix, const float *input, float *output, const int *slots, int start) {
@@ -89,6 +89,19 @@ void tile(const uint8_t *matrix, const float *input, float *output, const int *s
 struct Bin {
   int start, count;
 };
+template <class Work>
+void by_size(int count, Work work) {
+  switch (count) {
+  case 1: return work.template operator()<1>();
+  case 2: return work.template operator()<2>();
+  case 3: return work.template operator()<3>();
+  case 4: return work.template operator()<4>();
+  case 5: return work.template operator()<5>();
+  case 6: return work.template operator()<6>();
+  case 7: return work.template operator()<7>();
+  case 8: return work.template operator()<8>();
+  }
+}
 template <bool Up>
 void project(const uint8_t *stack, const float *input, float *output, const int *ids, const int *order, const Bin *bins,
              int size) {
@@ -100,20 +113,7 @@ void project(const uint8_t *stack, const float *input, float *output, const int 
     auto slots = order + b.start;
     auto w = stack + size_t(ids[slots[0]]) * 4096 * 408;
     const int j = (i % 4) * (n / 4);
-    switch (b.count) {
-    case 1:
-      tile<Up, 1>(w, input, output, slots, j);
-      break;
-    case 2:
-      tile<Up, 2>(w, input, output, slots, j);
-      break;
-    case 3:
-      tile<Up, 3>(w, input, output, slots, j);
-      break;
-    case 4:
-      tile<Up, 4>(w, input, output, slots, j);
-      break;
-    }
+    by_size(b.count, [&]<int R>() { tile<Up, R>(w, input, output, slots, j); });
   }
 }
 
@@ -144,7 +144,7 @@ void host_merge(float *out, const float *hot, const float *cold, const float *we
   }
 }
 void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
-              float *out, int rows, const int *resident) {
+              float *out, int rows, const int *resident, HostPrefill options) {
   if (rows < 1 || rows > kMaxRows)
     throw std::invalid_argument("invalid CPU row count");
   if (rows > 1 || resident) {
@@ -160,17 +160,35 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
     auto *result = resident ? out : mid + count * 4096;
     int order[kMaxRows * 10];
     int cold = 0;
-    for (int i = 0; i < count; ++i)
-      if (!resident || resident[ids[i]] < 0)
-        order[cold++] = i;
+    if (options.counting) {
+      // Expert ids have already been range checked. Exclusive offsets
+      // preserve token order within each expert without moving activations.
+      std::array<int, 512> next{};
+      for (int i = 0; i < count; ++i)
+        if (!resident || resident[ids[i]] < 0)
+          ++next[ids[i]];
+      for (int &n : next) {
+        int start = cold;
+        cold += n;
+        n = start;
+      }
+      for (int i = 0; i < count; ++i)
+        if (!resident || resident[ids[i]] < 0)
+          order[next[ids[i]]++] = i;
+    } else {
+      for (int i = 0; i < count; ++i)
+        if (!resident || resident[ids[i]] < 0)
+          order[cold++] = i;
+      std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
+    }
     if (!cold)
       return;
-    std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
+    const int width = options.eight ? 8 : 4;
     Bin bins[kMaxRows * 10];
     int nb = 0;
     for (int i = 0; i < cold;) {
       int j = i + 1;
-      while (j < cold && j - i < 4 && ids[order[j]] == ids[order[i]])
+      while (j < cold && j - i < width && ids[order[j]] == ids[order[i]])
         ++j;
       bins[nb++] = {i, j - i};
       i = j;

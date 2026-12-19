@@ -99,7 +99,7 @@ sycl::event select_tokens(sycl::queue &q, const uint32_t *ranks, int32_t *select
 // participate in either softmax or the value reduction. Segment maxima keep
 // both the local and cross-segment normalisation numerically stable.
 // Each query row selects the same positions for all 16 MQA heads.
-// A pair shares KV decoding while keeping both reductions independent.
+// Heads in a group share KV decoding and keep independent reductions.
 template <int Heads, class Cache>
 void attend_heads(sycl::queue &q, const float *query, Cache cache, const int32_t *selected, int pos, int rows,
                   float *partials, float *result, KernelTimes *events) {
@@ -196,8 +196,14 @@ void attend_heads(sycl::queue &q, const float *query, Cache cache, const int32_t
 } // namespace
 
 void PackedKV::attend(sycl::queue &q, const float *query, const int32_t *selected, int pos, int rows,
-                      float *partials, float *result, KernelTimes *events, bool paired) const {
-  if (paired)
+                      float *partials, float *result, KernelTimes *events, HeadMode mode) const {
+  // Indexed rows always have 16 segments. Keep more groups in flight
+  // for small decode batches and for the growing, unindexed prefix.
+  if (mode == HeadMode::adaptive && selected && rows >= 3)
+    attend_heads<16>(q, query, *this, selected, pos, rows, partials, result, events);
+  else if (mode == HeadMode::adaptive && selected)
+    attend_heads<4>(q, query, *this, selected, pos, rows, partials, result, events);
+  else if (mode != HeadMode::single)
     attend_heads<2>(q, query, *this, selected, pos, rows, partials, result, events);
   else
     attend_heads<1>(q, query, *this, selected, pos, rows, partials, result, events);
@@ -252,8 +258,15 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
   }
   if (v4) {
     packed_.allocate(l);
-    const auto *flag = std::getenv("XEN_NEMO_ATTN_PAIR");
-    paired_ = flag && std::string_view(flag) == "1";
+    if (const char *flag = std::getenv("XEN_NEMO_ATTN_HEADS")) {
+      const std::string_view mode(flag);
+      if (mode == "auto")
+        head_mode_ = PackedKV::HeadMode::adaptive;
+      else if (mode == "2")
+        head_mode_ = PackedKV::HeadMode::pair;
+      else if (!mode.empty() && mode != "1")
+        throw std::invalid_argument("XEN_NEMO_ATTN_HEADS expects 1, 2 or auto");
+    }
   } else {
     half_.keys = l.alloc<sycl::half>(l.ctx * kDim);
     half_.values = l.alloc<sycl::half>(l.ctx * kDim);
@@ -328,7 +341,7 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     auto *result = result_ + r * kHeads * kDim;
     auto *selection = sparse ? selected_ : nullptr;
     if (packed_.keys)
-      packed_.attend(l.q, queries, selection, start, n, partials_, result, l.events, paired_);
+      packed_.attend(l.q, queries, selection, start, n, partials_, result, l.events, head_mode_);
     else
       attend_heads<1>(l.q, queries, half_, selection, start, n, partials_, result, l.events);
     r += n;

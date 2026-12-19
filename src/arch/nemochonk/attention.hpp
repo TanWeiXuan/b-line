@@ -13,6 +13,7 @@ struct HalfKV {
 };
 
 struct PackedKV {
+  enum class HeadMode { single, pair, adaptive };
   using bf16 = sycl::ext::oneapi::bfloat16;
   int8_t *keys{};
   uint8_t *values{};
@@ -22,7 +23,7 @@ struct PackedKV {
   sycl::event append(sycl::queue &q, const float *key, const float *value, int pos, int rows) const;
   // One causal segment batch, or a separate ordered sparse selection per query.
   void attend(sycl::queue &q, const float *query, const int32_t *selected, int pos, int rows,
-              float *partials, float *result, KernelTimes *events, bool paired) const;
+              float *partials, float *result, KernelTimes *events, HeadMode mode) const;
   float key(int p, int i) const { return float(keys[p * 256 + i]) * ks[p]; }
   float value(int p, int i) const {
     const int code = (values[p * 128 + i / 2] >> (4 * (i & 1))) & 15;
@@ -50,7 +51,7 @@ private:
   int next_ = 0;
   HalfKV half_;
   PackedKV packed_;
-  bool paired_ = false;
+  PackedKV::HeadMode head_mode_ = PackedKV::HeadMode::single;
   sycl::half *index_keys_;
   float *query_, *key_, *value_, *result_, *partials_;
   float *index_key_, *normal_, *index_query_, *head_weights_;

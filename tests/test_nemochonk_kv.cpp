@@ -36,19 +36,22 @@ static void check_attention(sycl::queue &q) {
   auto *partial = l.alloc<float>(kRows * 16 * 16 * 258);
   auto *out = l.alloc<float>(kRows * width);
   auto compare = [&](int pos, int rows, const int32_t *selection) {
-    std::vector<float> ref(rows * width), paired(rows * width);
-    for (bool pair : {false, true}) {
-      q.memset(out, pair ? 0xff : 0, ref.size() * sizeof(float));
-      kv.attend(q, query, selection, pos, rows, partial, out, nullptr, pair);
-      q.memcpy(pair ? paired.data() : ref.data(), out, ref.size() * sizeof(float)).wait_and_throw();
+    using Mode = PackedKV::HeadMode;
+    std::vector<float> ref(rows * width), actual(rows * width);
+    for (Mode mode : {Mode::single, Mode::pair, Mode::adaptive}) {
+      const bool baseline = mode == Mode::single;
+      q.memset(out, baseline ? 0 : 0xff, ref.size() * sizeof(float));
+      kv.attend(q, query, selection, pos, rows, partial, out, nullptr, mode);
+      q.memcpy(baseline ? ref.data() : actual.data(), out, ref.size() * sizeof(float)).wait_and_throw();
+      if (!baseline && actual != ref)
+        throw std::runtime_error("grouped packed attention mismatch");
     }
-    if (paired != ref)
-      throw std::runtime_error("paired packed attention mismatch");
   };
   compare(0, 1, nullptr);
   compare(99, 29, nullptr);
   compare(2044, 4, nullptr);
-  compare(2048, 4, selected);
+  for (int rows = 1; rows <= 4; ++rows)
+    compare(2048, rows, selected);
   compare(2048, kRows, selected);
 }
 

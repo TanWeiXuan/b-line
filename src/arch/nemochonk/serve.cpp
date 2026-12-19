@@ -3,7 +3,7 @@
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include <sycl/sycl.hpp>
-#include <sstream>
+#include "placement.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <cstdio>
 #include "gdp.hpp"
@@ -71,20 +71,9 @@ public:
 std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
   check(o);
   constexpr double gib = 1073741824.;
-  double dense[2] = {};
-  const auto index = model::read_text_file(cfg.dir() + "/tensors.tsv");
-  const int gpu = gpu_blocks_per_card(index);
+  const auto placement = ::xenithium::nemochonk::plan_placement(cfg.dir(), o.mtp);
+  const int gpu = placement.gpu_blocks;
   const int cpu = 14 - gpu;
-  std::istringstream f(index);
-  std::string name, type, hash;
-  int k, n, e;
-  size_t offset, bytes;
-  while (f >> name >> type >> k >> n >> e >> offset >> bytes >> hash) {
-    int layer = 40;
-    std::sscanf(name.c_str(), "blk.%d.", &layer);
-    if (name != "token_embd.weight" && e == 1)
-      dense[layer < 20 ? 0 : 1] += bytes / gib;
-  }
   serve::MemPlan p;
   p.arch = "nemochonk";
   p.exact = false;
@@ -92,7 +81,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.slots = 1;
   p.card_gib = util::plan_free_gib();
   p.context = p.kv_tokens = o.context;
-  p.weights_gib = std::max(dense[0], dense[1]);
+  p.weights_gib = std::max(placement.dense[0], placement.dense[1]) / gib;
   p.hot_experts = 2 * gpu * 512;
   p.experts_total = 28 * 512;
   p.moe_layers = 28;
@@ -107,7 +96,6 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   if (!o.mtp.empty()) {
     // Conservative maxima on card 1, plus three rollback prefixes per card.
     using ::xenithium::nemochonk::MtpExperts;
-    p.weights_gib += (1872648192. - 2. * MtpExperts::stack_bytes) / gib;
     if (MtpExperts::enabled()) {
       p.weights_gib += 2. * MtpExperts::stack_bytes / gib;
       p.scratch_gib += MtpExperts::scratch_bytes / gib;

@@ -6,6 +6,7 @@
 #include "xenithium/util/json.hpp"
 #include <algorithm>
 #include "../src/arch/nemochonk/host.hpp"
+#include "../src/arch/nemochonk/placement.hpp"
 #include <cmath>
 #include <vector>
 #include <iostream>
@@ -66,6 +67,18 @@ int main() try {
   check(supported_pair(b70, b70, 14) && !supported_pair(b60, b60, 14), "full target placement");
   check(!supported_pair(b60, b70, 10) && !supported_pair("iGPU", b70, 14) && !supported_pair(b70, b70, 11),
         "unsupported pair");
+  using nemochonk::dense_bytes;
+  check(dense_bytes("output.weight", true, 16, 1, 4096, true) == 2048 + 16 * sizeof(float),
+        "INT8 codes plus FP32 row scales");
+  check(dense_bytes("nextn.eh_proj.weight", true, 16, 1, 4096, false) == 4096 &&
+            dense_bytes("indexer.attn_k.weight", true, 16, 1, 4096, true) == 4096 &&
+            dense_bytes("ffn_down_shexp.weight", true, 16, 1, 4096, true) == 4096 &&
+            dense_bytes("ffn_gate_inp.weight", false, 16, 1, 4096, true) == 4096 &&
+            dense_bytes("attn_q.weight", true, 8, 1, 4096, true) == 4096,
+        "unquantized dense bytes");
+  check(dense_bytes("token_embd.weight", true, 16, 1, 4096, true) == 0 &&
+            dense_bytes("ffn_up_exps.weight", false, 16, 512, 4096, true) == 0,
+        "exclude host embeddings and separately counted experts");
   check_cpu_routes();
   const auto &entries = model::arch_registry();
   check(std::count_if(entries.begin(), entries.end(),

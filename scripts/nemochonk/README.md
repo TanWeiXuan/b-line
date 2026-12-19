@@ -43,8 +43,8 @@ Use the build and run section below with this `MODEL` and replace `--kv fp16`
 with `--kv int8-v4`. The offline equivalent is `XEN_NEMO_KV=int8-v4`. For
 native MTP, use the separate sidecar with depth 2 and CPU draft experts.
 Each GPU needs about 3.11 GiB more than the original placement at the same
-precision. Check both cards for adequate free memory. The current `--plan`
-estimate uses BF16 dense sizes even when INT8 is enabled. To revert the
+precision. Check both cards for adequate free memory. `--plan` uses the selected dense
+precision and counts the FP32 row scales, including native MTP when supplied. To revert the
 placement, set `MODEL="$MIXED"`.
 
 ## Testing a pair of B70s
@@ -62,7 +62,7 @@ OMP_NUM_THREADS=8 python3 scripts/nemochonk/bake_b70.py "$MIXED" "$ALL"
 
 The second directory links to the mixed weights, metadata and license. Keep both directories in place. The converter searches 21 clipping thresholds per group of 128, rounds the scale to FP16 and uses signed codes from −7 to 7. It checks each new stack against its pinned SHA-256 before renaming it. Re-run the same command to resume. If a hash fails, keep the original files and report the compiler and CPU. The loader accepts the pinned 20- and 24-block layouts on either matched pair. The 28-block layout requires two B70s.
 
-After building, run the server command below with `--plan` first, once with `MODEL="$MIXED"` and once with `MODEL="$ALL"`. Compare the estimate with free memory **on each GPU**. The plan assumes BF16 dense weights and excludes driver overhead. The embedding remains host mapped. Optional MTP has independent expert placement. Leave MTP off for the first comparison. The additional eight blocks change precision as well as placement, so generated tokens can differ.
+After building, run the server command below with `--plan` first, once with `MODEL="$MIXED"` and once with `MODEL="$ALL"`. Compare the estimate with free memory **on each GPU**. The plan uses the selected dense precision and excludes driver overhead. The embedding remains host mapped. Optional MTP has independent expert placement. Leave MTP off for the first comparison. The additional eight blocks change precision as well as placement, so generated tokens can differ.
 
 For comparable profiles, use the same prompt file, BF16 defaults and 32K allocation for both runs. See the timing section for the tokenizer dependency. These commands use fresh output directories.
 

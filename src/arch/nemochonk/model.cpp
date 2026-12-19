@@ -3,6 +3,7 @@
 #include "xenithium/arch/nemochonk/model.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "layer.hpp"
+#include "placement.hpp"
 #include "experts.hpp"
 #include "mtp_experts.hpp"
 #include "gdp.hpp"
@@ -89,6 +90,19 @@ Index read_index(const std::string &dir, int &gpu_blocks) {
   }
   return idx;
 }
+std::vector<Spec> read_mtp_index(const std::string &dir) {
+  std::ifstream f(dir + "/mtp.tsv", std::ios::binary);
+  std::string text((std::istreambuf_iterator<char>(f)), {});
+  ensure(digest(text.data(), text.size()) == "00b5f01de6e69769ec9372bf00ffacc7a45f29a8e2749c56f397d1b91ed94e87",
+         "unsupported MTP index");
+  std::istringstream input(text);
+  std::vector<Spec> tensors;
+  Spec s;
+  while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha)
+    tensors.push_back(s);
+  return tensors;
+}
+
 // DPAS expects VNNI tiles. Stream the 1.5 GiB output projection by row slices
 // into the final packed allocation rather than retaining a second full head.
 void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
@@ -99,8 +113,7 @@ void load_tensor(Layer &l, const Spec &s, const uint8_t *base) {
     // Experimental W8A16. Quantise only aligned BF16 projections. FP32
     // router parameters, indexer, embeddings, shared and routed experts
     // stay in the original representations. Limit host staging by tile.
-    const bool w8 =
-        enabled("XEN_NEMO_INT8") && !s.key.starts_with("indexer.") && s.key.find("_shexp") == std::string::npos;
+    const bool w8 = int8_projection(s.key, t.bf16, s.n, enabled("XEN_NEMO_INT8"));
     if (w8)
       t.row_scale = l.alloc<float>(s.n);
     auto dst = l.alloc<uint8_t>(w8 ? s.bytes / 2 : s.bytes);
@@ -386,15 +399,7 @@ struct Draft {
   float *concat, *residual, *recursive, *history;
   std::vector<uint16_t> staging;
   Draft(Layer &head, const std::string &dir, bool v4) : staging(kRows * dim) {
-    std::ifstream f(dir + "/mtp.tsv", std::ios::binary);
-    std::string text((std::istreambuf_iterator<char>(f)), {});
-    ensure(digest(text.data(), text.size()) == "00b5f01de6e69769ec9372bf00ffacc7a45f29a8e2749c56f397d1b91ed94e87",
-           "unsupported MTP index");
-    std::istringstream input(text);
-    std::vector<Spec> tensors;
-    Spec s;
-    while (input >> s.key >> s.type >> s.k >> s.n >> s.e >> s.offset >> s.bytes >> s.sha)
-      tensors.push_back(s);
+    const auto tensors = read_mtp_index(dir);
     constexpr size_t bytes = 1872648192;
     std::ifstream bin(dir + "/mtp.bin", std::ios::binary | std::ios::ate);
     ensure(bin.tellg() == std::streampos(bytes), "MTP length");
@@ -470,6 +475,21 @@ struct Draft {
   }
 };
 } // namespace
+Placement plan_placement(const std::string &dir, const std::string &mtp) {
+  Placement plan;
+  const auto index = read_index(dir, plan.gpu_blocks);
+  const bool int8 = enabled("XEN_NEMO_INT8");
+  auto count = [&](int card, const std::vector<Spec> &tensors) {
+    for (const auto &s : tensors)
+      plan.dense[card] += dense_bytes(s.key, s.type == "BF16", s.n, s.e, s.bytes, int8);
+  };
+  for (size_t i = 0; i < index.size(); ++i)
+    count(i < 20 ? 0 : 1, index[i]); // the shared output head is at index 40
+  if (!mtp.empty())
+    count(1, read_mtp_index(mtp));
+  return plan;
+}
+
 namespace sx = sycl::ext::oneapi::experimental;
 struct Model::Impl {
   // A single live KV prefix. Only recurrence and convolution need copying.

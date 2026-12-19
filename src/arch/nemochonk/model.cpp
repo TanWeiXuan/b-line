@@ -488,7 +488,20 @@ struct Block {
         load_tensor(l, half, base);
         half.offset += half.bytes;
         load_tensor(*peer, half, base);
-        l.tensors.at(s.key).n = s.n;
+        auto &t = l.tensors.at(s.key);
+        t.n = s.n;
+        if (l.split_prefill) {
+          // Keep both packed halves local for prompt work. The verifier
+          // uses the original TP layout, without moving weights or state.
+          const auto &right = peer->tensors.at(s.key);
+          const size_t bytes = right.row_scale ? half.bytes / 2 : half.bytes;
+          t.upper = l.alloc<uint8_t>(bytes);
+          q.memcpy(t.upper, right.data, bytes);
+          if (right.row_scale) {
+            t.upper_scale = l.alloc<float>(half.n);
+            q.memcpy(t.upper_scale, right.row_scale, half.n * sizeof(float));
+          }
+        }
       } else {
         load_tensor(l, s, base);
       }
@@ -784,6 +797,8 @@ struct Draft {
 Placement plan_placement(const std::string &dir, const std::string &mtp) {
   Placement plan;
   plan.tp = enabled("XEN_NEMO_TP_BACKBONE");
+  plan.split_prefill = enabled("XEN_NEMO_SPLIT_PREFILL");
+  ensure(!plan.split_prefill || plan.tp, "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
   plan.tp_experts = enabled("XEN_NEMO_TP_EXPERTS");
   plan.whole_experts = plan.tp_experts && enabled("XEN_NEMO_EP");
   plan.tp_gdp = plan.tp && enabled("XEN_NEMO_INT8") && enabled("XEN_NEMO_TP_GDP");
@@ -802,6 +817,8 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
           trunk_plane(s.key, s.type == "BF16", s.n, s.k, s.e, trunk && plan.tp)) {
         plan.dense[0] += bytes / 2;
         plan.dense[1] += bytes / 2;
+        if (trunk && plan.split_prefill)
+          plan.dense[card] += bytes / 2;
       } else {
         plan.dense[card] += bytes;
       }
@@ -1033,6 +1050,11 @@ struct Model::Impl {
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
     const bool tp = enabled("XEN_NEMO_TP_BACKBONE") || enabled("XEN_NEMO_TP_EXPERTS");
     ensure(!tp || !capture, "TP2 backbone requires eager execution");
+    if (enabled("XEN_NEMO_SPLIT_PREFILL")) {
+      ensure(enabled("XEN_NEMO_TP_BACKBONE"), "XEN_NEMO_SPLIT_PREFILL requires XEN_NEMO_TP_BACKBONE=1");
+      std::fprintf(stderr, "NemoChonk backbone prefill=layer decode=tp2 experts=%s\n",
+                   enabled("XEN_NEMO_TP_EXPERTS") ? "distributed" : "layer");
+    }
     queues.reserve(tp ? 4 : 2);
     ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
     const auto props = detailed ? sycl::property_list{sycl::property::queue::in_order{},

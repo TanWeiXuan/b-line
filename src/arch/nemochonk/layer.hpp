@@ -18,6 +18,9 @@ struct Tensor {
   int k{}, n{}, experts{};
   bool bf16{};        // source dtype
   float *row_scale{}; // non-null for opt-in INT8 projection storage
+  // Optional local copy of the independently packed second output half.
+  void *upper{};
+  float *upper_scale{};
 };
 
 // Owns all per-layer USM including state. Input and output buffers are device
@@ -32,6 +35,9 @@ struct Layer {
   // Metadata on the owner describes the full logical matrix.
   // Set by the scheduler, never inferred from the number of verifier rows.
   bool prefill = false;
+  const bool split_prefill = prefill_option("XEN_NEMO_SPLIT_PREFILL");
+  bool local_prompt() const { return prefill && split_prefill; }
+  int remote_rows() const { return split_prefill ? 4 : capacity; }
   Layer *peer = nullptr;
   float *local_plane = nullptr, *remote_plane = nullptr;
   KernelTimes *events = nullptr;

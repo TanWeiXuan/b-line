@@ -35,6 +35,19 @@ class PrefixPlanTest(unittest.TestCase):
         self.check_cache(chunk=1024)
         self.check_cache(chunk=4096)
 
+    def test_split_prompt_plan(self):
+        def wide(split):
+            return self.plan(chunk=4096, XEN_NEMO_BATCH="1024", XEN_NEMO_TP_BACKBONE="1",
+                             XEN_NEMO_INT8="1", XEN_NEMO_TP_GDP="1", XEN_NEMO_SPLIT_PREFILL=split)
+
+        tp, hybrid = wide("0"), wide("1")
+        # The authenticated target index has the same sharded byte count
+        # on each owner. Only the upper planes acquire a second copy.
+        self.assertAlmostEqual(hybrid["weights_gib"] - tp["weights_gib"], 0.9031, delta=0.002)
+        self.assertLess(hybrid["scratch_gib"], tp["scratch_gib"])
+        for key in ("kv_gib", "state_gib", "hot_gib", "prefix_gib"):
+            self.assertEqual(hybrid[key], tp[key])
+
     def test_staging_buffers(self):
         def wide(stage):
             return self.plan(chunk=4096, XEN_NEMO_BATCH="1024", XEN_NEMO_STAGE=stage,

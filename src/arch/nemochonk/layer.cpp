@@ -36,30 +36,35 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
       throw std::logic_error("invalid TP2 plane");
     if (!local_plane) {
       local_plane = work<float>(Slot::plane, capacity * 12288);
-      remote_plane = peer->work<float>(Slot::plane, capacity * 6144);
-      peer->converted = peer->work<bf>(Slot::converted, capacity * 12288);
+      remote_plane = peer->work<float>(Slot::plane, remote_rows() * 6144);
+      peer->converted = peer->work<bf>(Slot::converted, remote_rows() * 12288);
     }
     // Match the unsplit reduction order. Dedicated peer queues avoid
     // cycles when the two prompt pipeline stages are active concurrently.
     const int split = kernels::dense_auto_ksplit(t.n, t.k);
     auto *left = local_plane;
     auto *right = remote_plane;
-    auto &aux = peer->q;
-    if (events) {
-      profile_transfer(q, a, aux, peer->converted, size_t(rows) * t.k * sizeof(bf));
-    } else {
-      auto ready = q.ext_oneapi_submit_barrier();
-      peer_copy(PrefillTrace::dense, aux, peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
+    auto *joined = left + rows * half;
+    const bool here = local_prompt();
+    if (here && !t.upper)
+      throw std::logic_error("missing local prompt plane");
+    if (!here) {
+      if (rows > remote_rows())
+        throw std::logic_error("TP2 decode width");
+      if (events)
+        profile_transfer(q, a, peer->q, peer->converted, size_t(rows) * t.k * sizeof(bf));
+      else
+        peer_copy(PrefillTrace::dense, peer->q, peer->converted, a, size_t(rows) * t.k * sizeof(bf),
+                  q.ext_oneapi_submit_barrier());
     }
     auto local = gemm(rows, a, t.data, t.row_scale, half, t.k, left, split);
-    auto remote = peer->gemm(rows, peer->converted, other.data, other.row_scale, half, t.k, right, split);
-    // Join the second half to the first on the owner. GPU memory in a
-    // common context allows the driver to select the transfer mechanism.
-    auto *joined = left + rows * half;
-    if (events) {
-      profile_transfer(aux, right, q, joined, size_t(rows) * half * sizeof(float));
-    } else {
-      peer_copy(PrefillTrace::dense, q, joined, right, size_t(rows) * half * sizeof(float), remote);
+    auto remote = here ? gemm(rows, a, t.upper, t.upper_scale, half, t.k, joined, split)
+                       : peer->gemm(rows, peer->converted, other.data, other.row_scale, half, t.k, right, split);
+    if (!here) {
+      if (events)
+        profile_transfer(peer->q, right, q, joined, size_t(rows) * half * sizeof(float));
+      else
+        peer_copy(PrefillTrace::dense, q, joined, right, size_t(rows) * half * sizeof(float), remote);
     }
     auto stitch = q.parallel_for(sycl::range<1>(size_t(rows) * half), [=](sycl::id<1> i) {
       const int offset = (i[0] / half) * 2 * half + i[0] % half;
@@ -69,7 +74,9 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     if (events) {
       events->add(local, key);
       events->add(stitch, "tp_join");
-      if (peer->events)
+      if (here)
+        events->add(remote, key);
+      else if (peer->events)
         peer->events->add(remote, key);
     }
     return;

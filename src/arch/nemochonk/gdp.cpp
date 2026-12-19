@@ -291,8 +291,8 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
     // These replace Layer::project's lazy workspaces. Subsequent FFN
     // projections can need a wider input than GDP.
     l.local_plane = l.work<float>(Slot::gdp_plane, l.capacity * 2 * half_channels);
-    l.remote_plane = l.peer->work<float>(Slot::gdp_plane, l.capacity * half_channels);
-    l.peer->converted = l.peer->work<Layer::bf>(Slot::converted, l.capacity * 12288);
+    l.remote_plane = l.peer->work<float>(Slot::gdp_plane, l.remote_rows() * half_channels);
+    l.peer->converted = l.peer->work<Layer::bf>(Slot::converted, l.remote_rows() * 12288);
   }
   conv_ = vector_param(l, "ssm_conv1d.weight", 4 * channels);
   a_ = vector_param(l, "ssm_a.weight", heads);
@@ -363,9 +363,9 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
 
   if (fuse_) {
     const auto *input = l.cast_input(x, rows, q_width);
-    if (l.peer) {
+    if (l.peer && !l.local_prompt()) {
       project_pair(l, input, qkv, gate, rows);
-    } else if (rows <= 4) {
+    } else if (!l.peer && rows <= 4) {
       auto plane = [&](const char *key, float *dst) {
         const auto &t = l.tensors.at(key);
         return Plane{static_cast<const int8_t *>(t.data), t.row_scale, dst};

@@ -117,12 +117,14 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     p.scratch_gib += expert_buffers * 4. / 1024 * rows / kPrefillRows;
   if (placement.whole_experts)
     p.scratch_gib += expert_buffers * double(rows) * 10 * (4096 + 768 / 2) * sizeof(float) / gib;
+  const int remote_rows = placement.split_prefill ? 4 : rows;
   if (placement.tp)
-    p.scratch_gib += (shared ? 1. : 20.) * rows * (12288 * 4 + 6144 * 4 + 12288 * 2) / gib;
+    p.scratch_gib += (shared ? 1. : 20.) * (rows * 12288 * 4 + remote_rows * (6144 * 4 + 12288 * 2)) / gib;
   if (placement.tp_gdp) {
     // Wide stages keep one GDP pair alongside the normal projection pair.
-    const double extra = shared ? 18432 + 9216 : 16 * ((18432 - 12288) + (9216 - 6144));
-    p.scratch_gib += rows * extra * sizeof(float) / gib;
+    const double extra = shared ? rows * 18432 + remote_rows * 9216
+                                : 16 * (rows * (18432 - 12288) + remote_rows * (9216 - 6144));
+    p.scratch_gib += extra * sizeof(float) / gib;
   }
   p.scratch_gib += std::max(placement.hot_scratch[0], placement.hot_scratch[1]) / gib;
   // Host expert and embedding files are demand-paged rather than pinned.

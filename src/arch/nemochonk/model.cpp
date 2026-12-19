@@ -43,6 +43,47 @@ bool enabled(const char *key) {
   const auto *value = std::getenv(key);
   return value && std::string_view(value) == "1";
 }
+// Return one FP32 winner per row, retaining the smallest token ID on ties.
+// A non-finite score anywhere in a row invalidates the entire reduction.
+struct Winner {
+  int id;
+  float score;
+};
+void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, Winner *winners) {
+  ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= 4, "invalid pick shape");
+  const int groups = cols / 256;
+  auto first = l.q.parallel_for(sycl::nd_range<1>(rows * cols, 256), [=](sycl::nd_item<1> it) {
+    const int i = it.get_global_id(0);
+    const float v = logits[i];
+    auto g = it.get_group();
+    const float m = sycl::reduce_over_group(g, v, sycl::maximum<float>());
+    const int j = sycl::reduce_over_group(g, !sycl::isfinite(v) ? -1 : v == m ? i : rows * cols, sycl::minimum<int>());
+    if (!it.get_local_id(0))
+      scratch[it.get_group(0)] = j;
+  });
+  l.record(first, "pick");
+  auto last = l.q.parallel_for(sycl::nd_range<1>(rows * 256, 256), [=](sycl::nd_item<1> it) {
+    const int r = it.get_group(0);
+    int j = cols;
+    float v = -INFINITY;
+    for (int i = it.get_local_id(0); i < groups; i += 256) {
+      const int k = scratch[r * groups + i];
+      if (k < 0) {
+        j = -1;
+        break;
+      }
+      if (logits[k] > v) {
+        j = k - r * cols;
+        v = logits[k];
+      }
+    }
+    const float m = sycl::reduce_over_group(it.get_group(), v, sycl::maximum<float>());
+    const int k = sycl::reduce_over_group(it.get_group(), j < 0 ? -1 : v == m ? j : cols, sycl::minimum<int>());
+    if (!it.get_local_id(0))
+      winners[r] = {k, m};
+  });
+  l.record(last, "pick");
+}
 struct Mapping {
   const uint8_t *data;
   explicit Mapping(const std::string &path) {
@@ -614,6 +655,7 @@ struct Model::Impl {
   std::array<Streams, kRows> transfer;
   std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(kRows * dim);
   int *d_pick = nullptr;
+  Winner *d_winners = nullptr;
   bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
   const bool serial = enabled("XEN_NEMO_SERIAL");
   std::vector<float> row;
@@ -662,7 +704,8 @@ struct Model::Impl {
     final_norm = head->alloc<float>(dim);
     gpu_logits = head->alloc<float>(4 * vocab_size);
     emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(kRows * dim);
-    d_pick = head->alloc<int>(1025);
+    d_pick = head->alloc<int>(4 * (vocab_size / 256));
+    d_winners = head->alloc<Winner>(4);
     std::fprintf(stderr, "NemoChonk rows=%d pick=%s\n", batch, device_pick ? "device" : "host");
     for (auto &q : queues)
       q.wait_and_throw();
@@ -720,53 +763,29 @@ struct Model::Impl {
     head->mv("output.weight", final_norm, gpu_logits);
     select(gpu_logits);
   }
-  void select(const float *logits) {
+  void select(const float *logits, int count = 1, int32_t *out = nullptr) {
     if (device_pick) {
-      // Greedy requests need only the smallest index of the maximum. Reserve
-      // -1 for any non-finite logit. Fetch the full row lazily for sampling.
-      auto *picks = d_pick;
-      auto first_pick = queues[1].parallel_for(sycl::nd_range<1>(vocab_size, 256), [=](sycl::nd_item<1> it) {
-        int i = it.get_global_id(0);
-        float v = logits[i];
-        auto g = it.get_group();
-        float m = sycl::reduce_over_group(g, v, sycl::maximum<float>());
-        int j = sycl::reduce_over_group(g, !sycl::isfinite(v) ? -1 : v == m ? i : vocab_size, sycl::minimum<int>());
-        if (!it.get_local_id(0))
-          picks[it.get_group(0)] = j;
-      });
-      head->record(first_pick, "pick");
-      auto final_pick = queues[1].parallel_for(sycl::nd_range<1>(256, 256), [=](sycl::nd_item<1> it) {
-        auto g = it.get_group();
-        int j = vocab_size;
-        float v = -INFINITY;
-        for (int i = it.get_local_id(0); i < 1024; i += 256) {
-          const int k = picks[i];
-          if (k < 0) {
-            j = -1;
-            break;
-          }
-          if (logits[k] > v) {
-            j = k;
-            v = logits[k];
-          }
-        }
-        float m = sycl::reduce_over_group(g, v, sycl::maximum<float>());
-        int k = sycl::reduce_over_group(g, j < 0 ? -1 : v == m ? j : vocab_size, sycl::minimum<int>());
-        if (!it.get_local_id(0))
-          picks[1024] = k;
-      });
-      head->record(final_pick, "pick");
-      queues[1].memcpy(&best, d_pick + 1024, sizeof(best)).wait_and_throw();
-      ensure(unsigned(best) < vocab_size, "non-finite logit");
+      std::array<Winner, 4> winners;
+      pick_rows(*head, logits, count, vocab_size, d_pick, d_winners);
+      queues[1].memcpy(winners.data(), d_winners, count * sizeof(Winner)).wait_and_throw();
+      for (int r = 0; r < count; ++r) {
+        best = winners[r].id;
+        ensure(unsigned(best) < vocab_size, "non-finite logit");
+        if (out)
+          out[r] = best;
+      }
       return;
     }
-    queues[1].memcpy(row.data(), logits, vocab_size * 4).wait_and_throw();
-    best = 0;
-    for (int i = 0; i < vocab_size; i++) {
-      if (!std::isfinite(row[i]))
-        throw std::runtime_error("non-finite logit");
-      if (row[i] > row[best])
-        best = i;
+    for (int r = 0; r < count; ++r) {
+      queues[1].memcpy(row.data(), logits + r * vocab_size, vocab_size * sizeof(float)).wait_and_throw();
+      best = 0;
+      for (int i = 0; i < vocab_size; i++) {
+        ensure(std::isfinite(row[i]), "non-finite logit");
+        if (row[i] > row[best])
+          best = i;
+      }
+      if (out)
+        out[r] = best;
     }
   }
   void copy_logits(std::vector<float> &out) {
@@ -890,10 +909,7 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
   m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
   m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
   m.head->mv("output.weight", m.draft->history + dim, m.gpu_logits, s.rows);
-  for (int i = 0; i < s.rows; i++) {
-    m.select(m.gpu_logits + i * vocab_size);
-    m.picks[i] = m.best;
-  }
+  m.select(m.gpu_logits, s.rows, m.picks.data());
   m.pending = m.best = -1;
 }
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &accepted) {

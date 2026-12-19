@@ -184,6 +184,20 @@ int main() try {
   check(nemochonk::configured_stage_keep() == 512, "full stage residency");
   unsetenv("XEN_NEMO_STAGE");
   unsetenv("XEN_NEMO_STAGE_KEEP");
+  setenv("XEN_NEMO_SWITCH_EP", "1", 1);
+  setenv("XEN_NEMO_SPLIT_PREFILL", "1", 1);
+  setenv("XEN_NEMO_TP_EXPERTS", "1", 1);
+  setenv("XEN_NEMO_EP", "0", 1);
+  bool rejected_switch = false;
+  try {
+    nemochonk::configured_expert_switch();
+  } catch (const std::invalid_argument &) {
+    rejected_switch = true;
+  }
+  check(rejected_switch, "exchange projection shards");
+  setenv("XEN_NEMO_EP", "1", 1);
+  check(nemochonk::configured_expert_switch(), "exchange whole experts");
+  unsetenv("XEN_NEMO_SWITCH_EP");
   check_cpu_routes();
   check_worker();
   const auto &entries = model::arch_registry();

@@ -522,7 +522,9 @@ struct Experts::Impl {
     return ptr;
   }
   int capacity = kRows;
-  void init(int ranks, bool remote, bool whole, StageScratch *pool) {
+  void init(int ranks, bool remote, bool whole, StageScratch *pool, bool borrowed = false) {
+    if (borrowed)
+      capacity = 4;
     if (pool)
       capacity = pool->rows;
     auto work = [&]<class T>(T *&dst, Slot slot, size_t count) {
@@ -531,8 +533,10 @@ struct Experts::Impl {
     auto matrix = [&] {
       return Matrix{allocate<uint8_t>(kExperts * kCodes / ranks), allocate<sycl::half>(kExperts * kScales / ranks)};
     };
-    up = matrix();
-    down = matrix();
+    if (!borrowed) {
+      up = matrix();
+      down = matrix();
+    }
     if (prefill_option("XEN_NEMO_EXPERT_A8")) {
       work(a8.codes, Slot::expert_a8, capacity * kRoutes * kHidden);
       work(a8.scales, Slot::expert_scales, capacity * kRoutes * kHidden / kGroup);
@@ -549,18 +553,57 @@ struct Experts::Impl {
 };
 
 Experts::Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
-                 const std::string &down_sha256, sycl::queue *peer, bool whole, StageScratch *pool, StageScratch *peer_pool)
-    : impl_(std::make_unique<Impl>(q)), whole_(peer && whole) {
+                 const std::string &down_sha256, sycl::queue *peer, bool whole, StageScratch *pool, StageScratch *peer_pool,
+                 bool switch_ep)
+    : impl_(std::make_unique<Impl>(q)), whole_(peer && whole), switch_ep_(switch_ep) {
+  if (switch_ep && !whole_)
+    throw std::invalid_argument("expert exchange needs whole-expert placement");
   auto &s = *impl_;
   if (peer) {
     if (peer->get_context() != q.get_context())
       throw std::invalid_argument("TP experts require a shared context");
     peer_ = std::make_unique<Impl>(*peer);
-    peer_->init(2, true, whole_, peer_pool);
+    peer_->init(2, true, whole_, switch_ep ? nullptr : peer_pool, switch_ep);
+  }
+  if (switch_ep) {
+    s.init(1, false, false, pool);
+    upload(q, s.up, kHidden, kLatent, up_path, up_sha256, nullptr, {}, false);
+    upload(q, s.down, kLatent, kHidden, down_path, down_sha256, nullptr, {}, false);
+    return;
   }
   s.init(peer ? 2 : 1, false, whole_, pool);
   upload(q, s.up, kHidden, kLatent, up_path, up_sha256, peer, peer ? peer_->up : Matrix{}, whole_);
   upload(q, s.down, kLatent, kHidden, down_path, down_sha256, peer, peer ? peer_->down : Matrix{}, whole_);
+}
+
+void Experts::exchange(Experts &other, sycl::queue &left, sycl::queue &right, uint8_t *tmp_left, uint8_t *tmp_right) {
+  if (!switch_ep_ || !other.switch_ep_ || !left.is_in_order() || !right.is_in_order() ||
+      left.get_device() != impl_->q.get_device() || right.get_device() != other.impl_->q.get_device() ||
+      left.get_device() != other.peer_->q.get_device() || right.get_device() != peer_->q.get_device())
+    throw std::logic_error("invalid paired expert owners");
+  auto swap = [&](void *a, void *b, size_t bytes) {
+    auto *x = static_cast<uint8_t *>(a);
+    auto *y = static_cast<uint8_t *>(b);
+    for (size_t i = 0; i < bytes; i += exchange_tile) {
+      const size_t size = std::min(exchange_tile, bytes - i);
+      // Both reads must finish before either source is overwritten. Each
+      // in-order queue owns its scratch through the following local copy.
+      auto read_y = left.memcpy(tmp_left, y + i, size);
+      auto read_x = right.memcpy(tmp_right, x + i, size);
+      left.memcpy(x + i, tmp_left, size, read_x);
+      right.memcpy(y + i, tmp_right, size, read_y);
+    }
+  };
+  auto upper = [](Matrix m) {
+    return Matrix{m.codes + kCodes * 256, m.scales + kScales * 256};
+  };
+  for (auto field : {&Impl::up, &Impl::down}) {
+    auto a = upper((*impl_).*field), b = upper((*other.impl_).*field);
+    swap(a.codes, b.codes, kCodes * 256);
+    swap(a.scales, b.scales, kScales * 256 * sizeof(sycl::half));
+    (*peer_).*field = b;
+    (*other.peer_).*field = a;
+  }
 }
 
 Experts::~Experts() {
@@ -572,7 +615,11 @@ Experts::~Experts() {
 
 void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows,
                    KernelTimes *events, KernelTimes *peer_events, bool prefill) {
-  if (rows < 1 || rows > impl_->capacity || (peer_ && rows > peer_->capacity))
+  const bool distributed = peer_ && !(switch_ep_ && prefill);
+  const bool whole = whole_ && distributed;
+  if (switch_ep_ && distributed && !peer_->up.codes)
+    throw std::logic_error("expert exchange not initialized");
+  if (rows < 1 || rows > impl_->capacity || (distributed && rows > peer_->capacity))
     throw std::invalid_argument("bad expert row count");
   auto &s = *impl_;
   auto *pre = s.pre;
@@ -580,18 +627,18 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
   auto *values = s.values;
   const int bin_rows = rows > 4 ? s.bin_rows : 4;
   // Retain the original path for prompt tails and occupancy diagnostics.
-  const bool direct = whole_ && s.direct_ep && !prefill && rows <= 4 && !s.bin_stats && !events && !peer_events;
-  if (!direct && (rows > 1 || peer_)) {
+  const bool direct = whole && s.direct_ep && !prefill && rows <= 4 && !s.bin_stats && !events && !peer_events;
+  if (!direct && (rows > 1 || distributed)) {
     if ((events || s.bin_stats) && !s.occupancy) {
       s.occupancy = s.allocate<unsigned>(Impl::counters);
       s.q.memset(s.occupancy, 0, Impl::counters * sizeof(unsigned));
     }
-    auto ev_bins = make_bins(s.q, ids, rows, s.bins, s.occupancy, bin_rows, whole_ ? 0 : -1);
+    auto ev_bins = make_bins(s.q, ids, rows, s.bins, s.occupancy, bin_rows, whole ? 0 : -1);
     if (events)
       events->add(ev_bins, "expert_bins");
   }
-  const bool sharded = peer_ && !whole_;
-  if (peer_) {
+  const bool sharded = distributed && !whole;
+  if (distributed) {
     auto &p = *peer_;
     const int count = rows * kRoutes;
 
@@ -604,7 +651,7 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       peer_copy(PrefillTrace::experts, p.q, p.input, latent, rows * kLatent * sizeof(float));
     }
     if (!direct) {
-      auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr, bin_rows, whole_ ? 1 : -1);
+      auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr, bin_rows, whole ? 1 : -1);
       if (peer_events)
         peer_events->add(peer_bins, "expert_bins");
     }
@@ -614,7 +661,7 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     return t.a8.project<Up>(t.q, Up ? t.up : t.down, route_ids, t.bins, rows, bin_rows, input, t.hidden,
                             Up ? t.pre : t.values, sharded ? 2 : 1, side, stats);
   };
-  if (whole_) {
+  if (whole) {
     // Each rank holds both projections of its 256 experts. Bins retain
     // original route slots so no host routing or partial sum is needed.
     auto run = [&](Impl &rank, int side, const int *route_ids, const float *input, KernelTimes *stats) {
@@ -723,7 +770,6 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     if (events)
       events->add(ev_down, "expert_down");
   }
-  const bool whole = whole_;
   auto ev_reduce = s.q.parallel_for(sycl::range<1>(rows * kLatent), [=](sycl::id<1> j) {
     float y = 0;
     const int base = (j[0] / kLatent) * kRoutes;

@@ -562,7 +562,7 @@ struct Block {
       experts = std::make_unique<Experts>(stage ? stage->owner : q, prefix + "up_exps.weight.i4",
                                           prefix + "down_exps.weight.i4", up, down,
                                           enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr, enabled("XEN_NEMO_EP"),
-                                          pool, peer_pool);
+                                          pool, peer_pool, configured_expert_switch());
     }
   }
   ~Block() {
@@ -887,6 +887,32 @@ struct Model::Impl {
   std::array<std::unique_ptr<PrefillStage>, 2> staging;
   std::array<std::unique_ptr<ExpertStage>, 2> expert_stages;
   std::array<std::unique_ptr<Block>, 40> blocks;
+  const bool switch_ep = configured_expert_switch();
+  bool exchanged = false, exchange_failed = false;
+  uint8_t *exchange_scratch[2]{};
+  std::vector<std::pair<Experts *, Experts *>> pairs;
+  void place_experts(bool decode) {
+    if (!switch_ep)
+      return;
+    ensure(!exchange_failed, "incomplete expert exchange, reload the model");
+    if (exchanged == decode)
+      return;
+    // The prior phase has consumed its expert outputs on the two owner
+    // queues. Never resume inference with a partially exchanged stack.
+    exchange_failed = true;
+    auto start = PrefillTrace::Clock::now();
+    for (auto &q : queues)
+      q.wait_and_throw();
+    for (auto [a, b] : pairs)
+      a->exchange(*b, queues[0], queues[1], exchange_scratch[0], exchange_scratch[1]);
+    queues[0].wait_and_throw();
+    queues[1].wait_and_throw();
+    exchanged = decode;
+    exchange_failed = false;
+    if (trace)
+      std::fprintf(stderr, "NemoChonk expert_exchange decode=%d bytes_per_card=%zu ms=%.4f\n",
+                   decode, pairs.size() * 792 * 1024 * 1024, PrefillTrace::ms(start));
+  }
   std::unique_ptr<Layer> head, peer_head;
   static constexpr int half_vocab = vocab_size / 2;
   float *peer_input = nullptr, *peer_logits = nullptr;
@@ -1124,6 +1150,18 @@ struct Model::Impl {
                    : b->ff    ? "dense"
                               : "no-ffn");
     }
+    if (switch_ep) {
+      std::vector<Experts *> list[2];
+      for (int i = 0; i < 40; ++i)
+        if (blocks[i]->experts)
+          list[i / 20].push_back(blocks[i]->experts.get());
+      ensure(list[0].size() == list[1].size(), "unbalanced expert exchange");
+      for (size_t i = 0; i < list[0].size(); ++i)
+        pairs.emplace_back(list[0][i], list[1][i]);
+      for (int c = 0; c < 2; ++c)
+        exchange_scratch[c] = blocks[c * 20]->l.alloc<uint8_t>(Experts::exchange_tile);
+      std::fprintf(stderr, "NemoChonk expert placement prefill=layer decode=whole pairs=%zu\n", pairs.size());
+    }
     head = std::make_unique<Layer>(queues[1], 40, ctx, pools[1].get());
     for (auto s : idx[40]) {
       if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
@@ -1338,6 +1376,7 @@ struct Model::Impl {
   }
   void forward(const int32_t *tokens, int n) {
     ensure(n > 0 && n <= ctx - pos, "context exhausted");
+    place_experts(decoding);
     if (!decoding && alternate && n > batch) {
       pipeline(tokens, n);
     } else if (!decoding && wide_handoff && n <= batch) {
@@ -1481,6 +1520,7 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
   ensure(!s.slot && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 && s.rows <= m.ctx - m.pos,
          "invalid verify chain");
   m.decoding = true;
+  m.place_experts(true);
   m.verifying = s.rows;
   std::copy_n(s.tokens, s.rows, m.inputs.begin());
   if (m.device_verify) {

@@ -15,7 +15,11 @@ struct Experts {
   // SHA-256 digests during upload. The queue must be in order.
   Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
           const std::string &down_sha256, sycl::queue *peer = nullptr, bool whole = false,
-          StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr);
+          StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr, bool switch_ep = false);
+  // Pair layers on opposite devices. Exchange the upper 256 experts in
+  // bounded tiles. Repeating the exchange restores both contiguous stacks.
+  static constexpr size_t exchange_tile = 16 * 1024 * 1024;
+  void exchange(Experts &other, sycl::queue &left, sycl::queue &right, uint8_t *tmp_left, uint8_t *tmp_right);
   ~Experts();
   Experts(const Experts &) = delete;
   Experts &operator=(const Experts &) = delete;
@@ -29,7 +33,7 @@ struct Experts {
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_, peer_;
-  bool whole_;
+  bool whole_, switch_ep_;
 };
 
 } // namespace xenithium::nemochonk

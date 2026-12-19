@@ -11,6 +11,15 @@ inline bool prefill_option(const char *key) {
   return v && std::string_view(v) == "1";
 }
 
+inline bool configured_expert_switch() {
+  if (!prefill_option("XEN_NEMO_SWITCH_EP"))
+    return false;
+  if (!prefill_option("XEN_NEMO_SPLIT_PREFILL") || !prefill_option("XEN_NEMO_TP_EXPERTS") ||
+      !prefill_option("XEN_NEMO_EP"))
+    throw std::invalid_argument("XEN_NEMO_SWITCH_EP requires split prefill, TP experts and whole experts");
+  return true;
+}
+
 inline int configured_chunk(int requested = 0) {
   if (requested == 128 || requested == 1024 || requested == 4096)
     return requested;

@@ -141,3 +141,11 @@ unsloth b12631 fork), used under the MIT licence below; the kernels around them 
 Ideas credited, no code copied (DeepSeek quant and engine): Unsloth (importance-aware mixed-precision quantization); Project Maya, PR #1723 (no licence; the layout "all experts in the
 cards, Engram tables in RAM", sequential error feedback while fitting, lean IQ kernel shapes).
 
+
+NemoChonk GPU support (src/arch/nemochonk, tools and scripts/nemochonk): the GPU implementation is a community port of
+B-Line by TanWeiXuan (github.com/TanWeiXuan/b-line, branch nemochonk-b60, based on B-Line v1.1.3), merged into B-Line
+with his permission and credited here; the measurements on 2 x Arc Pro B70 are deriknel's (issue #45) and ours. The
+two-signal architecture is Mistral AI's NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Ecosystem Open-Weight License; no
+weights are included in this repository). The merge fixes (tokenizer pre-tokenizer flag names, PCI-id device names) are
+ours. The INT4-g128 GPU checkpoint (nemo-nano-b60-int4-v1) is TanWeiXuan's conversion of Mistral's release; its licence
+is Mistral's, and the download keeps the licence file.

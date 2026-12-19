@@ -18,11 +18,36 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
-## NemoChonk Nano on two Intel Arc Pro GPUs (experimental)
+## NemoChonk on Arc Pro B60/B70: GPU preview (community port, 19 Dec 2026)
 
-Enable `-DXENITHIUM_NEMOCHONK=ON` for the single-slot text server and offline runner. The GPU backend
-uses a prepared mixed INT4/MXFP4 checkpoint, with optional native MTP and prefix snapshots. The CPU preview
-remains available in both builds. See the [build, model and test guide](scripts/nemochonk/README.md).
+NemoChonk-Nano-95B-A7B-Preview (`nemochonk` arch, build with `-DXENITHIUM_NEMOCHONK=ON`, off by default) runs on a
+pair of Arc Pro B70 or B60 cards: all 28 expert blocks on the cards (14 per B70) or the 20-block mixed layout, MXFP4
+experts via DPAS int8, Gated Delta Net and MQA attention on the XMX path, MTP and prefix cache. The implementation is
+**TanWeiXuan's community port** (`nemochonk-b60`, a B-Line branch based on v1.1.3; 88 commits), with 2 x B70
+measurements by **deriknel**; we merged it onto main (one conflict in `src/CMakeLists.txt`), fixed the two merge /
+device issues below, and measured it on our 2 x B70 pair. See `docs/nemo-gpu-preview.md` and
+`scripts/nemochonk/{README,RESULTS}.md`.
+
+- `src/arch/nemochonk`, `include/xenithium/arch/nemochonk`, `src/kernels` additions: the arch, host/worker, GDP
+  (linear attention), MQA attention, experts (DPAS int8 + MXFP4), router, wide residual, MTP, serve backend; registered
+  under `XENITHIUM_NEMOCHONK` (CMake option) so default builds are unchanged.
+- `scripts/nemochonk/`: pinned download + verify (TanWeiXuan's `nemo-nano-b60-int4-v1` release), `prepare.py`,
+  `bake_b70.py` (all 28 blocks on two B70s, +12.375 GiB), MTP sidecar preparation, bench jobs + lookup grader,
+  placement/prefix tests.
+- Two fixes from the merge: the tokenizer's `tekken` flag collided with the CPU preview's `o200k` pre-tokenizer (one
+  was renamed; raw-byte lookup for both), and the paired-card check accepts the PCI ids `0xe223` (B70) / `0xe211`
+  (B60) for runtimes that report the card by PCI id only.
+- Measured on our 2 x B70 pair (octo, 19 Dec): all-28 INT8 dense, FP16 KV: **998.7 tok/s prefill / 66.1 tok/s decode**
+  at 512+64; 837.8 / 62.5 at 4096+128; 810.9 / 62.5 at 7680; 762.0 / 58.7 at 32256+512; BF16 dense 904.9 / 46.2 at
+  512. Lookups 3/3 at 7,680 and 32,256. The community's 2 x B60 numbers are in `scripts/nemochonk/RESULTS.md`.
+- Tests: `xenithium-test-nemochonk-host`, `-gdp`, `-kv`, `-mtp` pass; `-experts` on the real all-28 weights passes;
+  `-prefix` with the MTP sidecar passes (depth 1/2/3); `xenithium-test-model` and `xenithium-test-tokenizer` pass;
+  `tests/install/test-docs.py` passes.
+- Limits: two cards only in this preview (no 1-card/4-card EP4 path yet); text only, one sequence per slot; the
+  checkpoint is the community INT4-g128 conversion; `XEN_NEMO_TP_HEAD=1` with `XEN_NEMO_MTP_GPU=1` was ~200x slow on
+  our pair (leave TP_HEAD off); INT8 dense is a quality-changing experiment (+1.50 %/+2.02 % BF16, +2.45 %/+1.65 %
+  INT8 perplexity vs an approximate MXFP4 GGUF reference on 89 code / 99 prose tokens). Licence: Mistral 5 Ecosystem
+  Open-Weight License, weights not re-hosted.
 
 ## Muse-Glimmer-1.5-30B: CPU preview (unreleased, M1)
 

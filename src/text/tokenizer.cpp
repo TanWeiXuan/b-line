@@ -521,7 +521,7 @@ struct Tokenizer::Impl {
   static constexpr bool tekken_v15 = false;
 #endif
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
-  bool tekken = false;  // the pre-tokenizer is the GPT-4o / o200k word pattern (Muse-Glimmer-1.5, "inkling2")
+  bool o200k = false;   // the pre-tokenizer is the GPT-4o / o200k word pattern (Muse-Glimmer-1.5, "inkling2")
   bool dsv41 = false;  // ... or DeepSeek-V4.1's (same, with match_dsv41 as its third Split)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
@@ -622,7 +622,7 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
   if (!flint) {
-    if (rx && *rx == kTekkenWords) tekken = true;
+    if (rx && *rx == kTekkenWords) o200k = true;
     else if (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM)) return fail("pre_tokenizer: split pattern not implemented");
   }
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
@@ -1033,7 +1033,7 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     }
     return;
   }
-  if (tekken || tekken_v15) {
+  if (o200k || tekken_v15) {
     size_t i = 0, digits_end = 0;
     while (i < cps.size()) {
       size_t j = match_tekken(cps.data(), cps.size(), i, !tekken_v15);
@@ -1192,7 +1192,7 @@ int32_t Tokenizer::token_id(std::string_view token) const {
   const Impl &m = *impl_;
   for (const Impl::Added &a : m.added)
     if (a.text == token) return a.id;
-  if (m.sp || m.tekken_v15) {
+  if (m.sp || m.tekken_v15 || m.o200k) {
     auto it = m.by_bytes.find(std::string(token));
     return it == m.by_bytes.end() ? -1 : it->second;
   }

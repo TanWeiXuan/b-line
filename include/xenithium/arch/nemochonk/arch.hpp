@@ -12,7 +12,12 @@ model::ArchEntry entry();
 
 inline bool supported_pair(std::string_view a, std::string_view b, int blocks) {
   auto both = [&](std::string_view sku) { return a.find(sku) != a.npos && b.find(sku) != b.npos; };
-  return ((blocks == 10 || blocks == 12) && (both("B60") || both("B70"))) || (blocks == 14 && both("B70"));
+  // Some UMD versions report the card only by its PCI id, "Intel(R) Graphics [0xe223]" / "[0xe211]",
+  // instead of a name containing the SKU: Battlemage G31 (Arc Pro B70) is 8086:e223, G21 (B60) 8086:e211.
+  // Accept the id as well so the dual-B70 layout can be selected on those hosts.
+  const bool b60 = both("B60") || both("0xe211");
+  const bool b70 = both("B70") || both("0xe223");
+  return ((blocks == 10 || blocks == 12) && (b60 || b70)) || (blocks == 14 && b70);
 }
 
 // One context ceiling for the planner, the server options and the runtime. Above 32,768 only a pair of

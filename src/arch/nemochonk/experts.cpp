@@ -4,6 +4,8 @@
 #include <openssl/evp.h>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -128,7 +130,7 @@ sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *laten
 // A bin contains at most four routes to one expert. Slot order within
 // the bin has no effect on the final sum, which uses original route order.
 constexpr int bin_rows = 4;
-sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins) {
+sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsigned *occupancy) {
   return q.parallel_for(sycl::nd_range<1>(kExperts, kExperts), [=](sycl::nd_item<1> it) {
     int e = it.get_local_id(0), count = 0;
     for (int i = 0; i < rows * kRoutes; ++i)
@@ -139,6 +141,14 @@ sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins) {
       bins[0] = start + n;
     if (!n)
       return;
+    // One writer per expert on an in-order queue. Keep narrow
+    // batches (verification or prefill tails) separate from wide prefill.
+    if (occupancy) {
+      auto *hist = occupancy + ((rows > 4 ? kExperts : 0) + e) * bin_rows;
+      hist[3] += count / bin_rows;
+      if (count % bin_rows)
+        ++hist[count % bin_rows - 1];
+    }
     auto *slots = bins + 1 + start * bin_rows;
     int j = 0;
     for (int i = 0; i < rows * kRoutes; ++i)
@@ -151,7 +161,7 @@ sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins) {
 
 // Reuse each packed 16-column tile across the routes in one bin. The
 // single-token kernel and this kernel split K and sum partials identically.
-template <bool Up>
+template <bool Up, bool Tiered>
 sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, const float *latent,
                          const bf16 *hidden, float *out) {
   constexpr int n = Up ? kHidden : kLatent, k = Up ? kLatent : kHidden;
@@ -166,37 +176,52 @@ sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bi
         const int part = it.get_local_id(0);
         const int *slots = bins + 1 + bin * bin_rows;
         const size_t e = ids[slots[0]];
-        esimd::simd<float, width> acc(0.f);
-        for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
-          auto raw = kernels::w4::load_block(w.codes + e * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
-          esimd::simd<float, kWidth> scale =
-              esimd::block_load<sycl::half, kWidth>(w.scales + e * kScales + g * n + tile * kWidth);
-          esimd::simd<bf16, bin_rows * kGroup> x;
+        // The whole work-group agrees on the live slots. Preserve K-splits,
+        // the partial sum order and the four-row SLM reservation.
+        auto project_rows = [&]<int M>() SYCL_ESIMD_FUNCTION {
+          constexpr int span = M * kWidth;
+          esimd::simd<float, span> acc(0.f);
+          for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
+            auto raw = kernels::w4::load_block(w.codes + e * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
+            esimd::simd<float, kWidth> scale =
+                esimd::block_load<sycl::half, kWidth>(w.scales + e * kScales + g * n + tile * kWidth);
+            esimd::simd<bf16, M * kGroup> x;
 #pragma unroll
-          for (int r = 0; r < bin_rows; ++r) {
-            const int route = slots[r] < 0 ? slots[0] : slots[r];
-            if constexpr (Up)
-              x.template select<kGroup, 1>(r * kGroup) = esimd::simd<bf16, kGroup>(
-                  esimd::block_load<float, kGroup>(latent + (route / kRoutes) * k + g * kGroup));
-            else
-              x.template select<kGroup, 1>(r * kGroup) =
-                  esimd::block_load<bf16, kGroup>(hidden + route * k + g * kGroup);
-          }
-          kernels::w4::apply_scale<bin_rows>(acc, kernels::w4::group_dot<bin_rows>(raw, x), scale);
-        }
-        esimd::slm_block_store<float, width>(part * width * sizeof(float), acc);
-        esimd::barrier();
-        if (!part) {
-          esimd::simd<float, width> total(0.f);
-#pragma unroll
-          for (int j = 0; j < split; ++j)
-            total += esimd::slm_block_load<float, width>(j * width * sizeof(float));
-#pragma unroll
-          for (int r = 0; r < bin_rows; ++r)
-            if (slots[r] >= 0) {
-              esimd::simd<float, kWidth> v = total.template select<kWidth, 1>(kWidth * r);
-              v.copy_to(out + slots[r] * n + tile * kWidth);
+            for (int r = 0; r < M; ++r) {
+              const int route = slots[r] < 0 ? slots[0] : slots[r];
+              if constexpr (Up)
+                x.template select<kGroup, 1>(r * kGroup) = esimd::simd<bf16, kGroup>(
+                    esimd::block_load<float, kGroup>(latent + (route / kRoutes) * k + g * kGroup));
+              else
+                x.template select<kGroup, 1>(r * kGroup) =
+                    esimd::block_load<bf16, kGroup>(hidden + route * k + g * kGroup);
             }
+            kernels::w4::apply_scale<M>(acc, kernels::w4::group_dot<M>(raw, x), scale);
+          }
+          esimd::slm_block_store<float, span>(part * span * sizeof(float), acc);
+          esimd::barrier();
+          if (!part) {
+            esimd::simd<float, span> total(0.f);
+#pragma unroll
+            for (int j = 0; j < split; ++j)
+              total += esimd::slm_block_load<float, span>(j * span * sizeof(float));
+#pragma unroll
+            for (int r = 0; r < M; ++r)
+              if (slots[r] >= 0) {
+                esimd::simd<float, kWidth> v = total.template select<kWidth, 1>(kWidth * r);
+                v.copy_to(out + slots[r] * n + tile * kWidth);
+              }
+          }
+        };
+        if constexpr (Tiered) {
+          if (slots[1] < 0)
+            project_rows.template operator()<1>();
+          else if (slots[2] < 0)
+            project_rows.template operator()<2>();
+          else
+            project_rows.template operator()<4>();
+        } else {
+          project_rows.template operator()<4>();
         }
       });
 }
@@ -205,10 +230,16 @@ sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bi
 
 struct Experts::Impl {
   sycl::queue q;
-  std::array<void *, 8> allocations{};
+  std::array<void *, 9> allocations{};
   size_t count = 0;
   Matrix up{}, down{};
   int *bins = nullptr;
+  unsigned *occupancy = nullptr;
+  static constexpr size_t counters = 2 * kExperts * bin_rows;
+  const bool tiered = [] {
+    const char *v = std::getenv("XEN_NEMO_TIERS");
+    return v && std::string_view(v) == "1";
+  }();
   float *pre = nullptr;
   bf16 *hidden = nullptr;
   float *values = nullptr;
@@ -257,12 +288,17 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
   auto *hidden = s.hidden;
   auto *values = s.values;
   if (rows > 1) {
-    auto ev_bins = make_bins(s.q, ids, rows, s.bins);
+    if (events && !s.occupancy) {
+      s.occupancy = s.allocate<unsigned>(Impl::counters);
+      s.q.memset(s.occupancy, 0, Impl::counters * sizeof(unsigned));
+    }
+    auto ev_bins = make_bins(s.q, ids, rows, s.bins, s.occupancy);
     if (events)
       events->add(ev_bins, "expert_bins");
   }
   auto ev_up = rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
-                         : project_bins<true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
+                         : s.tiered ? project_bins<true, true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre)
+                         : project_bins<true, false>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
   if (events)
     events->add(ev_up, "expert_up");
   // NemoChonk's activation first soft-caps the projection, then applies
@@ -276,7 +312,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
   if (events)
     events->add(ev_act, "expert_act");
   auto ev_down = rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
-                           : project_bins<false>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
+                           : s.tiered ? project_bins<false, true>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values)
+                           : project_bins<false, false>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
   if (events)
     events->add(ev_down, "expert_down");
   auto ev_reduce = s.q.parallel_for(sycl::range<1>(rows * kLatent), [=](sycl::id<1> j) {

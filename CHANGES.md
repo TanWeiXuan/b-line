@@ -18,6 +18,12 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## NemoChonk Nano on two Intel Arc Pro GPUs (experimental)
+
+Enable `-DXENITHIUM_NEMOCHONK=ON` for the single-slot text server and offline runner. The GPU backend
+uses a prepared mixed INT4/MXFP4 checkpoint, with optional native MTP and prefix snapshots. The CPU preview
+remains available in both builds. See the [build, model and test guide](scripts/nemochonk/README.md).
+
 ## Muse-Glimmer-1.5-30B: CPU preview (unreleased, M1)
 
 An unofficial text-only CPU/host port of Meta's Muse-Glimmer-1.5-30B (`muse` arch): loader, tokenizer mode and

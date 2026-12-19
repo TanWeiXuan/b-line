@@ -12,6 +12,9 @@ model, not a Mistral or NVIDIA product. The model's own licence is the
 [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md)
 (see [Licence](#licence) below).
 
+For two Intel Arc Pro cards, see the separate [experimental GPU backend](../scripts/nemochonk/README.md).
+It uses its own build option and prepared checkpoint. The CPU instructions below require neither.
+
 ## What you need
 
 | | |

@@ -363,3 +363,19 @@ Keep the model, token IDs, depth, window, batch and placement fixed.
 * `--kernel-events` collects separate, cumulative device kernel durations for grouped experts, dense projections, GDP recurrence, attention and other recorded operations. Projection keys stay under projections even when used by GDP or attention. This mode uses the existing synchronous host handoff to avoid profiling cross-device event dependencies on Xe. Kernel durations do not include every device operation and cannot be summed across cards to obtain wall time.
 
 For speed measurements use the ordinary CLI with all three diagnostics and tracing disabled.
+
+### Optional exact prompt kernels
+
+These switches default to off. They target wide prefill, with the same g128 INT4 device experts, MXFP4 host matrices, FP32 router and BF16 projection inputs. Keep the normal verifier and MTP path. The performance of a combination depends on routing, batch size and CPU cache capacity.
+
+| Switch | Effect when set to 1 |
+|---|---|
+| `XEN_NEMO_HOST_COUNT` | Build a stable route order using the 512 expert counts. |
+| `XEN_NEMO_HOST_EIGHT` | Reuse a packed matrix row across up to eight assignments per CPU bin. |
+| `XEN_NEMO_HOST_FUSED` | Execute both projections in one CPU bin with a worker-local FP32 intermediate. |
+| `XEN_NEMO_HOST_PANEL` | Includes fused execution. On AVX-512BW, share input loads across two or four output channels per dot-product loop. |
+| `XEN_NEMO_HOST_SPLIT_TEAM` | Split an eight-thread budget into two four-thread teams during a multibatch pipeline. Serial prefill keeps eight. |
+| `XEN_NEMO_EXPERT_REG` | For eight-route layer-owned GPU bins, convert the 768-wide latent once per token and accumulate K partials in registers. Disabled for expert A8 or distributed execution. |
+| `XEN_NEMO_ROUTER_TILE` | With `XEN_NEMO_ROUTER_ROWS=wide`, reuse FP32 inputs across four expert scores and eight prompt rows. |
+
+For the register path, the once-per-token BF16 conversion and adjacent 8×16 work items draw on [Xenithium PR #94](https://github.com/Niluthon/Xenithium/pull/94). Here the original K partitions, signed INT4 scale layout and FP32 activation order remain intact. The cast reuses hidden scratch on the same in-order queue before the up projection releases it for activation. Neither new GPU kernel allocates extra device buffers.

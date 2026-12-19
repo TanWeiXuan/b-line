@@ -267,6 +267,10 @@ int main() try {
   using arch::nemochonk::cache_bytes, arch::nemochonk::context_supported, arch::nemochonk::device_scratch;
   using arch::nemochonk::kMaxContext, arch::nemochonk::kPrefillRows;
   constexpr auto b60 = "Intel(R) Arc(TM) Pro B60 Graphics", b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
+  constexpr auto id60 = "Intel(R) Graphics [0xe211]", id70 = "Intel(R) Graphics [0xe223]";
+  check(supported_pair(id60, id60, 12) && supported_pair(id70, id70, 14) &&
+            !supported_pair(id60, id70, 10) && !supported_pair(id60, id60, 14),
+        "PCI-only card names and placement limits");
   check(supported_pair(b60, b60, 10) && supported_pair(b70, b70, 10), "mixed placement");
   check(supported_pair(b60, b60, 12) && supported_pair(b70, b70, 12) && !supported_pair(b60, b70, 12) &&
             !supported_pair(b60, b60, 13), "24-block placement");

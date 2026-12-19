@@ -26,7 +26,7 @@ int snapshots(const serve::Options &o) {
 }
 void check(const serve::Options &o) {
   if (o.tp != 2 || o.card != 0)
-    throw serve::OptionError("NemoChonk requires a fixed layer split over devices 0 and 1");
+    throw serve::OptionError("NemoChonk requires --tp 2 on devices 0 and 1");
   if (o.kv != "fp16" && o.kv != "int8-v4")
     throw serve::OptionError("NemoChonk Preview supports --kv fp16 or int8-v4");
   if (o.slots != 1 || !context_supported(o.context, 128))
@@ -62,7 +62,9 @@ public:
     for (auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
       const auto name = d.get_info<sycl::info::device::name>();
       const auto bytes = d.get_info<sycl::info::device::global_mem_size>();
-      const auto *spec = util::identify_card(0, name, 0, bytes).spec;
+      const auto pci_id = d.has(sycl::aspect::ext_intel_device_id)
+                              ? d.get_info<sycl::ext::intel::info::device::device_id>() : 0u;
+      const auto *spec = util::identify_card(pci_id, name, 0, bytes).spec;
       result.push_back({name, bytes, util::nominal_vram_gb(spec, bytes), {},
                         d.get_info<sycl::info::device::driver_version>()});
     }

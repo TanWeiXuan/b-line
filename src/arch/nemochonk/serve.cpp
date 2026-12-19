@@ -114,14 +114,14 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
                      (rows * 12288 + ((rows + 15) / 16 * 16) * 96 * sizeof(float)) / gib;
   if (::xenithium::nemochonk::prefill_option("XEN_NEMO_EXPERT_A8"))
     p.scratch_gib += expert_buffers * double(wide_ranks) * rows * 10 *
-                     (4096 + 32 * sizeof(float)) / gib;
+                     (2 * 4096 + 32 * sizeof(float)) / gib;
   if (::xenithium::nemochonk::prefill_option("XEN_NEMO_GDP_CHUNK"))
     p.scratch_gib += (shared ? 1. : 16.) * ::xenithium::nemochonk::gram_floats(rows) * sizeof(float) / gib;
   const int bin_rows = ::xenithium::nemochonk::configured_bin_rows();
   p.scratch_gib += expert_buffers * double(wide_ranks) * rows * 10 * (bin_rows - 4) * sizeof(int) / gib;
   if (exchange) {
     // One exchange tile and a four-row peer workspace per INT4 layer.
-    const int activation = ::xenithium::nemochonk::prefill_option("XEN_NEMO_EXPERT_A8") ? 4096 + 128 : 0;
+    const int activation = ::xenithium::nemochonk::prefill_option("XEN_NEMO_EXPERT_A8") ? 2 * 4096 + 128 : 0;
     const int route_bytes = 4096 * 6 + 768 * 4 + bin_rows * 4 + 4 + activation;
     const int peer_bytes = 4 * 10 * route_bytes + 4 * 768 * 4 + 4;
     p.scratch_gib += (::xenithium::nemochonk::Experts::exchange_tile + gpu * peer_bytes) / gib;

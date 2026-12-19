@@ -51,6 +51,20 @@ int main() try {
   std::vector<int> ids(mass.size());
   for (size_t i = 0; i < input.size(); ++i)
     input[i] = (int(i * 43 % 193) - 96) / 128.f;
+  // Exercise signed low-byte carries, the 32640 endpoint, all zeros,
+  // an unrepresentable small lane and the worst-case dot bound. Place
+  // them on adjacent rows to vary the guard decision on partial tiles.
+  for (int row = 0; row < kMaxRows; ++row) {
+    float *v = input.data() + row * latent;
+    std::fill_n(v, 128, 0.f);
+    v[128] = 1.9921875f;
+    v[129] = -1.9921875f;
+    v[256] = 1.f;
+    v[257] = -0.0078125f;
+    if (row % 3)
+      v[258] = 0x1p-25f;
+    std::fill_n(v + 384, 128, 1.75f);
+  }
   for (int r = 0; r < kMaxRows; ++r) {
     for (int j = 0; j < routes; ++j) {
       // Runs of 1, 3, 5, ..., 19 exercise every tier and partial bins.
@@ -66,7 +80,7 @@ int main() try {
   q.memcpy(weights, mass.data(), mass.size() * sizeof(float));
   q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
 
-  std::vector<float> ref(input.size()), out(input.size()), quant(input.size());
+  std::vector<float> ref(input.size()), out(input.size());
   if (setenv("XEN_NEMO_EXPERT_A8", "1", 1))
     throw std::runtime_error("cannot configure expert A8");
   // Requesting histograms would force binned execution on both paths.
@@ -85,7 +99,7 @@ int main() try {
       StageScratch local(q, kMaxRows), remote(peer, kMaxRows);
       Experts experts(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down,
                       mode ? &peer : nullptr, mode == 2, &local, mode ? &remote : nullptr);
-      for (int n : {kMaxRows, kMaxRows - 1, 129, 128, 33, 4, 3, 2, 1}) {
+      for (int n : {kMaxRows, kMaxRows - 1, 129, 128, 127, 37, 33, 32, 8, 5, 4, 3, 2, 1}) {
         q.memset(y, 0xff, out.size() * sizeof(float));
         experts.step(x, indices, weights, y, n);
         q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
@@ -101,19 +115,9 @@ int main() try {
         // tiles must keep the baseline and all layouts must agree exactly.
         experts.step(x, indices, weights, y, n, nullptr, nullptr, true);
         q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
-        if (*width == '4' && !mode && n == kMaxRows) {
-          quant = out;
-          double err = 0, energy = 0;
-          for (size_t j = 0; j < ref.size(); ++j) {
-            const double dx = quant[j] - ref[j];
-            err += dx * dx;
-            energy += double(ref[j]) * ref[j];
-          }
-          std::cout << "expert A8 relative L2 " << std::sqrt(err / energy) << std::endl;
-          if (!(err > 0 && err < 0.0025 * energy))
-            throw std::runtime_error("unexpected A8 projection error");
-        }
-        const auto &expected = n > 4 ? quant : ref;
+        // Rounding the inputs to one signed byte used to accumulate
+        // enough error to change routing after only a few layers.
+        const auto &expected = ref;
         for (int j = 0; j < n * latent; ++j)
           if (out[j] != expected[j])
             throw std::runtime_error("A8 mismatch at width " + std::string(width) + ", layout " +

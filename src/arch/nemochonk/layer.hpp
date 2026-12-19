@@ -30,6 +30,8 @@ struct Layer {
   int router_min_rows = kMaxRows + 1;
   // The owning layer retains GDP state, cache and unsharded parameters.
   // Metadata on the owner describes the full logical matrix.
+  // Set by the scheduler, never inferred from the number of verifier rows.
+  bool prefill = false;
   Layer *peer = nullptr;
   float *local_plane = nullptr, *remote_plane = nullptr;
   KernelTimes *events = nullptr;

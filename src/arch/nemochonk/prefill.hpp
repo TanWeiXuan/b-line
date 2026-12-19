@@ -6,6 +6,19 @@
 namespace xenithium::nemochonk {
 inline constexpr int kMaxRows = 128;
 
+inline int configured_chunk(int requested = 0) {
+  if (requested == 128 || requested == 1024)
+    return requested;
+  if (!requested) {
+    const char *v = std::getenv("XEN_NEMO_CHUNK");
+    if (!v || std::string_view(v) == "128")
+      return 128;
+    if (std::string_view(v) == "1024")
+      return 1024;
+  }
+  throw std::invalid_argument("NemoChonk prefill chunk must be 128 or 1024");
+}
+
 inline int configured_bin_rows() {
   const char *v = std::getenv("XEN_NEMO_BIN_ROWS");
   if (!v || std::string_view(v) == "4")

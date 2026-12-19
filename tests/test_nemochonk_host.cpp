@@ -109,6 +109,15 @@ static void check_worker() {
 }
 
 int main() try {
+  check(nemochonk::configured_chunk(128) == 128 && nemochonk::configured_chunk(1024) == 1024,
+        "explicit scheduler chunk");
+  bool rejected_chunk = false;
+  try {
+    nemochonk::configured_chunk(129);
+  } catch (const std::invalid_argument &) {
+    rejected_chunk = true;
+  }
+  check(rejected_chunk, "reject unsupported scheduler chunk");
   using arch::nemochonk::supported_pair;
   constexpr auto b60 = "Intel(R) Arc(TM) Pro B60 Graphics", b70 = "Intel(R) Arc(TM) Pro B70 Graphics";
   check(supported_pair(b60, b60, 10) && supported_pair(b70, b70, 10), "mixed placement");

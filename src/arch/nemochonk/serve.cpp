@@ -32,8 +32,8 @@ void check(const serve::Options &o) {
   if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.lookup))
     throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --lookup 0");
   if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
-      (o.prefill_chunk && o.prefill_chunk != 128))
-    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128. No external "
+      (o.prefill_chunk && o.prefill_chunk != 128 && o.prefill_chunk != 1024))
+    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128 or 1024. No external "
                              "drafter, vision or KV spill.");
   if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context)
     throw serve::OptionError("NemoChonk has one fixed KV cache at --context");
@@ -44,7 +44,7 @@ class Backend final : public serve::Backend {
 public:
   explicit Backend(const serve::Options &o)
       : model_(o.model_dir, int(o.context), snapshots(o), o.graphs, o.mtp, o.mtp.empty() ? 0 : o.mtp_depth,
-               o.kv == "int8-v4") {}
+               o.kv == "int8-v4", o.prefill_chunk) {}
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 0.; }
@@ -97,6 +97,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const bool shared = rows > kPrefillRows;
   const int expert_buffers = shared ? 1 : gpu;
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
+  if (::xenithium::nemochonk::configured_chunk(o.prefill_chunk) == 1024)
+    p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
   const int bin_rows = ::xenithium::nemochonk::configured_bin_rows();
   p.scratch_gib += expert_buffers * (placement.tp_experts ? 2. : 1.) * rows * 10 * (bin_rows - 4) * sizeof(int) / gib;
   if (placement.tp_experts)

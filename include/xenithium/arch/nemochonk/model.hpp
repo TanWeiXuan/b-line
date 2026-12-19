@@ -10,7 +10,7 @@ class Model final : public core::StepModel {
 
 public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
-        int depth = 0, bool v4 = false);
+        int depth = 0, bool v4 = false, int chunk = 0);
   // Draft::prime consumes only committed pairs. The next token can differ
   // immediately after a cached prefix, even with MTP enabled.
   bool prefix_strict() const override { return false; }
@@ -31,7 +31,7 @@ public:
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segments) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override;
-  int prefill_chunk() const override { return 128; }
+  int prefill_chunk() const override;
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
   int32_t prefill_pick() override;

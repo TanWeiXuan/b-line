@@ -862,6 +862,12 @@ struct Model::Impl {
   void stage(int card, int position, int rows, Phase *phase) {
     float *x = stream[card];
     const int end = (card + 1) * 20;
+    for (int i = card * 20; i < end; ++i) {
+      auto &l = blocks[i]->l;
+      l.prefill = !decoding;
+      if (blocks[i]->peer)
+        blocks[i]->peer->prefill = l.prefill;
+    }
     if (detailed) {
       auto *events = &times[card][decoding];
       for (int i = card * 20; i < end; ++i) {
@@ -928,18 +934,20 @@ struct Model::Impl {
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
   using Streams = std::array<float, dim * 3>;
+  const int outer;
+  float *alternate = nullptr;
   const int batch = configured_prefill_rows();
   const int row_capacity = std::max(kRows, batch);
   std::vector<Streams> transfer = std::vector<Streams>(row_capacity);
-  std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(row_capacity * dim);
+  std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(outer * dim);
   int *d_pick = nullptr;
   Winner *d_winners = nullptr;
   bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
   const bool serial = enabled("XEN_NEMO_SERIAL");
   std::vector<float> row;
   int best = -1, pending = -1;
-  Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4)
-      : base(dir + "/base.gguf"), ctx(context), use_graphs(capture), row(vocab_size) {
+  Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4, int chunk)
+      : base(dir + "/base.gguf"), ctx(context), use_graphs(capture), outer(configured_chunk(chunk)), row(vocab_size) {
     ensure(ctx >= 1 && ctx <= 32768, "expected 1..32768 context");
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
@@ -964,11 +972,11 @@ struct Model::Impl {
     const auto props = detailed ? sycl::property_list{sycl::property::queue::in_order{},
                                                        sycl::property::queue::enable_profiling{}}
                                 : sycl::property_list{sycl::property::queue::in_order{}};
-    if (tp) {
+    if (tp || outer == 1024) {
       if (detailed)
         std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
       sycl::context shared(dev);
-      for (int i = 0; i < 4; ++i)
+      for (int i = 0; i < (tp ? 4 : 2); ++i)
         queues.emplace_back(shared, dev[i % 2], props);
       std::fprintf(stderr, "NemoChonk TP2 dense=%d experts=%d, layer-owned state\n",
                    enabled("XEN_NEMO_TP_BACKBONE"), enabled("XEN_NEMO_TP_EXPERTS"));
@@ -1016,6 +1024,8 @@ struct Model::Impl {
       load_tensor(*head, s, base.data);
     }
     stream[0] = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
+    if (outer == 1024 && !serial && !detailed)
+      alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
     gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
@@ -1036,32 +1046,36 @@ struct Model::Impl {
     for (auto &b : blocks)
       b->reset();
   }
-  void first_card(const int32_t *tokens, int position, Streams *out, int rows) {
+  sycl::event first_card(const int32_t *tokens, int position, Streams *out, int rows, int offset = 0) {
     auto *phase = profile ? &phases[0][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
     for (int i = 0; i < rows; ++i) {
       ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
-      std::memcpy(embedding_rows.data() + i * dim, table + size_t(tokens[i]) * dim, dim * 2);
+      std::memcpy(embedding_rows.data() + (offset + i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
     }
     auto *e = emb;
     auto *first = stream[0];
-    queues[0].memcpy(e, embedding_rows.data(), rows * dim * 2);
+    queues[0].memcpy(e, embedding_rows.data() + offset * dim, rows * dim * 2);
     queues[0].parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) {
       int i = j[0];
       first[i * 3] = first[i * 3 + 1] = first[i * 3 + 2] = float(e[i]);
     });
     stage(0, position, rows, phase);
-    queues[0].memcpy(out, first, rows * sizeof(Streams)).wait_and_throw();
+    auto done = out ? queues[0].memcpy(out, first, rows * sizeof(Streams)) : queues[0].ext_oneapi_submit_barrier();
+    if (out)
+      done.wait_and_throw();
     if (phase) {
       phase->rows += rows;
       phase->elapsed += Phase::seconds(before);
     }
+    return done;
   }
   void second_card(const Streams *in, int position, int rows, const int32_t *tokens) {
     auto *phase = profile ? &phases[1][decoding] : nullptr;
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
-    queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
+    if (in)
+      queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
     stage(1, position, rows, phase);
     if (depth) {
       read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
@@ -1153,9 +1167,47 @@ struct Model::Impl {
     out.resize(size_t(rows) * vocab_size);
     queues[1].memcpy(out.data(), gpu_logits, out.size() * sizeof(float)).wait_and_throw();
   }
+  // Keep both residual buffers on device 0. The consumer copies directly
+  // into its in-order stream. Only reuse a slot after that copy completes.
+  // Each embedding upload has a distinct host slice for the full chunk.
+  void pipeline(const int32_t *tokens, int n) {
+    const std::array<float *, 2> slots{stream[0], alternate};
+    std::array<std::optional<sycl::event>, 2> consumed;
+    auto start = [&](int i) {
+      const int slot = (i / batch) % 2;
+      auto fence = consumed[slot];
+      return std::async(std::launch::async, [&, this, i, slot, fence] {
+        if (fence)
+          queues[0].ext_oneapi_submit_barrier({*fence});
+        stream[0] = slots[slot];
+        return first_card(tokens + i, pos + i, nullptr, std::min(batch, n - i), i);
+      });
+    };
+    try {
+      auto producer = start(0);
+      for (int i = 0; i < n; i += batch) {
+        const int slot = (i / batch) % 2, count = std::min(batch, n - i);
+        auto ready = producer.get();
+        consumed[slot] = queues[1].memcpy(stream[1], slots[slot], count * sizeof(Streams), ready);
+        if (i + count < n)
+          producer = start(i + count);
+        second_card(nullptr, pos + i, count, tokens + i);
+      }
+      queues[1].wait_and_throw();
+    } catch (...) {
+      // The future has joined. Drain both queues before reusing uploads.
+      stream[0] = slots[0];
+      for (auto &q : queues)
+        q.wait();
+      throw;
+    }
+    stream[0] = slots[0];
+  }
   void forward(const int32_t *tokens, int n) {
     ensure(n > 0 && n <= ctx - pos, "context exhausted");
-    if (n <= batch || serial) {
+    if (!decoding && alternate && n > batch) {
+      pipeline(tokens, n);
+    } else if (n <= batch || serial || decoding) {
       for (int i = 0; i < n; i += batch) {
         int count = std::min(batch, n - i);
         first_card(tokens + i, pos + i, transfer.data(), count);
@@ -1165,7 +1217,7 @@ struct Model::Impl {
       // One in-order queue and one set of recurrent states per stage. Move a
       // complete residual row over host memory after layer 19. The first GPU
       // can begin the next batch while the second finishes the previous one.
-      // At most one chunk of staging (128 * 36 KiB). On a consumer exception
+      // At most one outer chunk of staging. On a consumer exception
       // the async future joins before any storage or input is released.
       std::vector<Streams> rows(n);
       std::vector<std::promise<void>> ready(n);
@@ -1242,8 +1294,8 @@ struct Model::Impl {
   }
 };
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
-             bool v4)
-    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4)) {
+             bool v4, int chunk)
+    : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4, chunk)) {
   if (!mtp.empty()) {
     ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
@@ -1259,6 +1311,9 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
 }
 double Model::draft_seconds() const {
   return impl->draft_time;
+}
+int Model::prefill_chunk() const {
+  return impl->outer;
 }
 int Model::max_rows() const {
   return impl->depth ? 4 : 1;

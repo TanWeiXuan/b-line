@@ -37,7 +37,8 @@ void checked(bool ok, const char *why, const std::string &file) {
     throw std::runtime_error("NemoChonk experts: " + std::string(why) + ": " + file);
 }
 
-void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, const std::string &hash) {
+void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, const std::string &hash,
+            sycl::queue *other, Matrix peer) {
   // A stack contains 512 matrices in expert order. One 66-byte group in
   // each logical row is an FP16 scale followed by 64 signed nibble pairs.
   constexpr int batch = 8;
@@ -50,6 +51,8 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
   std::vector<uint8_t> raw(batch * kExpertBytes), codes(batch * kCodes);
   std::vector<uint16_t> scales(batch * kScales);
   std::vector<uint32_t> words(kCodes / 4);
+  const int ranks = other ? 2 : 1, local_n = n / ranks;
+  const size_t local_codes = kCodes / ranks, local_scales = kScales / ranks;
   for (int base = 0; base < kExperts; base += batch) {
     checked(bool(f.read(reinterpret_cast<char *>(raw.data()), raw.size())), "truncated stack", file);
     checked(EVP_DigestUpdate(md.get(), raw.data(), raw.size()) == 1, "SHA-256 update", file);
@@ -57,7 +60,8 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
       for (int row = 0; row < n; ++row) {
         for (int g = 0; g < k / kGroup; ++g) {
           const auto *p = raw.data() + i * kExpertBytes + (row * (k / kGroup) + g) * kRecord;
-          std::memcpy(&scales[i * kScales + g * n + row], p, 2);
+          const size_t rank = row / local_n;
+          std::memcpy(&scales[(rank * batch + i) * local_scales + g * local_n + row % local_n], p, 2);
           // Signed two's complement to B-Line's offset-8 nibbles, once.
           for (int j = 0; j < kGroup / 8; ++j) {
             uint32_t v;
@@ -66,10 +70,18 @@ void upload(sycl::queue &q, Matrix dst, int n, int k, const std::string &file, c
           }
         }
       }
-      kernels::pack_w4_ct_rows(words.data(), n, k, 0, n, codes.data() + i * kCodes);
+      for (int rank = 0; rank < ranks; ++rank)
+        kernels::pack_w4_ct_rows(words.data() + rank * local_codes / 4, local_n, k, 0, local_n,
+                                 codes.data() + (rank * batch + i) * local_codes);
     }
-    q.memcpy(dst.codes + base * kCodes, codes.data(), codes.size()).wait_and_throw();
-    q.memcpy(dst.scales + base * kScales, scales.data(), scales.size() * 2).wait_and_throw();
+    for (int rank = 0; rank < ranks; ++rank) {
+      auto target = rank ? peer : dst;
+      auto &queue = rank ? *other : q;
+      queue.memcpy(target.codes + base * local_codes, codes.data() + rank * batch * local_codes,
+                   batch * local_codes).wait_and_throw();
+      queue.memcpy(target.scales + base * local_scales, scales.data() + rank * batch * local_scales,
+                   batch * local_scales * 2).wait_and_throw();
+    }
   }
   std::array<uint8_t, 32> digest{};
   unsigned size = 0;
@@ -161,12 +173,13 @@ sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsig
 
 // Reuse each packed 16-column tile across the routes in one bin. The
 // single-token kernel and this kernel split K and sum partials identically.
-template <bool Up, bool Tiered>
+template <bool Up, bool Tiered, bool Shard = false>
 sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows, const float *latent,
                          const bf16 *hidden, float *out) {
-  constexpr int n = Up ? kHidden : kLatent, k = Up ? kLatent : kHidden;
+  constexpr int ranks = Shard ? 2 : 1;
+  constexpr int n = (Up ? kHidden : kLatent) / ranks, k = Up ? kLatent : kHidden;
   constexpr int tiles = n / kWidth, groups = k / kGroup, width = bin_rows * kWidth;
-  constexpr int split = kernels::w4a16_ksplit_for(n, k, kernels::kW4MinWorkItems);
+  constexpr int split = kernels::w4a16_ksplit_for(n * ranks, k, kernels::kW4MinWorkItems);
   return q.parallel_for(
       sycl::nd_range<1>(rows * kRoutes * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
         esimd::slm_init<split * width * sizeof(float)>();
@@ -182,9 +195,9 @@ sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bi
           constexpr int span = M * kWidth;
           esimd::simd<float, span> acc(0.f);
           for (int g = part * groups / split; g < (part + 1) * groups / split; ++g) {
-            auto raw = kernels::w4::load_block(w.codes + e * kCodes + (g * tiles + tile) * kernels::kW4BlockBytes);
+            auto raw = kernels::w4::load_block(w.codes + e * (kCodes / ranks) + (g * tiles + tile) * kernels::kW4BlockBytes);
             esimd::simd<float, kWidth> scale =
-                esimd::block_load<sycl::half, kWidth>(w.scales + e * kScales + g * n + tile * kWidth);
+                esimd::block_load<sycl::half, kWidth>(w.scales + e * (kScales / ranks) + g * n + tile * kWidth);
             esimd::simd<bf16, M * kGroup> x;
 #pragma unroll
             for (int r = 0; r < M; ++r) {
@@ -192,9 +205,12 @@ sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bi
               if constexpr (Up)
                 x.template select<kGroup, 1>(r * kGroup) = esimd::simd<bf16, kGroup>(
                     esimd::block_load<float, kGroup>(latent + (route / kRoutes) * k + g * kGroup));
-              else
-                x.template select<kGroup, 1>(r * kGroup) =
-                    esimd::block_load<bf16, kGroup>(hidden + route * k + g * kGroup);
+              else {
+                // Both halves are contiguous [route][hidden / 2] planes.
+                constexpr int local_k = k / ranks;
+                const int offset = (g * kGroup / local_k * rows * kRoutes + route) * local_k + g * kGroup % local_k;
+                x.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(hidden + offset);
+              }
             }
             kernels::w4::apply_scale<M>(acc, kernels::w4::group_dot<M>(raw, x), scale);
           }
@@ -230,7 +246,7 @@ sycl::event project_bins(sycl::queue &q, Matrix w, const int *ids, const int *bi
 
 struct Experts::Impl {
   sycl::queue q;
-  std::array<void *, 9> allocations{};
+  std::array<void *, 11> allocations{};
   size_t count = 0;
   Matrix up{}, down{};
   int *bins = nullptr;
@@ -240,6 +256,8 @@ struct Experts::Impl {
     const char *v = std::getenv("XEN_NEMO_TIERS");
     return v && std::string_view(v) == "1";
   }();
+  int *ids = nullptr;
+  float *input = nullptr;
   float *pre = nullptr;
   bf16 *hidden = nullptr;
   float *values = nullptr;
@@ -275,24 +293,44 @@ struct Experts::Impl {
     allocations[count++] = ptr;
     return ptr;
   }
-  Matrix matrix() { return {allocate<uint8_t>(kExperts * kCodes), allocate<sycl::half>(kExperts * kScales)}; }
+  void init(int ranks, bool remote) {
+    auto matrix = [&] {
+      return Matrix{allocate<uint8_t>(kExperts * kCodes / ranks), allocate<sycl::half>(kExperts * kScales / ranks)};
+    };
+    up = matrix();
+    down = matrix();
+    bins = allocate<int>(1 + kRows * kRoutes * bin_rows);
+    pre = allocate<float>(kRows * kRoutes * kHidden / ranks);
+    hidden = allocate<bf16>(kRows * kRoutes * kHidden);
+    values = allocate<float>(kRows * kRoutes * kLatent / (remote ? ranks : 1));
+    if (remote) {
+      ids = allocate<int>(kRows * kRoutes);
+      input = allocate<float>(kRows * kLatent);
+    }
+  }
 };
 
 Experts::Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
-                 const std::string &down_sha256)
+                 const std::string &down_sha256, sycl::queue *peer)
     : impl_(std::make_unique<Impl>(q)) {
   auto &s = *impl_;
-  s.up = s.matrix();
-  upload(q, s.up, kHidden, kLatent, up_path, up_sha256);
-  s.down = s.matrix();
-  upload(q, s.down, kLatent, kHidden, down_path, down_sha256);
-  s.bins = s.allocate<int>(1 + kRows * kRoutes * bin_rows);
-  s.pre = s.allocate<float>(kRows * kRoutes * kHidden);
-  s.hidden = s.allocate<bf16>(kRows * kRoutes * kHidden);
-  s.values = s.allocate<float>(kRows * kRoutes * kLatent);
+  if (peer) {
+    if (peer->get_context() != q.get_context())
+      throw std::invalid_argument("TP experts require a shared context");
+    peer_ = std::make_unique<Impl>(*peer);
+    peer_->init(2, true);
+  }
+  s.init(peer ? 2 : 1, false);
+  upload(q, s.up, kHidden, kLatent, up_path, up_sha256, peer, peer ? peer_->up : Matrix{});
+  upload(q, s.down, kLatent, kHidden, down_path, down_sha256, peer, peer ? peer_->down : Matrix{});
 }
 
-Experts::~Experts() = default;
+Experts::~Experts() {
+  if (peer_) {
+    impl_->q.wait();
+    peer_->q.wait();
+  }
+}
 
 void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows,
                    KernelTimes *events) {
@@ -302,7 +340,7 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
   auto *pre = s.pre;
   auto *hidden = s.hidden;
   auto *values = s.values;
-  if (rows > 1) {
+  if (rows > 1 || peer_) {
     if (events && !s.occupancy) {
       s.occupancy = s.allocate<unsigned>(Impl::counters);
       s.q.memset(s.occupancy, 0, Impl::counters * sizeof(unsigned));
@@ -311,26 +349,65 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     if (events)
       events->add(ev_bins, "expert_bins");
   }
-  auto ev_up = rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
-                         : s.tiered ? project_bins<true, true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre)
-                         : project_bins<true, false>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
-  if (events)
-    events->add(ev_up, "expert_up");
-  // NemoChonk's activation first soft-caps the projection, then applies
-  // squared ReLU in FP32. Round only the next projection's input to BF16.
-  auto ev_act = s.q.parallel_for(sycl::range<1>(rows * kRoutes * kHidden), [=](sycl::id<1> j) {
-    float z = 16.0f * sycl::tanh(pre[j] * 0.0625f);
-    if (z < 0.f)
-      z = 0.f;
-    hidden[j] = bf16(z * z);
-  });
-  if (events)
-    events->add(ev_act, "expert_act");
-  auto ev_down = rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
-                           : s.tiered ? project_bins<false, true>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values)
-                           : project_bins<false, false>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
-  if (events)
-    events->add(ev_down, "expert_down");
+  const bool sharded = bool(peer_);
+  if (sharded) {
+    // Shard both projections on output channels. Exchange hidden halves
+    // before down so every dot product keeps its original K-split and sum.
+    auto &p = *peer_;
+    const int count = rows * kRoutes;
+    const int plane = count * (kHidden / 2);
+    auto ready = s.q.ext_oneapi_submit_barrier();
+    p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
+    p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
+    make_bins(p.q, p.ids, rows, p.bins, nullptr);
+    auto activate = [&](Impl &t, const int *route_ids, const float *input, bf16 *dst) {
+      auto up = project_bins<true, true, true>(t.q, t.up, route_ids, t.bins, rows, input, nullptr, t.pre);
+      if (events)
+        events->add(up, "expert_up");
+      auto *src = t.pre;
+      return t.q.parallel_for(sycl::range<1>(plane), [=](sycl::id<1> j) {
+        float z = 16.0f * sycl::tanh(src[j] * 0.0625f);
+        if (z < 0.f)
+          z = 0.f;
+        dst[j] = bf16(z * z);
+      });
+    };
+    auto lo = activate(s, ids, latent, s.hidden);
+    auto hi = activate(p, p.ids, p.input, p.hidden + plane);
+    s.q.memcpy(s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
+    p.q.memcpy(p.hidden, s.hidden, plane * sizeof(bf16), lo);
+    auto down = project_bins<false, true, true>(s.q, s.down, ids, s.bins, rows, nullptr, s.hidden, s.values);
+    auto other = project_bins<false, true, true>(p.q, p.down, p.ids, p.bins, rows, nullptr, p.hidden, p.values);
+    if (events) {
+      events->add(lo, "expert_act");
+      events->add(hi, "expert_act");
+      events->add(down, "expert_down");
+      events->add(other, "expert_down");
+    }
+    const int half = count * (kLatent / 2);
+    s.q.memcpy(s.values + half, p.values, half * sizeof(float), other);
+  } else {
+    auto ev_up = rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
+                           : s.tiered ? project_bins<true, true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre)
+                           : project_bins<true, false>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre);
+    if (events)
+      events->add(ev_up, "expert_up");
+    // NemoChonk's activation first soft-caps the projection, then applies
+    // squared ReLU in FP32. Round only the next projection's input to BF16.
+    auto ev_act = s.q.parallel_for(sycl::range<1>(rows * kRoutes * kHidden), [=](sycl::id<1> j) {
+      float z = 16.0f * sycl::tanh(pre[j] * 0.0625f);
+      if (z < 0.f)
+        z = 0.f;
+      hidden[j] = bf16(z * z);
+    });
+    if (events)
+      events->add(ev_act, "expert_act");
+    auto ev_down = rows == 1 ? project<false>(s.q, s.down, ids, nullptr, hidden, values)
+                             : s.tiered ? project_bins<false, true>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values)
+                             : project_bins<false, false>(s.q, s.down, ids, s.bins, rows, nullptr, hidden, values);
+    if (events)
+      events->add(ev_down, "expert_down");
+  }
   auto ev_reduce = s.q.parallel_for(sycl::range<1>(rows * kLatent), [=](sycl::id<1> j) {
     float y = 0;
     const int base = (j[0] / kLatent) * kRoutes;
@@ -340,7 +417,10 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     for (int r = 0; r < kRoutes; ++r) {
       const int i = base + r;
       valid = valid && unsigned(ids[i]) < kExperts;
-      y += weights[i] * values[i * kLatent + j[0] % kLatent];
+      const int col = j[0] % kLatent;
+      const int offset = sharded ? (col / (kLatent / 2) * rows * kRoutes + i) * (kLatent / 2) + col % (kLatent / 2)
+                                 : i * kLatent + col;
+      y += weights[i] * values[offset];
     }
     out[j] = valid ? y : std::numeric_limits<float>::quiet_NaN();
   });

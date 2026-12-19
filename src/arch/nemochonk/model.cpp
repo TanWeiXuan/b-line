@@ -385,7 +385,7 @@ struct Block {
         sycl::queue *other = nullptr)
       : l(q, i, ctx) {
     l.tile_router = enabled("XEN_NEMO_ROUTER_ROWS");
-    if (other) {
+    if (other && enabled("XEN_NEMO_TP_BACKBONE")) {
       peer = std::make_unique<Layer>(*other, i, ctx);
       l.peer = peer.get();
     }
@@ -449,7 +449,8 @@ struct Block {
       h_weights.resize(kRows * routes);
     } else {
       std::string prefix = dir + "/int4/blk." + std::to_string(i) + ".ffn_";
-      experts = std::make_unique<Experts>(q, prefix + "up_exps.weight.i4", prefix + "down_exps.weight.i4", up, down);
+      experts = std::make_unique<Experts>(q, prefix + "up_exps.weight.i4", prefix + "down_exps.weight.i4", up, down,
+                                          enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr);
     }
   }
   ~Block() {
@@ -634,6 +635,7 @@ struct Draft {
 Placement plan_placement(const std::string &dir, const std::string &mtp) {
   Placement plan;
   plan.tp = enabled("XEN_NEMO_TP_BACKBONE");
+  plan.tp_experts = enabled("XEN_NEMO_TP_EXPERTS");
   const auto index = read_index(dir, plan.gpu_blocks);
   const auto hot = hot_map(index);
   for (size_t i = 0; i < hot.size(); ++i)
@@ -856,7 +858,7 @@ struct Model::Impl {
            "expected matching dual B60 or B70 devices (28 GPU blocks require B70s), got " + first + " and " + second);
     std::fprintf(stderr, "NemoChonk %s + %s, %d target INT4 blocks per GPU, %d host MXFP4 blocks\n", first.c_str(),
                  second.c_str(), gpu_blocks, 28 - 2 * gpu_blocks);
-    const bool tp = enabled("XEN_NEMO_TP_BACKBONE");
+    const bool tp = enabled("XEN_NEMO_TP_BACKBONE") || enabled("XEN_NEMO_TP_EXPERTS");
     ensure(!tp || !capture, "TP2 backbone requires eager execution");
     queues.reserve(tp ? 4 : 2);
     ensure(!detailed || !capture, "XEN_NEMO_EVENTS requires --graphs 0");
@@ -867,7 +869,8 @@ struct Model::Impl {
       sycl::context shared(dev);
       for (int i = 0; i < 4; ++i)
         queues.emplace_back(shared, dev[i % 2], props);
-      std::fprintf(stderr, "NemoChonk TP2 backbone, row-sharded dense projections, layer-owned state\n");
+      std::fprintf(stderr, "NemoChonk TP2 dense=%d experts=%d, layer-owned state\n",
+                   enabled("XEN_NEMO_TP_BACKBONE"), enabled("XEN_NEMO_TP_EXPERTS"));
     } else {
       for (auto &d : dev)
         queues.emplace_back(d, props);

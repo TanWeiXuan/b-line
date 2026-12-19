@@ -3,6 +3,7 @@
 #include "layer.hpp"
 
 #include <openssl/evp.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -155,8 +156,55 @@ sycl::event project(sycl::queue &q, Matrix w, const int *ids, const float *laten
 
 // A bin contains routes to just one expert. Slot order within
 // the bin has no effect on the final sum, which uses original route order.
-constexpr int max_bin = 16;
+constexpr int max_bin = 32;
+
+// Parallelize over experts *and* routes for wide prompts. A work-group
+// reserves a contiguous interval of bins once. The order of those intervals
+// is immaterial because both projections write the original route slots.
+sycl::event prompt_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsigned *occupancy, int width, int rank) {
+  constexpr int wg = 128;
+  const int total = rows * kRoutes;
+  q.memset(bins, 0, sizeof(int));
+  return q.parallel_for(sycl::nd_range<1>(kExperts * wg, wg), [=](sycl::nd_item<1> it) {
+    const int expert = it.get_group(0), lane = it.get_local_id(0);
+    if (!occupancy && rank >= 0 && expert / (kExperts / 2) != rank)
+      return;
+    int matches = 0;
+    for (int i = lane; i < total; i += wg)
+      matches += ids[i] == expert;
+    const auto group = it.get_group();
+    const int count = sycl::reduce_over_group(group, matches, sycl::plus<int>());
+    if (!count)
+      return;
+    if (!lane && occupancy) {
+      auto *hist = occupancy + (kExperts + expert) * max_bin;
+      hist[width - 1] += count / width;
+      if (count % width)
+        ++hist[count % width - 1];
+    }
+    if (rank >= 0 && expert / (kExperts / 2) != rank)
+      return;
+    const int length = (count + width - 1) / width;
+    int first = 0;
+    if (!lane) {
+      sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                       sycl::access::address_space::global_space> cursor(*bins);
+      first = cursor.fetch_add(length);
+    }
+    int *dst = bins + 1 + sycl::group_broadcast(group, first, 0) * width;
+    int j = sycl::exclusive_scan_over_group(group, matches, sycl::plus<int>());
+    if (matches)
+      for (int i = lane; i < total; i += wg)
+        if (ids[i] == expert)
+          dst[j++] = i;
+    if (count + lane < length * width)
+      dst[count + lane] = -1;
+  });
+}
+
 sycl::event make_bins(sycl::queue &q, const int *ids, int rows, int *bins, unsigned *occupancy, int bin_rows, int rank) {
+  if (rows > 128)
+    return prompt_bins(q, ids, rows, bins, occupancy, bin_rows, rank);
   return q.parallel_for(sycl::nd_range<1>(kExperts, kExperts), [=](sycl::nd_item<1> it) {
     int e = it.get_local_id(0), count = 0;
     for (int i = 0; i < rows * kRoutes; ++i)
@@ -196,8 +244,12 @@ sycl::event project_tile(sycl::queue &q, Matrix w, const int *ids, const int *bi
   constexpr int n = (Up ? kHidden : kLatent) / ranks, k = Up ? kLatent : kHidden;
   constexpr int tiles = n / kWidth, groups = k / kGroup, width = Bin * kWidth;
   constexpr int split = kernels::w4a16_ksplit_for(n * ranks, k, kernels::kW4MinWorkItems);
+  // Each expert contributes at most one partial bin. Avoid launching
+  // tens of thousands of empty tiles per projection without a readback.
+  const int routes = rows * kRoutes, owners = Whole ? kExperts / 2 : kExperts;
+  const int limit = std::min(routes, routes / Bin + owners);
   return q.parallel_for(
-      sycl::nd_range<1>(rows * kRoutes * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+      sycl::nd_range<1>(limit * tiles * split, split), [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
         esimd::slm_init<split * width * sizeof(float)>();
         const int idx = it.get_group(0), tile = idx % tiles, bin = idx / tiles;
         if (bin >= bins[0])
@@ -210,7 +262,7 @@ sycl::event project_tile(sycl::queue &q, Matrix w, const int *ids, const int *bi
         // the partial sum order and route slot order at every width.
         auto project_rows = [&]<int M>() SYCL_ESIMD_FUNCTION {
           // One packed weight load per group. DPAS consumes up to eight
-          // rows at once, so sixteen routes share the block in two passes.
+          // rows at once, so 32 routes can reuse a block in four passes.
           constexpr int R = M > 8 ? 8 : M;
           constexpr int span = M * kWidth, chunk = R * kWidth;
           constexpr int block = M > 4 ? 4 * kWidth : span;
@@ -263,7 +315,11 @@ sycl::event project_tile(sycl::queue &q, Matrix w, const int *ids, const int *bi
             }
           }
         };
-        if constexpr (Bin == 16) {
+        if constexpr (Bin == 32) {
+          if (slots[16] >= 0)
+            return project_rows.template operator()<32>();
+        }
+        if constexpr (Bin >= 16) {
           if (slots[8] >= 0)
             return project_rows.template operator()<16>();
         }
@@ -287,6 +343,8 @@ sycl::event project_tile(sycl::queue &q, Matrix w, const int *ids, const int *bi
 template <bool Up, bool Tiered, bool Shard = false, bool Whole = false>
 sycl::event project_bins(int width, sycl::queue &q, Matrix w, const int *ids, const int *bins, int rows,
                          const float *latent, const bf16 *hidden, float *out) {
+  if (width == 32)
+    return project_tile<32, Up, true, Shard, Whole>(q, w, ids, bins, rows, latent, hidden, out);
   if (width == 16)
     return project_tile<16, Up, true, Shard, Whole>(q, w, ids, bins, rows, latent, hidden, out);
   if (width == 8)

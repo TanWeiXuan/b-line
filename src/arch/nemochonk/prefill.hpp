@@ -34,7 +34,9 @@ inline int configured_bin_rows() {
     return 8;
   if (std::string_view(v) == "16")
     return 16;
-  throw std::invalid_argument("XEN_NEMO_BIN_ROWS must be 4, 8 or 16");
+  if (std::string_view(v) == "32")
+    return 32;
+  throw std::invalid_argument("XEN_NEMO_BIN_ROWS must be 4, 8, 16 or 32");
 }
 
 inline int configured_prefill_rows() {

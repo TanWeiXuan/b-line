@@ -74,7 +74,7 @@ int main() try {
     throw std::runtime_error("cannot disable bin diagnostics");
   const char *bench = std::getenv("XEN_NEMO_EXPERT_BENCH");
   const bool measure = bench && std::string_view(bench) == "1";
-  for (auto width : {"4", "8", "16"}) {
+  for (auto width : {"4", "8", "16", "32"}) {
     if (setenv("XEN_NEMO_BIN_ROWS", width, 1))
       throw std::runtime_error("cannot configure bin rows");
     for (int mode = 0; mode < 3; ++mode) {
@@ -85,7 +85,7 @@ int main() try {
       StageScratch local(q, kMaxRows), remote(peer, kMaxRows);
       Experts experts(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down,
                       mode ? &peer : nullptr, mode == 2, &local, mode ? &remote : nullptr);
-      for (int n : {kMaxRows, kMaxRows - 1, 33, 4, 3, 2, 1}) {
+      for (int n : {kMaxRows, kMaxRows - 1, 129, 128, 33, 4, 3, 2, 1}) {
         q.memset(y, 0xff, out.size() * sizeof(float));
         experts.step(x, indices, weights, y, n);
         q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();

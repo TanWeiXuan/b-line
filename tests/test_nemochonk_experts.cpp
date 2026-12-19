@@ -7,12 +7,42 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string_view>
 
 using namespace xenithium::nemochonk;
+
+static void check_router(sycl::queue &q) {
+  constexpr int k = 3072, n = 512, rows = 513;
+  Layer layer(q, 4, kMaxRows);
+  layer.router_min_rows = 5;
+  layer.prefill = true;
+  std::vector<float> w(n * k), x(rows * k), a(rows * n), b(rows * n);
+  for (size_t i = 0; i < w.size(); ++i)
+    w[i] = (int((i * 1009 + i / 17) % 199) - 98) / 193.f;
+  for (size_t i = 0; i < x.size(); ++i)
+    x[i] = (int((i * 31 + i / 7) % 149) - 73) / 137.f;
+  auto weight = layer.alloc<float>(w.size());
+  auto input = layer.alloc<float>(x.size());
+  auto out = layer.alloc<float>(a.size());
+  q.memcpy(weight, w.data(), w.size() * sizeof(float));
+  q.memcpy(input, x.data(), x.size() * sizeof(float)).wait_and_throw();
+  const std::string key = "ffn_gate_inp.weight";
+  layer.tensors[key] = Tensor{weight, w.size() * sizeof(float), k, n, 1, false};
+  for (int count : {4, 5, 8, 37, 512, 513}) {
+    for (bool tiled : {false, true}) {
+      layer.router_tile = tiled;
+      q.memset(out, 0xff, a.size() * sizeof(float));
+      layer.mv(key, input, out, count);
+      q.memcpy(tiled ? b.data() : a.data(), out, a.size() * sizeof(float)).wait_and_throw();
+    }
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)))
+      throw std::runtime_error("FP32 router tile mismatch at " + std::to_string(count));
+  }
+}
 
 int main() try {
   const char *dir = std::getenv("XEN_NEMO_TEST_MODEL");
@@ -45,6 +75,7 @@ int main() try {
   sycl::context context(devices);
   sycl::queue q(context, devices[0], sycl::property::queue::in_order{});
   sycl::queue peer(context, devices[1], sycl::property::queue::in_order{});
+  check_router(q);
   Layer storage(q, 0, kMaxRows);
   constexpr int routes = 10, latent = 768;
   std::vector<float> input(kMaxRows * latent), mass(kMaxRows * routes);
@@ -166,6 +197,33 @@ int main() try {
         }
         q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
       }
+    }
+    if (*width == '8') {
+      const auto original = input;
+      if (setenv("XEN_NEMO_EXPERT_REG", "1", 1) || unsetenv("XEN_NEMO_EXPERT_A8"))
+        throw std::runtime_error("cannot configure register expert prefill");
+      StageScratch storage(q, kMaxRows);
+      Experts candidate(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down, nullptr, false, &storage);
+      // Include non-BF16 inputs near rounding boundaries. Compare to
+      // the same weights, input and route IDs through the ordinary kernel.
+      for (size_t j = 0; j < input.size(); j += 13)
+        input[j] = (int(j % 173) - 86) / 113.f;
+      q.memcpy(x, input.data(), input.size() * sizeof(float)).wait_and_throw();
+      std::vector<float> baseline(input.size());
+      for (int n : {1, 4, 5, 8, 37, 127, 128, 129, 511, 512, kMaxRows}) {
+        const size_t bytes = n * latent * sizeof(float);
+        candidate.step(x, indices, weights, y, n);
+        q.memcpy(baseline.data(), y, bytes).wait_and_throw();
+        q.memset(y, 0xff, bytes);
+        candidate.step(x, indices, weights, y, n, nullptr, nullptr, true);
+        q.memcpy(out.data(), y, bytes).wait_and_throw();
+        if (std::memcmp(out.data(), baseline.data(), bytes))
+          throw std::runtime_error("register expert mismatch at rows " + std::to_string(n));
+      }
+      input = original;
+      q.memcpy(x, input.data(), input.size() * sizeof(float)).wait_and_throw();
+      if (setenv("XEN_NEMO_EXPERT_A8", "1", 1) || unsetenv("XEN_NEMO_EXPERT_REG"))
+        throw std::runtime_error("cannot reset register expert prefill");
     }
     std::cout << "expert bin width " << width << " OK" << std::endl;
   }

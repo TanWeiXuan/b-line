@@ -111,6 +111,9 @@ static void check_dense(sycl::queue &q) {
     l.prefill = true;
     l.gemm(m, a, b, scale, n, k, out);
     q.memcpy(got.data(), out, m * n * sizeof(float)).wait_and_throw();
+    std::vector<int8_t> codes(m * k);
+    if (m > 4)
+      q.memcpy(codes.data(), l.quantized, codes.size()).wait_and_throw();
     double err = 0, norm = 0;
     for (int r = 0; r < m; ++r) {
       std::vector<double> ref(n);
@@ -123,8 +126,14 @@ static void check_dense(sycl::queue &q) {
           continue;
         for (int j = 0; j < 128; ++j) {
           float v = float(x[j]);
-          if (m > 4)
-            v = std::nearbyint(v * (127.f / peak)) * (peak / 127.f);
+          if (m > 4) {
+            const float code = std::nearbyint(v * (127.f / peak));
+            if (code != codes[r * k + g + j])
+              throw std::runtime_error("dense A8 code mismatch at " + std::to_string(r * k + g + j) +
+                                       " cpu=" + std::to_string(code) +
+                                       " device=" + std::to_string(codes[r * k + g + j]));
+            v = code * (peak / 127.f);
+          }
           for (int c = 0; c < n; ++c)
             ref[c] += v * w[c * k + g + j];
         }
@@ -145,9 +154,9 @@ int main() try {
   if (setenv("XEN_NEMO_DENSE_A8", "1", 1))
     throw std::runtime_error("cannot enable dense A8");
   sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
-  check_dense(q);
   for (int n : {4, 5, 6, 7, 33, 128})
     check(q, n);
+  check_dense(q);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

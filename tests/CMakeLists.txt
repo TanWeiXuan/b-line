@@ -92,6 +92,9 @@ if(XENITHIUM_NEMOCHONK)
   xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text)
   target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
   xenithium_test(nemochonk-gdp GPU LIBS xenithium_arch xenithium_model xenithium_pack)
+  # The CPU quantization oracle must use correctly rounded FP32 division
+  # before nearest-even rounding. Reciprocal estimates can change a tie.
+  target_compile_options(xenithium-test-nemochonk-gdp PRIVATE -fp-model=precise)
   target_link_options(xenithium-test-nemochonk-gdp PRIVATE -fiopenmp)
   xenithium_test(nemochonk-kv GPU LIBS xenithium_arch xenithium_model xenithium_pack)
   target_link_options(xenithium-test-nemochonk-kv PRIVATE -fiopenmp)

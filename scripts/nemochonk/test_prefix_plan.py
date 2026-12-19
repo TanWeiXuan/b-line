@@ -9,11 +9,11 @@ import unittest
 @unittest.skipUnless(os.getenv("XEN_NEMO_TEST_SERVER") and os.getenv("XEN_NEMO_TEST_MODEL"),
                      "set XEN_NEMO_TEST_SERVER and XEN_NEMO_TEST_MODEL")
 class PrefixPlanTest(unittest.TestCase):
-    def plan(self, *flags, chunk=128, **settings):
+    def plan(self, *flags, chunk=128, kv="int8-v4", **settings):
         cmd = [
             os.environ["XEN_NEMO_TEST_SERVER"], "--plan",
             "--model", os.environ["XEN_NEMO_TEST_MODEL"],
-            "--slots", "1", "--context", "32768", "--kv", "int8-v4",
+            "--slots", "1", "--context", "32768", "--kv", kv,
             "--drafter", "0", "--graphs", "0", "--lookup", "0",
             "--prefill-chunk", str(chunk), *flags,
         ]
@@ -32,6 +32,16 @@ class PrefixPlanTest(unittest.TestCase):
         self.assertGreater(default, 0)
         self.assertEqual(default, plan("--prefix-cache", "1", "--prefix-cache-gib", "1"))
         self.assertEqual(plan("--prefix-cache", "0"), 0)
+
+    def test_kv_formats(self):
+        packed, fp16 = self.plan(), self.plan(kv="fp16")
+        self.assertGreater(fp16["kv_gib"], packed["kv_gib"])
+        for key in ("kv_tokens", "weights_gib", "hot_gib", "state_gib"):
+            self.assertEqual(fp16[key], packed[key])
+        # The shared CLI accepts bf16, but this backend cannot serve it.
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.plan(kv="bf16")
+        self.assertIn("NemoChonk Preview supports --kv", error.exception.stderr)
 
     def test_pipelined(self):
         self.check_cache(chunk=1024)

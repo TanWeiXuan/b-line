@@ -15,6 +15,35 @@
 
 using namespace xenithium::nemochonk;
 
+static void check_router(sycl::queue &q) {
+  constexpr int k = 3072, n = 512, rows = 513;
+  Layer layer(q, 4, kMaxRows);
+  layer.router_min_rows = 5;
+  layer.prefill = true;
+  std::vector<float> w(n * k), x(rows * k), a(rows * n), b(rows * n);
+  for (size_t i = 0; i < w.size(); ++i)
+    w[i] = (int((i * 1009 + i / 17) % 199) - 98) / 193.f;
+  for (size_t i = 0; i < x.size(); ++i)
+    x[i] = (int((i * 31 + i / 7) % 149) - 73) / 137.f;
+  auto weight = layer.alloc<float>(w.size());
+  auto input = layer.alloc<float>(x.size());
+  auto out = layer.alloc<float>(a.size());
+  q.memcpy(weight, w.data(), w.size() * sizeof(float));
+  q.memcpy(input, x.data(), x.size() * sizeof(float)).wait_and_throw();
+  const std::string key = "ffn_gate_inp.weight";
+  layer.tensors[key] = Tensor{weight, w.size() * sizeof(float), k, n, 1, false};
+  for (int count : {4, 5, 8, 37, 512, 513}) {
+    for (bool tiled : {false, true}) {
+      layer.router_tile = tiled;
+      q.memset(out, 0xff, a.size() * sizeof(float));
+      layer.mv(key, input, out, count);
+      q.memcpy(tiled ? b.data() : a.data(), out, a.size() * sizeof(float)).wait_and_throw();
+    }
+    if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)))
+      throw std::runtime_error("FP32 router tile mismatch at " + std::to_string(count));
+  }
+}
+
 int main() try {
   const char *dir = std::getenv("XEN_NEMO_TEST_MODEL");
   if (!dir || !*dir)
@@ -46,6 +75,7 @@ int main() try {
   sycl::context context(devices);
   sycl::queue q(context, devices[0], sycl::property::queue::in_order{});
   sycl::queue peer(context, devices[1], sycl::property::queue::in_order{});
+  check_router(q);
   Layer storage(q, 0, kMaxRows);
   constexpr int routes = 10, latent = 768;
   std::vector<float> input(kMaxRows * latent), mass(kMaxRows * routes);

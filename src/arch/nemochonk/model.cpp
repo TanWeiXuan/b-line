@@ -522,8 +522,15 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
   const auto index = read_index(dir, plan.gpu_blocks);
   const bool int8 = enabled("XEN_NEMO_INT8");
   auto count = [&](int card, const std::vector<Spec> &tensors) {
-    for (const auto &s : tensors)
-      plan.dense[card] += dense_bytes(s.key, s.type == "BF16", s.n, s.e, s.bytes, int8);
+    for (const auto &s : tensors) {
+      const auto bytes = dense_bytes(s.key, s.type == "BF16", s.n, s.e, s.bytes, int8);
+      if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
+        plan.dense[0] += bytes / 2;
+        plan.dense[1] += bytes / 2;
+      } else {
+        plan.dense[card] += bytes;
+      }
+    }
   };
   for (size_t i = 0; i < index.size(); ++i)
     count(i < 20 ? 0 : 1, index[i]); // the shared output head is at index 40
@@ -543,6 +550,7 @@ struct Model::Impl {
   const bool detailed = enabled("XEN_NEMO_EVENTS");
   const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
   KernelTimes times[2][2], draft_kernels;
+  KernelTimes peer_draft;
   Phase draft_phase;
   Phase phases[2][2];
   bool decoding = false;
@@ -560,6 +568,7 @@ struct Model::Impl {
       for (int c = 0; c < 2; ++c)
         for (int d = 0; d < 2; ++d)
           times[c][d].report(c, d ? "decode" : "prefill");
+      peer_draft.report(0, "draft");
       draft_kernels.report(1, "draft");
       std::fprintf(stderr, "NemoChonk draft proposals=%lld host_ms=%.3f readback_ms=%.3f\n",
                    static_cast<long long>(draft_phase.rows), draft_phase.host * 1000, draft_phase.readback * 1000);
@@ -569,7 +578,13 @@ struct Model::Impl {
   int ctx, pos = 0;
   std::vector<sycl::queue> queues;
   std::array<std::unique_ptr<Block>, 40> blocks;
-  std::unique_ptr<Layer> head;
+  std::unique_ptr<Layer> head, peer_head;
+  static constexpr int half_vocab = vocab_size / 2;
+  float *peer_input = nullptr, *peer_logits = nullptr;
+  int *peer_scratch = nullptr;
+  Winner *peer_winners = nullptr;
+  std::array<float, 4 * dim> head_transfer;
+  std::array<Winner, 4> peer_results{}, local_results{};
   std::unique_ptr<Draft> draft;
   using Graph = sx::command_graph<sx::graph_state::executable>;
   std::array<std::unique_ptr<Graph>, 40> graphs;
@@ -697,12 +712,28 @@ struct Model::Impl {
                               : "no-ffn");
     }
     head = std::make_unique<Layer>(queues[1], 40, ctx);
-    for (const auto &s : idx[40])
+    for (auto s : idx[40]) {
+      if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
+        ensure(device_pick, "TP head requires device picks");
+        ensure(s.n == vocab_size && s.k == dim && s.type == "BF16", "unsupported output matrix");
+        peer_head = std::make_unique<Layer>(queues[0], 40, ctx);
+        peer_input = peer_head->alloc<float>(4 * dim);
+        peer_logits = peer_head->alloc<float>(4 * half_vocab);
+        peer_scratch = peer_head->alloc<int>(4 * (half_vocab / 256));
+        peer_winners = peer_head->alloc<Winner>(4);
+        // Split original rows before VNNI packing and per-row quantization.
+        s.n /= 2;
+        s.bytes /= 2;
+        load_tensor(*peer_head, s, base.data);
+        s.offset += s.bytes;
+        std::fprintf(stderr, "NemoChonk TP2 output head, %d rows per card\n", s.n);
+      }
       load_tensor(*head, s, base.data);
+    }
     stream[0] = blocks[0]->l.alloc<float>(kRows * dim * 3);
     stream[1] = head->alloc<float>(kRows * dim * 3);
     final_norm = head->alloc<float>(dim);
-    gpu_logits = head->alloc<float>(4 * vocab_size);
+    gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
     emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(kRows * dim);
     d_pick = head->alloc<int>(4 * (vocab_size / 256));
     d_winners = head->alloc<Winner>(4);
@@ -760,8 +791,36 @@ struct Model::Impl {
   }
   void predict(int last) {
     read_streams(*head, stream[1] + last * 3 * dim, "hc_head_read.weight", "output_norm.weight", final_norm);
-    head->mv("output.weight", final_norm, gpu_logits);
-    select(gpu_logits);
+    project_head(final_norm);
+  }
+  void project_head(const float *x, int rows = 1, int32_t *out = nullptr) {
+    if (!peer_head) {
+      head->mv("output.weight", x, gpu_logits, rows);
+      select(gpu_logits, rows, out);
+      return;
+    }
+    if (detailed)
+      peer_head->events = head->events == &draft_kernels ? &peer_draft : &times[0][decoding];
+    // Separate contexts. Stage just the hidden state through persistent host
+    // storage, then overlap both projections and read back one winner per row.
+    const size_t bytes = rows * dim * sizeof(float);
+    auto ready = queues[1].memcpy(head_transfer.data(), x, bytes);
+    head->mv("output.weight", x, gpu_logits, rows);
+    ready.wait_and_throw();
+    queues[0].memcpy(peer_input, head_transfer.data(), bytes);
+    peer_head->mv("output.weight", peer_input, peer_logits, rows);
+    pick_rows(*head, gpu_logits, rows, half_vocab, d_pick, d_winners);
+    pick_rows(*peer_head, peer_logits, rows, half_vocab, peer_scratch, peer_winners);
+    auto local = queues[1].memcpy(local_results.data(), d_winners, rows * sizeof(Winner));
+    queues[0].memcpy(peer_results.data(), peer_winners, rows * sizeof(Winner)).wait_and_throw();
+    local.wait_and_throw();
+    for (int r = 0; r < rows; ++r) {
+      auto lo = peer_results[r], hi = local_results[r];
+      ensure(unsigned(lo.id) < half_vocab && unsigned(hi.id) < half_vocab, "non-finite logit");
+      best = hi.score > lo.score ? hi.id + half_vocab : lo.id;
+      if (out)
+        out[r] = best;
+    }
   }
   void select(const float *logits, int count = 1, int32_t *out = nullptr) {
     if (device_pick) {
@@ -788,13 +847,22 @@ struct Model::Impl {
         out[r] = best;
     }
   }
-  void copy_logits(std::vector<float> &out) {
-    if (!device_pick) {
+  void copy_logits(std::vector<float> &out, int rows = 1) {
+    if (peer_head) {
+      out.resize(size_t(rows) * vocab_size);
+      for (int i = 0; i < rows; ++i) {
+        auto *dst = out.data() + i * vocab_size;
+        queues[0].memcpy(dst, peer_logits + i * half_vocab, half_vocab * sizeof(float)).wait_and_throw();
+        queues[1].memcpy(dst + half_vocab, gpu_logits + i * half_vocab, half_vocab * sizeof(float)).wait_and_throw();
+      }
+      return;
+    }
+    if (!device_pick && !verifying) {
       out = row;
       return;
     }
-    out.resize(vocab_size);
-    queues[1].memcpy(out.data(), gpu_logits, vocab_size * 4).wait_and_throw();
+    out.resize(size_t(rows) * vocab_size);
+    queues[1].memcpy(out.data(), gpu_logits, out.size() * sizeof(float)).wait_and_throw();
   }
   void forward(const int32_t *tokens, int n) {
     ensure(n > 0 && n <= ctx - pos, "context exhausted");
@@ -849,8 +917,7 @@ struct Model::Impl {
       head->events = draft->block->l.events = &draft_kernels;
     for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
       draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i, detailed ? &draft_phase : nullptr);
-      head->mv("output.weight", draft->recursive, gpu_logits);
-      select(gpu_logits);
+      project_head(draft->recursive);
       token = best;
       result.push_back(token);
     }
@@ -908,8 +975,7 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
   std::copy_n(s.tokens, s.rows, m.inputs.begin());
   m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
   m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
-  m.head->mv("output.weight", m.draft->history + dim, m.gpu_logits, s.rows);
-  m.select(m.gpu_logits, s.rows, m.picks.data());
+  m.project_head(m.draft->history + dim, s.rows, m.picks.data());
   m.pending = m.best = -1;
 }
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &accepted) {

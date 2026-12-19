@@ -9,6 +9,7 @@
 #include "../src/arch/nemochonk/host_worker.hpp"
 #include "../src/arch/nemochonk/prefill.hpp"
 #include "../src/arch/nemochonk/placement.hpp"
+#include "../src/arch/nemochonk/host_replay.hpp"
 #include <cmath>
 #include <vector>
 #include <iostream>
@@ -19,6 +20,47 @@ using namespace xenithium;
 static void check(bool condition, const char *what) {
   if (!condition)
     throw std::runtime_error(what);
+}
+
+static void check_replay() {
+  nemochonk::HostReplay replay;
+  float input[768]{}, output[768]{}, weights[10]{};
+  int ids[10]{}, computes = 0;
+  auto run = [&](int pos) {
+    replay.run(pos, 1, input, ids, weights, output, [&] { output[700] = float(++computes); });
+  };
+  auto reject = [&](auto call) {
+    bool failed = false;
+    try {
+      call();
+    } catch (const std::exception &) {
+      failed = true;
+    }
+    check(failed, "invalid CPU replay accepted");
+  };
+  reject([&] { replay.begin(false); });
+  replay.begin(true);
+  run(0);
+  run(1);
+  replay.finish();
+  replay.begin(false);
+  reject([&] { run(1); });
+  ids[8] = 1;
+  reject([&] { run(0); });
+  ids[8] = 0;
+  input[767] = -0.f;
+  reject([&] { run(0); });
+  input[767] = 0.f;
+  weights[6] = 0.5f;
+  reject([&] { run(0); });
+  weights[6] = 0.f;
+  run(0);
+  check(output[700] == 1.f, "wrong replay output");
+  reject([&] { replay.finish(); });
+  run(1);
+  replay.finish();
+  check(output[700] == 2.f && computes == 2, "CPU replay recomputed");
+  reject([&] { run(2); });
 }
 
 // Five token rows per expert exercise a full bin and a singleton tail.
@@ -198,6 +240,7 @@ int main() try {
   setenv("XEN_NEMO_EP", "1", 1);
   check(nemochonk::configured_expert_switch(), "exchange whole experts");
   unsetenv("XEN_NEMO_SWITCH_EP");
+  check_replay();
   check_cpu_routes();
   check_worker();
   const auto &entries = model::arch_registry();

@@ -959,8 +959,12 @@ struct Model::Impl {
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");
-    if (enabled("XEN_NEMO_INT8"))
-      std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 activations\n");
+    const bool int8 = enabled("XEN_NEMO_INT8");
+    std::fprintf(stderr, "NemoChonk prefill window=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
+                 outer, int8 && enabled("XEN_NEMO_DENSE_A8"), enabled("XEN_NEMO_EXPERT_A8"),
+                 enabled("XEN_NEMO_STAGE"), enabled("XEN_NEMO_GDP_CHUNK"));
+    if (int8)
+      std::fprintf(stderr, "NemoChonk experimental INT8 projections and output head, BF16 decode activations\n");
     std::fprintf(stderr, "NemoChonk KV %s, FP16 sparse index\n", v4 ? "int8-v4" : "fp16");
     int gpu_blocks = 0;
     Index idx = read_index(dir, gpu_blocks);

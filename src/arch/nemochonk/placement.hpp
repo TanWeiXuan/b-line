@@ -1,10 +1,19 @@
 #pragma once
+#include "gdp.hpp"
 #include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
 
 namespace xenithium::nemochonk {
+
+// The MTP cache stores pairs (h[i], token[i + 1]). A prefix of N target
+// tokens has N - 1 complete pairs and one unpaired hidden row.
+inline constexpr int kHiddenDim = 3072;
+inline constexpr size_t kGdpFloats = 32 * Gdp::snapshot_floats;
+inline constexpr size_t snapshot_floats(bool mtp) {
+  return kGdpFloats + (mtp ? kHiddenDim : 0);
+}
 
 // Model-local names have already had the blk.N. prefix removed.
 inline bool int8_projection(std::string_view key, bool bf16, int n, bool int8) {

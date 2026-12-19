@@ -81,6 +81,9 @@ int main() try {
   check(supported_pair(b70, b70, 14) && !supported_pair(b60, b60, 14), "full target placement");
   check(!supported_pair(b60, b70, 10) && !supported_pair("iGPU", b70, 14) && !supported_pair(b70, b70, 11),
         "unsupported pair");
+  using nemochonk::snapshot_floats;
+  check(snapshot_floats(false) == 32 * (3 * 16896 + 24 * 128 * 64), "GDP snapshot layout");
+  check((snapshot_floats(true) - snapshot_floats(false)) * sizeof(float) == 12288, "MTP history row");
   using nemochonk::dense_bytes;
   check(dense_bytes("output.weight", true, 16, 1, 4096, true) == 2048 + 16 * sizeof(float),
         "INT8 codes plus FP32 row scales");

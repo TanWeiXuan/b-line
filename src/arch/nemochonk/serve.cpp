@@ -10,13 +10,16 @@
 #include "mtp_experts.hpp"
 namespace xenithium::arch::nemochonk {
 namespace {
-constexpr double snapshot_gib = 32. * ::xenithium::nemochonk::Gdp::snapshot_floats * sizeof(float) / 1073741824.;
+constexpr double snapshot_gib(bool mtp) {
+  return ::xenithium::nemochonk::snapshot_floats(mtp) * sizeof(float) / 1073741824.;
+}
 int snapshots(const serve::Options &o) {
   if (!o.prefix_cache)
     return 0;
-  if (!(o.prefix_cache_gib >= snapshot_gib))
+  const double size = snapshot_gib(!o.mtp.empty());
+  if (!(o.prefix_cache_gib >= size))
     throw serve::OptionError("NemoChonk needs at least 31 MiB for a snapshot");
-  return int(std::min(32., o.prefix_cache_gib / snapshot_gib));
+  return int(std::min(32., o.prefix_cache_gib / size));
 }
 void check(const serve::Options &o) {
   if (o.tp != 2 || o.card != 0)
@@ -25,8 +28,8 @@ void check(const serve::Options &o) {
     throw serve::OptionError("NemoChonk Preview supports --kv fp16 or int8-v4");
   if (o.slots != 1 || o.context < 128 || o.context > 32768)
     throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..32768");
-  if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.prefix_cache || o.lookup))
-    throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --prefix-cache 0 --lookup 0");
+  if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.lookup))
+    throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --lookup 0");
   if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
       (o.prefill_chunk && o.prefill_chunk != 128))
     throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128. No external "
@@ -107,11 +110,11 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     }
     // Both placements stage the full sidecar for checksum verification.
     p.kv_gib += layer_kv;
-    p.state_gib += 1.5 * snapshot_gib;
+    p.state_gib += 1.5 * snapshot_gib(false);
     p.host_other_gib += 1872648192. / gib;
     p.scratch_gib += 0.0625;
   }
-  p.prefix_gib = snapshots(o) * snapshot_gib;
+  p.prefix_gib = snapshots(o) * snapshot_gib(!o.mtp.empty());
   const auto host = util::host_mem();
   p.host_total_gib = host.total / gib;
   p.host_available_gib = host.available / gib;

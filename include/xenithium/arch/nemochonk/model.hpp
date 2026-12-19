@@ -11,6 +11,9 @@ class Model final : public core::StepModel {
 public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
         int depth = 0, bool v4 = false);
+  // Draft::prime consumes only committed pairs. The next token can differ
+  // immediately after a cached prefix, even with MTP enabled.
+  bool prefix_strict() const override { return false; }
   int snap_capacity() const override;
   int snap_save(int slot) override;
   void snap_restore(int slot, int id) override;

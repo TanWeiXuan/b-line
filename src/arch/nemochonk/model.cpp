@@ -33,7 +33,7 @@
 
 namespace xenithium::nemochonk {
 namespace {
-constexpr int dim = 3072, vocab_size = 262144, latent = 768, width = 4096, routes = 10;
+constexpr int dim = kHiddenDim, vocab_size = 262144, latent = 768, width = 4096, routes = 10;
 constexpr float epsilon = 1e-5f;
 constexpr size_t file_bytes = 58024733888ull;
 void ensure(bool ok, const std::string &s) {
@@ -728,7 +728,8 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
 
 namespace sx = sycl::ext::oneapi::experimental;
 struct Model::Impl {
-  // A single live KV prefix. Only recurrence and convolution need copying.
+  // Both KV prefixes stay in place. The host stores GDP state and, for
+  // MTP, the last committed target hidden row, never a draft prediction.
   struct Snapshot {
     int pos = 0;
     std::vector<float> data;
@@ -1201,7 +1202,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
              bool v4)
     : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4)) {
   if (!mtp.empty()) {
-    ensure(!snapshots && !graphs, "MTP requires eager execution without prefix cache");
+    ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
     impl->init_shortlist(dir);
   }
@@ -1262,25 +1263,32 @@ int Model::snap_capacity() const {
   return static_cast<int>(impl->cache.size());
 }
 bool Model::snap_live(int slot) const {
-  return slot == 0 && snap_capacity() > 0 && impl->pos > 0;
+  return slot == 0 && snap_capacity() > 0 && impl->pos > 0 && !impl->verifying;
 }
 void Model::resume(int slot) {
   ensure(snap_live(slot), "no live prefix");
+  // Proposals may have appended speculative rows even if none were
+  // committed. The first new token must pair with history[0] again.
+  if (impl->depth)
+    impl->draft->block->att->rewind(impl->pos - 1);
+  impl->draft_time = 0;
   impl->best = impl->pending = -1;
 }
 int Model::snap_save(int slot) {
-  ensure(slot == 0 && impl->pos > 0, "invalid snapshot position");
+  ensure(slot == 0 && impl->pos > 0 && !impl->verifying, "invalid snapshot position");
   for (int id = 0; id < snap_capacity(); ++id) {
     auto &snap = impl->cache[id];
     if (snap.pos)
       continue;
-    snap.data.resize(32 * Gdp::snapshot_floats);
+    snap.data.resize(snapshot_floats(impl->depth > 0));
     auto *dst = snap.data.data();
     for (const auto &block : impl->blocks)
       if (block->gdp) {
         block->gdp->save(dst);
         dst += Gdp::snapshot_floats;
       }
+    if (impl->depth)
+      impl->queues[1].memcpy(dst, impl->draft->history, dim * sizeof(float));
     for (auto &q : impl->queues)
       q.wait_and_throw();
     snap.pos = impl->pos;
@@ -1292,6 +1300,7 @@ void Model::snap_restore(int slot, int id) {
   ensure(slot == 0 && id >= 0 && id < snap_capacity(), "invalid snapshot id");
   const auto &snap = impl->cache[id];
   ensure(snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
+  ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "snapshot draft mode mismatch");
   const float *src = snap.data.data();
   for (const auto &block : impl->blocks) {
     if (block->gdp) {
@@ -1300,10 +1309,13 @@ void Model::snap_restore(int slot, int id) {
     } else
       block->att->rewind(snap.pos);
   }
+  if (impl->depth)
+    impl->queues[1].memcpy(impl->draft->history, src, dim * sizeof(float));
   for (auto &q : impl->queues)
     q.wait_and_throw();
   impl->pos = snap.pos;
-  impl->best = impl->pending = -1;
+  impl->verifying = 0;
+  resume(slot);
 }
 void Model::snap_free(int id) {
   ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");

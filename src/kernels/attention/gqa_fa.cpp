@@ -768,6 +768,24 @@ sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const G
 void gqa_attn_fa_set_tail(int mode) { g_tail_on = std::clamp(mode, 0, 2); }
 int gqa_attn_fa_tail() { return g_tail_on; }
 
+// Arch muse: 16 q heads per kv head at head_dim 128, no output gate (the caller applies sigmoid(gate_proj) with the
+// merge's rounding), bf16 KV; windowed (window > 0, ring pages) or full NoPE; q / k already normed + roped.
+sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
+                             gqa_bf16 *attn, bool windowed) {
+  if (s.kv != QsaKv::bf16 || s.head_dim != 128 || s.grp() != 16 || s.gate || c.slot_pages)
+    throw std::invalid_argument("gqa_attn_fa_muse: bf16 KV, head_dim 128, 16 q heads per kv head, no gate, one slot");
+  if (windowed && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
+    throw std::invalid_argument("gqa_attn_fa_muse: a windowed layer needs its window and a ring of window + rows pages");
+  constexpr int G = 16, QB = 16;
+  // The tail split is the full-context bodies' (attn_fa forces tail = 0 for FL): a windowed layer runs whole groups,
+  // and fa_tail_plan must not be followed by a merge over a tail buffer that was never written.
+  if (windowed) return attn_fa<QsaKv::bf16, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, FaTail{});
+  const FaTail tp = fa_tail_plan<(QB / 8) * G>(q, (m + QB - 1) / QB * s.hkv());
+  sycl::event e = attn_fa<QsaKv::bf16, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  if (tp.tail) e = attn_fa_merge<G, QB, 128>(q, s, m, pos_word, nullptr, 0, attn, tp);
+  return e;
+}
+
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group) {
   if (rows_per_group > 0) return rows_per_group;
   if (s.head_dim == 128) return 32;  // llama (grp 7) and flint (grp 8)

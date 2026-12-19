@@ -149,3 +149,8 @@ two-signal architecture is Mistral AI's NemoChonk-Nano-95B-A7B-Preview (Mistral 
 weights are included in this repository). The merge fixes (tokenizer pre-tokenizer flag names, PCI-id device names) are
 ours. The INT4-g128 GPU checkpoint (nemo-nano-b60-int4-v1) is TanWeiXuan's conversion of Mistral's release; its licence
 is Mistral's, and the download keeps the licence file.
+
+
+Muse-Glimmer-1.5-30B GPU path (src/arch/muse GPU/engine files, tools/muse-engine, tools/muse-gpu, docs/muse-gpu-preview.md):
+our own work built on the CPU preview; the model is Meta Superintelligence Labs' Muse-Glimmer-1.5-30B (Apache-2.0;
+the official INT4 checkpoint is read directly by the CPU preview; no weights are included in this repository).

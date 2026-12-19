@@ -18,6 +18,26 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Muse-Glimmer-1.5-30B on Arc Pro B70: GPU preview (19 Dec 2026)
+
+The dense 30B model (`muse` arch) now runs on one Arc Pro B70 through the B-Line engine: W4 `ct_zp` g32 projections
+and head on the existing XMX kernels (our `muse-text-w4g32` pack, 16.11 GB), a new XMX attention wrapper for the
+gated GQA with the [Local, Local, Local, Global] x 13 pattern (sliding window 2048 + full NoPE global, RoPE local
+only), new small norm/SwiGLU/softcap kernels, bf16 KV, the checkpoint's chat template. See
+`docs/muse-gpu-preview.md` and `RELEASE-NOTES-muse-gpu-preview.md`.
+
+- `src/arch/muse`: `arch/engine_model/serve` (the `muse` engine model + server backend; registry wiring), the
+  `gqa_fa` windowed-layer call path (`gqa_attn_fa_muse`, G=16/D=128), `tools/muse-engine` (engine-path
+  parity/timing tool), `scripts/build-muse-gpu.sh` (standalone SYCL forward).
+- Measured on 1 x B70 (bf16 KV, chunk 256): **1,370-1,410 tok/s prefill at 4K, 1,302 at 32K; 23.7-25.3 tok/s decode**
+  at 4K/32K (28-29 short); parity vs the CPU w4g32 reference 24/24 greedy, 66/66 teacher-forced top-1, mean |dlogit|
+  0.027 (the W4A16 XMX floor).
+- Fixed: windowed layers ran whole groups and left the attention tail partial unset (NaN); they now call
+  `attn_fa<FL>` directly, full layers keep the tail split + merge.
+- Limits: one card only (no TP2), bf16 KV only (no int8/1M yet), no vision/DFlash-2/MTP/tool parser; w4g32 is a
+  plain RTN pack ("capital" -> Italy, identical on CPU and GPU); raw needle 853 tokens PASS, 5,533-token raw prompt
+  FAILS; pack not yet on HF.
+
 ## NemoChonk on Arc Pro B60/B70: GPU preview (community port, 19 Dec 2026)
 
 NemoChonk-Nano-95B-A7B-Preview (`nemochonk` arch, build with `-DXENITHIUM_NEMOCHONK=ON`, off by default) runs on a

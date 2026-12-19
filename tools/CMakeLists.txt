@@ -34,6 +34,8 @@ xenithium_tool(xenithium-nemo-forward HOST SOURCES nemo-forward/main.cpp LIBS xe
 # with the checkpoint's tokenizer (GPT-4o word pattern + ignore_merges) or takes token ids; dumps logits for the
 # reference comparison (tests/muse_ref.py --compare-ref).
 xenithium_tool(xenithium-muse-forward HOST SOURCES muse-forward/main.cpp LIBS xenithium_model xenithium_text)
+# muse arch, engine path (B70, W4 ct_zp g32 XMX GEMMs + the Muse attention kernels): parity dumps + prefill/decode timing
+xenithium_tool(xenithium-muse-engine SOURCES muse-engine/main.cpp LIBS xenithium_gpu_engine)
 
 # A chat-format golden from the engine's Jinja interpreter over a checkpoint's chat template (or --check one).
 xenithium_tool(xenithium-gen-chat-golden HOST SOURCES gen_chat_golden/main.cpp LIBS xenithium_model xenithium_text)

@@ -84,6 +84,26 @@ void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, 
   });
   l.record(last, "pick");
 }
+// The shortlist is used for recursive draft proposals only. Sorting keeps
+// the usual smallest-token-ID tie rule after gathering the original rows.
+std::vector<int> draft_ids() {
+  const char *path = std::getenv("XEN_NEMO_DRAFT_IDS");
+  if (!path || !*path)
+    return {};
+  std::ifstream in(path);
+  ensure(bool(in), "cannot open draft token IDs");
+  std::vector<int> ids;
+  while (in >> std::ws && !in.eof()) {
+    int id;
+    ensure(bool(in >> id) && unsigned(id) < vocab_size && ids.size() < vocab_size, "invalid draft token ID");
+    ids.push_back(id);
+  }
+  std::sort(ids.begin(), ids.end());
+  ensure(!in.bad() && ids.size() >= 256 && ids.size() < vocab_size && ids.size() % 256 == 0 &&
+             std::adjacent_find(ids.begin(), ids.end()) == ids.end(),
+         "draft IDs require distinct tokens in multiples of 256");
+  return ids;
+}
 struct Mapping {
   const uint8_t *data;
   explicit Mapping(const std::string &path) {
@@ -534,8 +554,11 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
   };
   for (size_t i = 0; i < index.size(); ++i)
     count(i < 20 ? 0 : 1, index[i]); // the shared output head is at index 40
-  if (!mtp.empty())
+  if (!mtp.empty()) {
     count(1, read_mtp_index(mtp));
+    const int n = static_cast<int>(draft_ids().size());
+    plan.dense[1] += dense_bytes("output.weight", true, n, 1, size_t(n) * dim * 2, int8);
+  }
   return plan;
 }
 
@@ -586,6 +609,37 @@ struct Model::Impl {
   std::array<float, 4 * dim> head_transfer;
   std::array<Winner, 4> peer_results{}, local_results{};
   std::unique_ptr<Draft> draft;
+  std::vector<int> shortlist;
+  void init_shortlist(const std::string &dir) {
+    shortlist = draft_ids();
+    if (shortlist.empty())
+      return;
+    ensure(device_pick, "draft shortlist requires device picks");
+    int gpu_blocks;
+    const auto index = read_index(dir, gpu_blocks);
+    for (auto spec : index[40]) {
+      if (spec.key != "output.weight")
+        continue;
+      ensure(spec.n == vocab_size && spec.k == dim && spec.type == "BF16", "unsupported draft head");
+      // Gather before packing. Never take a prefix of the VNNI byte stream.
+      const size_t stride = dim * sizeof(uint16_t);
+      std::vector<uint8_t> gathered(shortlist.size() * stride);
+      for (size_t r = 0; r < shortlist.size(); ++r)
+        std::memcpy(gathered.data() + r * stride, base.data + spec.offset + shortlist[r] * stride, stride);
+      spec.offset = 0;
+      spec.n = static_cast<int>(shortlist.size());
+      spec.bytes = gathered.size();
+      spec.key = "draft_head.weight";
+      load_tensor(*head, spec, gathered.data());
+      short_logits = head->alloc<float>(spec.n);
+      short_scratch = head->alloc<int>(spec.n / 256);
+      std::fprintf(stderr, "NemoChonk draft shortlist %d of %d tokens, target unchanged\n", spec.n, vocab_size);
+      return;
+    }
+    throw std::runtime_error("NemoChonk: missing output projection");
+  }
+  float *short_logits = nullptr;
+  int *short_scratch = nullptr;
   using Graph = sx::command_graph<sx::graph_state::executable>;
   std::array<std::unique_ptr<Graph>, 40> graphs;
   bool use_graphs;
@@ -917,7 +971,16 @@ struct Model::Impl {
       head->events = draft->block->l.events = &draft_kernels;
     for (int i = 0; i < count && pos + i + 1 < ctx; ++i) {
       draft->propose(i ? draft->recursive : draft->history, token, pos - 1 + i, detailed ? &draft_phase : nullptr);
-      project_head(draft->recursive);
+      if (shortlist.empty()) {
+        project_head(draft->recursive);
+      } else {
+        head->mv("draft_head.weight", draft->recursive, short_logits);
+        pick_rows(*head, short_logits, 1, static_cast<int>(shortlist.size()), short_scratch, d_winners);
+        queues[1].memcpy(local_results.data(), d_winners, sizeof(Winner)).wait_and_throw();
+        const int id = local_results[0].id;
+        ensure(unsigned(id) < shortlist.size(), "non-finite draft logit");
+        best = shortlist[id];
+      }
       token = best;
       result.push_back(token);
     }
@@ -943,6 +1006,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
   if (!mtp.empty()) {
     ensure(!snapshots && !graphs, "MTP requires eager execution without prefix cache");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
+    impl->init_shortlist(dir);
   }
   set_depth(depth);
 }

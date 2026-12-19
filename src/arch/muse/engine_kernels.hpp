@@ -1,0 +1,54 @@
+// Xenithium · muse arch: the B70 (SYCL) small kernels of the engine path (embedding, norms, Q/K prep, gated GQA,
+// SwiGLU, softcap). The dense projections and the head are the engine's W4 ct_zp g32 XMX GEMMs (w4a16_gemm_rows /
+// w4a16_gemm_pf); see engine_model.cpp.
+// Changed in 2026 by nxtlvltech: new file for the GPU path (not upstream; see NOTICE, CHANGES.md).
+//
+// Numerics: bf16 residual stream / activations, bf16 KV, fp32 attention softmax and norms. Weights in the engine's
+// W4 block layout: w = (q - z) x s per (row, 32-k group): the W4 u16? no: the W4 GEMM does (q - z) in bf16, fp32 group
+// sums, one fp16 scale per group. The embedding dequant rounds each weight to bf16 once, this file's own convention
+// (the embedding has no W4 GEMM).
+#pragma once
+
+#include <cstdint>
+#include <sycl/sycl.hpp>
+
+namespace xenithium::arch::muse::gpu {
+
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+// One W4 ct_zp g32 matrix in the engine's block layout (load::W4Weights).
+struct W4E {
+  const uint8_t *w = nullptr;          // [k/128][n/16][1024]: block (g, t), byte (kp * 16 + lane) = codes k = 2kp, 2kp+1 of row t*16+lane
+  const sycl::half *scales = nullptr;  // fp16 [k/32][n]
+  const uint8_t *zeros = nullptr;      // uint8 [k/64][n]: low nibble = group 2h, high nibble = group 2h + 1
+  int n = 0, k = 0;
+};
+
+// res[row] = weight-less RMSNorm(embed row ids[row] dequantised from W4), bf16 [rows][k].
+void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, float eps, bf16 *res);
+
+// out[row] = bf16(y * gain + y) (centered, 1 + w) or bf16(y * gain) (plain), y = x * rsqrt(mean(x^2) + eps).
+void rmsnorm_rows(sycl::queue &q, const bf16 *x, const bf16 *gain, int n, float eps, int rows, bf16 *out, bool centered);
+
+// res[row] = bf16(res[row] + bf16(y * gain + y)), y = bf16(o[row]) * rsqrt(mean(bf16(o)^2) + eps): the post-attention
+// and post-FFN centered norms (eps 1e-8) and the residual add, in place on the bf16 residual.
+void post_norm_add(sycl::queue &q, const float *o, bf16 *res, const bf16 *gain, int n, float eps, int rows);
+
+// Per-head scaleless RMSNorm on Q (times qk_scale) and K, RoPE on the local layers only (half-split / NEOX), bf16
+// KV cache write into the engine's GQA page layout ([pages][kv_heads][64][head_dim]): token p lives in physical page
+// (p / 64) % ring_pages for a sliding layer (ring_pages > 0) or logical page p / 64 for a global layer (ring_pages = 0).
+// q_in/k_in/v_in are the fp32 projection outputs; q_out bf16 [rows][heads*hd].
+void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, bf16 *kcache, bf16 *vcache, int rows, int64_t pos0,
+             const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages);
+
+// The gated output: attn[i] = bf16(bf16(attn[i]) * bf16(sigmoid(bf16(gate[i])))) (the gqa merge's rounding points, the
+// gate from the separate gate_proj fp32 output).
+void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n);
+
+// h = bf16(silu(bf16(g)) * bf16(u)) from the fp32 [rows][2 inter] gate | up projection.
+void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h);
+
+// logits = cap * tanh(logits * mult / cap), in place.
+void softcap(sycl::queue &q, float *logits, int n, float mult, float cap);
+
+}  // namespace xenithium::arch::muse::gpu

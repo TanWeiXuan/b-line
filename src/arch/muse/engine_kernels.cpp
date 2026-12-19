@@ -1,0 +1,254 @@
+// Xenithium · muse arch: the B70 (SYCL) small kernels of the engine path.
+// Changed in 2026 by nxtlvltech: new file for the GPU path (not upstream; see NOTICE, CHANGES.md).
+#include "engine_kernels.hpp"
+
+#include <cmath>
+#include <cstdint>
+
+namespace xenithium::arch::muse::gpu {
+namespace {
+
+inline float bf16_round(float f) {
+  uint32_t u = __builtin_bit_cast(uint32_t, f);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  u &= 0xffff0000u;
+  return __builtin_bit_cast(float, u);
+}
+inline float b2f(bf16 v) { return static_cast<float>(v); }
+inline bf16 f2b(float v) { return bf16(v); }
+inline float sigmoidf(float x) { return 1.f / (1.f + sycl::exp(-x)); }
+
+inline float butterfly16(sycl::sub_group sg, float v) {
+  v += sycl::permute_group_by_xor(sg, v, 8);
+  v += sycl::permute_group_by_xor(sg, v, 4);
+  v += sycl::permute_group_by_xor(sg, v, 2);
+  v += sycl::permute_group_by_xor(sg, v, 1);
+  return v;
+}
+
+// One W4 ct_zp g32 code: block (g, t) byte (kp*16 + lane) holds codes k = 128 g + 2 kp and + 1 of row t*16 + lane.
+// Returns w = bf16_round((q - z) * s) for (row r, k index kk).
+inline float w4_value(const W4E &m, int r, int kk) {
+  const int g = kk >> 7, kg = kk & 127, t = r >> 4, lane = r & 15;
+  const uint8_t byte = m.w[(static_cast<size_t>(g) * (m.n >> 4) + t) * 1024 + (kg >> 1) * 16 + lane];
+  const int q = (kg & 1) ? (byte >> 4) : (byte & 15);
+  const int zgrp = kk >> 5, zbyte = m.zeros[static_cast<size_t>(zgrp >> 1) * m.n + r];
+  const int z = (zgrp & 1) ? (zbyte >> 4) : (zbyte & 15);
+  const float s = static_cast<float>(m.scales[static_cast<size_t>(zgrp) * m.n + r]);
+  return bf16_round((static_cast<float>(q) - static_cast<float>(z)) * s);
+}
+
+}  // namespace
+
+// ---- embedding: W4 dequant + weight-less RMSNorm ----------------------------------------------------------------
+namespace {
+class EmbedNormK;
+}
+void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, float eps, bf16 *res) {
+  const int D = embed.k;
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(256), cgh);
+    cgh.parallel_for<EmbedNormK>(sycl::nd_range<1>(static_cast<size_t>(rows) * 256, 256), [=](sycl::nd_item<1> it) {
+      const int tid = static_cast<int>(it.get_local_id(0));
+      const int row = static_cast<int>(it.get_group(0));
+      const int tok = ids[row];
+      const int per = (D + 255) / 256;
+      float ss = 0.0f;
+      float vals[32];
+      int n = 0;
+      for (int i = 0; i < per && n < 32; ++i, ++n) {
+        const int j = tid + i * 256;
+        const float v = j < D ? w4_value(embed, tok, j) : 0.0f;
+        vals[n] = v;
+        ss += v * v;
+      }
+      red[tid] = ss;
+      sycl::group_barrier(it.get_group());
+      for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        sycl::group_barrier(it.get_group());
+      }
+      const float inv = 1.0f / sycl::sqrt(red[0] / static_cast<float>(D) + eps);
+      for (int i = 0; i < n; ++i) {
+        const int j = tid + i * 256;
+        if (j < D) res[static_cast<size_t>(row) * D + j] = f2b(vals[i] * inv);
+      }
+    });
+  });
+}
+
+// ---- RMSNorm rows / post-norm add -------------------------------------------------------------------------------
+namespace {
+class RmsRowsK;
+class PostNormAddK;
+}
+void rmsnorm_rows(sycl::queue &q, const bf16 *x, const bf16 *gain, int n, float eps, int rows, bf16 *out, bool centered) {
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(256), cgh);
+    cgh.parallel_for<RmsRowsK>(sycl::nd_range<1>(static_cast<size_t>(rows) * 256, 256), [=](sycl::nd_item<1> it) {
+      const int tid = static_cast<int>(it.get_local_id(0));
+      const int row = static_cast<int>(it.get_group(0));
+      const bf16 *xr = x + static_cast<size_t>(row) * n;
+      bf16 *yr = out + static_cast<size_t>(row) * n;
+      const int per = (n + 255) / 256;
+      float ss = 0.0f;
+      float vals[32];
+      int cnt = 0;
+      for (int i = 0; i < per && cnt < 32; ++i, ++cnt) {
+        const int j = tid + i * 256;
+        const float v = j < n ? b2f(xr[j]) : 0.0f;
+        vals[cnt] = v;
+        ss += v * v;
+      }
+      red[tid] = ss;
+      sycl::group_barrier(it.get_group());
+      for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        sycl::group_barrier(it.get_group());
+      }
+      const float inv = 1.0f / sycl::sqrt(red[0] / static_cast<float>(n) + eps);
+      for (int i = 0; i < cnt; ++i) {
+        const int j = tid + i * 256;
+        if (j >= n) break;
+        const float g = centered ? (1.0f + b2f(gain[j])) : b2f(gain[j]);
+        yr[j] = f2b((vals[i] * inv) * g);
+      }
+    });
+  });
+}
+
+void post_norm_add(sycl::queue &q, const float *o, bf16 *res, const bf16 *gain, int n, float eps, int rows) {
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(256), cgh);
+    cgh.parallel_for<PostNormAddK>(sycl::nd_range<1>(static_cast<size_t>(rows) * 256, 256), [=](sycl::nd_item<1> it) {
+      const int tid = static_cast<int>(it.get_local_id(0));
+      const int row = static_cast<int>(it.get_group(0));
+      const float *orow = o + static_cast<size_t>(row) * n;
+      bf16 *rr = res + static_cast<size_t>(row) * n;
+      const int per = (n + 255) / 256;
+      float ss = 0.0f;
+      float vals[32];
+      int cnt = 0;
+      for (int i = 0; i < per && cnt < 32; ++i, ++cnt) {
+        const int j = tid + i * 256;
+        const float v = j < n ? bf16_round(orow[j]) : 0.0f;
+        vals[cnt] = v;
+        ss += v * v;
+      }
+      red[tid] = ss;
+      sycl::group_barrier(it.get_group());
+      for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        sycl::group_barrier(it.get_group());
+      }
+      const float inv = 1.0f / sycl::sqrt(red[0] / static_cast<float>(n) + eps);
+      for (int i = 0; i < cnt; ++i) {
+        const int j = tid + i * 256;
+        if (j >= n) break;
+        const float g = 1.0f + b2f(gain[j]);
+        rr[j] = f2b(b2f(rr[j]) + bf16_round((vals[i] * inv) * g));
+      }
+    });
+  });
+}
+
+// ---- Q/K per-head norm, RoPE (local only) and bf16 KV write -------------------------------------------------------
+namespace {
+class QkPrepK;
+}
+void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, bf16 *kcache, bf16 *vcache, int rows, int64_t pos0,
+             const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages) {
+  const int half = head_dim / 2;
+  const int groups = heads + kv_heads;
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(64), cgh);
+    cgh.parallel_for<QkPrepK>(sycl::nd_range<1>(static_cast<size_t>(rows) * groups * half, half), [=](sycl::nd_item<1> it) {
+      const int tid = static_cast<int>(it.get_local_id(0));
+      const int64_t gid = static_cast<int64_t>(it.get_group(0));
+      const int hi = static_cast<int>(gid % groups);
+      const int row = static_cast<int>(gid / groups);
+      const int64_t pos = pos0 + row;
+      const int64_t page = ring_pages > 0 ? ((pos >> 6) % ring_pages) : (pos >> 6);
+      const int off = static_cast<int>(pos & 63);
+      const size_t slot_base = ((static_cast<size_t>(page) * kv_heads + (hi < heads ? 0 : (hi - heads))) * 64 + static_cast<size_t>(off)) * head_dim;
+      const float *src = hi < heads ? q_in + (static_cast<int64_t>(row) * heads + hi) * head_dim : k_in + (static_cast<int64_t>(row) * kv_heads + (hi - heads)) * head_dim;
+      const float a = bf16_round(src[tid]), b = bf16_round(src[tid + half]);
+      red[tid] = a * a + b * b;
+      sycl::group_barrier(it.get_group());
+      for (int stride = half / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        sycl::group_barrier(it.get_group());
+      }
+      const float inv = 1.0f / sycl::sqrt(red[0] / static_cast<float>(head_dim) + eps);
+      if (hi < heads) {
+        bf16 *dst = q_out + (static_cast<int64_t>(row) * heads + hi) * head_dim;
+        const float aa = a * (inv * qk_scale), bb = b * (inv * qk_scale);
+        if (rope) {
+          const float f = static_cast<float>(pos) * inv_freq[tid];
+          const float c = sycl::cos(f), s = sycl::sin(f);
+          dst[tid] = f2b(aa * c - bb * s);
+          dst[tid + half] = f2b(bb * c + aa * s);
+        } else {
+          dst[tid] = f2b(aa);
+          dst[tid + half] = f2b(bb);
+        }
+      } else {
+        const int kh = hi - heads;
+        bf16 *kdst = kcache + slot_base;
+        const float aa = a * inv, bb = b * inv;
+        if (rope) {
+          const float f = static_cast<float>(pos) * inv_freq[tid];
+          const float c = sycl::cos(f), s = sycl::sin(f);
+          kdst[tid] = f2b(aa * c - bb * s);
+          kdst[tid + half] = f2b(bb * c + aa * s);
+        } else {
+          kdst[tid] = f2b(aa);
+          kdst[tid + half] = f2b(bb);
+        }
+        const float *vsrc = v_in + (static_cast<int64_t>(row) * kv_heads + kh) * head_dim;
+        bf16 *vdst = vcache + slot_base;
+        vdst[tid] = f2b(bf16_round(vsrc[tid]));
+        vdst[tid + half] = f2b(bf16_round(vsrc[tid + half]));
+      }
+    });
+  });
+}
+
+// ---- gated output (the gqa merge's rounding points) -----------------------------------------------------------------
+namespace {
+class GateApplyK;
+}
+void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n) {
+  q.parallel_for<GateApplyK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
+    const int64_t i = static_cast<int64_t>(id[0]);
+    const float a = b2f(attn[i]);
+    const float g = bf16_round(gate[i]);
+    const float sg = bf16_round(sigmoidf(g));
+    attn[i] = f2b(bf16_round(a * sg));
+  });
+}
+
+// ---- SwiGLU + softcap ---------------------------------------------------------------------------------------------
+namespace {
+class SwiGluK;
+class SoftcapK;
+}
+void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h) {
+  const int64_t total = static_cast<int64_t>(inter) * rows;
+  q.parallel_for<SwiGluK>(sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> id) {
+    const int64_t i = static_cast<int64_t>(id[0]);
+    const int64_t r = i / inter, j = i - r * inter;
+    const float g = bf16_round(gu[r * 2 * inter + j]);
+    const float u = bf16_round(gu[r * 2 * inter + inter + j]);
+    h[i] = f2b(bf16_round(g * sigmoidf(g)) * u);
+  });
+}
+
+void softcap(sycl::queue &q, float *logits, int n, float mult, float cap) {
+  q.parallel_for<SoftcapK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
+    const int64_t i = static_cast<int64_t>(id[0]);
+    logits[i] = sycl::tanh((logits[i] * mult) / cap) * cap;
+  });
+}
+
+}  // namespace xenithium::arch::muse::gpu

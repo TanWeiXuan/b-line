@@ -1,10 +1,47 @@
 #include "../src/arch/nemochonk/attention.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <random>
 
 using namespace xenithium::nemochonk;
+
+static void check_index(sycl::queue &q) {
+  constexpr int ctx = 262144, top = 2048, width = top + 1;
+  StageScratch scratch(q, 36); // exactly four outputs plus eight tiles per row
+  Layer l(q, 0, ctx, &scratch);
+  std::vector<uint32_t> ranks(4 * ctx);
+  std::mt19937 rng(43);
+  for (int i = 0; i < ctx; ++i) {
+    ranks[i] = rng();
+    ranks[ctx + i] = 7; // all equal
+    ranks[2 * ctx + i] = i % 5; // >32767 ties at the threshold
+    ranks[3 * ctx + i] = i;
+  }
+  auto *keys = l.alloc<uint32_t>(ranks.size());
+  q.copy(ranks.data(), keys, ranks.size());
+  auto *out = l.alloc<int32_t>(scratch.rows * width);
+  for (int pos : {65535, 65536, 98302, 131070, 133118, ctx - 4}) {
+    for (int rows = 1; rows <= 4; ++rows) {
+      select_sparse(l, keys, out, pos, rows, true);
+      std::vector<int32_t> ids(rows * width);
+      q.copy(out, ids.data(), ids.size()).wait_and_throw();
+      for (int r = 0; r < rows; ++r) {
+        std::vector<int> order(pos + r + 1);
+        std::iota(order.begin(), order.end(), 0);
+        const auto *rank = ranks.data() + r * ctx;
+        std::partial_sort(order.begin(), order.begin() + top, order.end(),
+                          [&](int a, int b) { return rank[a] == rank[b] ? a < b : rank[a] > rank[b]; });
+        std::sort(order.begin(), order.begin() + top);
+        if (ids[r * width + top] != top ||
+            !std::equal(order.begin(), order.begin() + top, ids.begin() + r * width))
+          throw std::runtime_error("incorrect causal top-k selection");
+      }
+    }
+  }
+}
 
 // Compare every FP32 head output, including the last partial segment and
 // noncontiguous causal selections that differ between the verifier rows.
@@ -190,6 +227,7 @@ int main() try {
     }
   }
   check_attention(q);
+  check_index(q);
   check_stream(q, 16384);
   check_stream(q, 32768);
   return 0;

@@ -195,6 +195,52 @@ void attend_heads(sycl::queue &q, const float *query, Cache cache, const int32_t
 
 } // namespace
 
+void select_sparse(Layer &l, const uint32_t *ranks, int32_t *selected, int pos, int rows, bool tiled) {
+  namespace tk = xenithium::kernels::topk;
+  constexpr int tile = 32768;
+  const int stride = l.ctx;
+  const int tiles = (pos + rows + tile - 1) / tile;
+  if (!tiled || rows > 4 || pos < 2 * tile || rows * (tiles + 1) > std::min(l.capacity, kSegment)) {
+    l.record(select_tokens(l.q, ranks, selected, pos, rows, stride), "index_select");
+    return;
+  }
+  // A position outside its tile's best kTop cannot win globally. Within
+  // equal ranks the earlier position wins, both locally and at merge.
+  auto *ids = selected + rows * (kTop + 1);
+  auto partial = l.q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<uint32_t> hist(512, h);
+    sycl::local_accessor<int32_t> scratch(8, h);
+    h.parallel_for(sycl::nd_range<1>(rows * tiles * tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
+      const int g = it.get_group_linear_id(), r = g / tiles, start = (g % tiles) * tile;
+      const int count = sycl::min(tile, pos + r + 1 - start);
+      if (count <= 0)
+        return;
+      auto *dst = ids + g * (kTop + 1);
+      tk::topk_wg<true>(
+          it, {&hist[0], &scratch[0]}, count, [](int) { return true; },
+          [=](int i) { return ranks[r * stride + start + i]; }, [=](int i) { return start + i; }, kTop, dst, dst + kTop);
+    });
+  });
+  l.record(partial, "index_tiles");
+  auto merge = l.q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<uint32_t> hist(512, h);
+    sycl::local_accessor<int32_t> scratch(8, h);
+    h.parallel_for(sycl::nd_range<1>(rows * tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
+      const int r = it.get_group_linear_id(), count = pos + r + 1;
+      // Full tiles yield kTop candidates. The last tile may be shorter
+      // than kTop, or empty for earlier rows in the same causal batch.
+      const int candidates = count / tile * kTop + sycl::min(count % tile, kTop);
+      const auto *src = ids + r * tiles * (kTop + 1);
+      auto id = [=](int i) { return src[i + i / kTop]; };
+      auto *dst = selected + r * (kTop + 1);
+      tk::topk_wg<true>(
+          it, {&hist[0], &scratch[0]}, candidates, [](int) { return true; },
+          [=](int i) { return ranks[r * stride + id(i)]; }, id, kTop, dst, dst + kTop);
+    });
+  });
+  l.record(merge, "index_select");
+}
+
 void PackedKV::attend(sycl::queue &q, const float *query, const int32_t *selected, int pos, int rows,
                       float *partials, float *result, KernelTimes *events, HeadMode mode) const {
   // Indexed rows always have 16 segments. Keep more groups in flight
@@ -517,7 +563,7 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
       auto scores = index_scores(l.q, index_query_ + r * kIndexHeads * kIndexDim, index_keys_,
                                  head_weights_ + r * kIndexHeads, ranks_, start, n, l.ctx);
       l.record(scores, "index_scores");
-      l.record(select_tokens(l.q, ranks_, selected_, start, n, l.ctx), "index_select");
+      select_sparse(l, ranks_, selected_, start, n, tiled_);
     }
     auto *queries = query_ + r * kHeads * kDim;
     auto *result = result_ + r * kHeads * kDim;

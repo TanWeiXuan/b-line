@@ -5,6 +5,10 @@
 
 namespace xenithium::nemochonk {
 
+// One ascending list of 2048 positions and a count per sparse query. A
+// second pass may use the unused rows of the layer's selection buffer.
+void select_sparse(Layer &l, const uint32_t *ranks, int32_t *selected, int pos, int rows, bool tiled);
+
 // Device views owned by Layer. Exactly one representation is allocated.
 struct HalfKV {
   sycl::half *keys{}, *values{};
@@ -77,6 +81,7 @@ private:
   HalfKV half_;
   PackedKV packed_;
   StreamKV stream_;
+  bool tiled_ = prefill_option("XEN_NEMO_INDEX_TILES");
   uint64_t written_ = 0, restored_ = 0;
   PackedKV::HeadMode head_mode_ = PackedKV::HeadMode::single;
   sycl::half *index_keys_;

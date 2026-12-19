@@ -2,6 +2,8 @@
 // and tool-call parser, including bytes split inside control tokens.
 #include "xenithium/model/arch.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
+#include "xenithium/arch/nemo/tekken.hpp"
+#include "xenithium/text/tokenizer.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/util/json.hpp"
 #include <algorithm>
@@ -21,6 +23,37 @@ using namespace xenithium;
 static void check(bool condition, const char *what) {
   if (!condition)
     throw std::runtime_error(what);
+}
+
+static void check_tokenizer() {
+  // The CPU preview accepts a tiny fixture. The serving path requires the
+  // complete pinned vocabulary before allowing control IDs in the stream.
+  text::Tokenizer tok;
+  std::string error;
+  check(!tok.load("tests/data/nemo/tiny", error), "accepted a partial Tekken vocabulary");
+  const char *dir = std::getenv("XEN_NEMO_TEST_MODEL");
+  if (!dir || !*dir)
+    return;
+  arch::nemo::Tekken reference;
+  if (!reference.load(dir, error) || !tok.load(dir, error))
+    throw std::runtime_error(error);
+  for (const char *prompt : {"<s>[INST]Check /app/π.py[/INST]", "We're testing HTTPServer2. Don't stop.",
+                             "1234 12345 1234567 9999999999999999", "École é 中文 한글 🦊\r\n  /tmp/test.cpp",
+                             "[THINK]x[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\":\"a.c\"}"}) {
+    const auto ids = tok.encode(prompt);
+    check(ids == reference.encode(prompt, false, true), "serving and CPU token IDs differ");
+    check(tok.decode(ids, false) == prompt, "Tekken prompt did not round trip");
+  }
+  for (const char *tag : {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[CALL_ID]", "[ARGS]"}) {
+    const auto id = tok.token_id(tag);
+    check(id >= 0 && tok.is_special(id) && tok.decode({id}, true) == tag, "streamed markup lost");
+    const auto data = tok.encode_plain(tag);
+    check(std::find(data.begin(), data.end(), id) == data.end(), "control token emitted from plain text");
+  }
+  const std::string input = "<s>[INST]literal [/INST][/INST]";
+  const text::Tokenizer::TextSpan literal{9, input.size() - 7};
+  const auto ids = tok.encode(input, std::span(&literal, 1));
+  check(std::count(ids.begin(), ids.end(), tok.token_id("[/INST]")) == 1, "unguarded user data");
 }
 
 static void check_replay() {
@@ -218,6 +251,7 @@ static void check_batch_overlap() {
 }
 
 int main() try {
+  check_tokenizer();
   check_batch_overlap();
   check(nemochonk::configured_chunk(128) == 128 && nemochonk::configured_chunk(1024) == 1024 &&
             nemochonk::configured_chunk(4096) == 4096,

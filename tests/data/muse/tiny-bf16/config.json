@@ -1,0 +1,42 @@
+{
+ "architectures": [
+  "MuseGlimmerForConditionalGeneration"
+ ],
+ "model_type": "muse_glimmer",
+ "text_config": {
+  "model_type": "muse_glimmer_text",
+  "hidden_size": 256,
+  "num_hidden_layers": 4,
+  "num_attention_heads": 8,
+  "num_key_value_heads": 2,
+  "head_dim": 32,
+  "intermediate_size": 512,
+  "vocab_size": 320,
+  "sliding_window": 8,
+  "layer_types": [
+   "sliding_attention",
+   "sliding_attention",
+   "full_attention",
+   "sliding_attention"
+  ],
+  "layer_rope_theta": [
+   10000.0,
+   10000.0,
+   0,
+   10000.0
+  ],
+  "rope_parameters": {
+   "rope_theta": 10000.0,
+   "rope_type": "default"
+  },
+  "rms_norm_eps": 1e-05,
+  "post_norm_eps": 1e-08,
+  "qk_scale_factor": 3.87,
+  "final_logit_softcapping": 20.0,
+  "output_multiplier": 0.19611613513818404,
+  "tie_word_embeddings": false,
+  "bos_token_id": 319,
+  "eos_token_id": 318,
+  "pad_token_id": 317
+ }
+}

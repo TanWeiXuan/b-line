@@ -14,6 +14,15 @@ Xenithium's own code, documentation, tests and benchmark text, grants nothing ov
 repository modifies or re-licenses one. Read the licence shown on each download page and keep the licence file that
 comes with the weights.
 
+Muse-Glimmer-1.5-30B — the `muse` arch module (include/xenithium/arch/muse, src/arch/muse, tools/muse-forward,
+tests/muse_ref.py, tests/test_muse_host.cpp, docs/muse-glimmer.md) is B-Line's own port code, added for an
+unofficial CPU preview. The model, its config, tokenizer and chat template are © Meta Superintelligence Labs,
+released under the Apache License, Version 2.0 (https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B); the
+weights are not distributed with this repository. The tests/data/muse/config-real.json is that model's
+config.json. The implementation was written against, and its parity checked with, Hugging Face transformers'
+modeling_muse_glimmer.py (Apache-2.0) and llama.cpp's src/models/muse-glimmer.cpp and
+conversion/muse_glimmer.py (MIT); no code from either is included in B-Line's forward, reader or tokenizer.
+
 DDTree — the draft tree the block drafters' trees run (XEN_DRAFTER_TREE and friends).
 The tree walk is Xenithium's own implementation; the name and the idea are the authors': Liran Ringel and Yaniv
 Romano, "Accelerating Speculative Decoding with Block Diffusion Draft Trees" (arXiv:2604.12989), reference

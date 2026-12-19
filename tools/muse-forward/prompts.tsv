@@ -1,0 +1,13 @@
+# Muse-Glimmer-1.5-30B M1 parity prompts: name<TAB>prompt text; \n and \\ are escapes (the prompts are one line each).
+# Encoded by the reference (HF) tokenizer with add_special_tokens=True (BOS 200000), then fed verbatim to both
+# implementations (the generated batch.tsv).
+capital	The capital of France is
+fib	Write a Python function that returns the n-th Fibonacci number.\n\n```python\ndef fib(n):
+math	What is 17 * 23? Show your work.
+gold	The chemical symbol for gold is
+moon	A short poem about the moon:
+spanish	Translate 'The weather is nice today' into Spanish:
+quicksort	Explain quicksort in two sentences.
+code	Fix the bug in this function:\n\n```python\ndef average(xs):\n    return sum(xs) / len(xs) - 1\n```
+long	The lighthouse keeper climbed the spiral stairs every evening at dusk, carrying a brass lantern and a small notebook in which he recorded the wind, the tide, and the number of ships that passed the point. For nineteen years the light had turned without fail, and in all that time he had spoken to no more than a dozen sailors. When the storm of October came, the sea rose above the lower gallery and the glass shook in its iron frames. He wrote one line in his notebook, closed it, and went down to the engine room. The keeper checked the great clockwork, turned the crank three times, and listened. The question is: what did the keeper write in his notebook before he went down to the engine room?
+swe	Implement a function that merges two sorted lists in Python, with a brief explanation.

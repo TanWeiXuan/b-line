@@ -140,6 +140,82 @@ constexpr std::string_view kSplitPatternLM =
 
 bool is_nl(char32_t c) { return c == U'\r' || c == U'\n'; }
 
+// The GPT-4o / o200k word pattern, which the Muse-Glimmer-1.5 tokenizer ("inkling2" in GGUF) uses: the same
+// cased-word alternatives as Flint's, then \p{N}{1,3}, then ' ?[^\s\p{L}\p{N}]+[\r\n/]*', then the whitespace run.
+// (tokenizer.json stores the CR / LF as the regex escapes \r \n, unlike Flint's file.)
+constexpr std::string_view kTekkenWords =
+    R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+
+// End of kTekkenWords' match at c[i] in c[0, n) (alternatives in order, each with the backtracking its
+// quantifiers imply; every code point starts some alternative, so the pieces tile the text).
+size_t match_tekken(const char32_t *c, size_t n, size_t i) {
+  auto A = [&](size_t k) { return k < n && uni::is_case_lead(c[k]); };  // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+  auto B = [&](size_t k) { return k < n && uni::is_case_tail(c[k]); };  // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+  auto contraction = [&](size_t e) -> size_t {
+    if (e + 1 < n && c[e] == U'\'') {
+      const char32_t y = c[e + 1];
+      if (uni::folds_to(y, 's') || uni::folds_to(y, 't') || uni::folds_to(y, 'm') || uni::folds_to(y, 'd')) return e + 2;
+      if (e + 2 < n) {
+        const char32_t z = c[e + 2];
+        if ((uni::folds_to(y, 'r') || uni::folds_to(y, 'v')) && uni::folds_to(z, 'e')) return e + 3;
+        if (uni::folds_to(y, 'l') && uni::folds_to(z, 'l')) return e + 3;
+      }
+    }
+    return e;
+  };
+  auto word1 = [&](size_t p) -> size_t {  // A* B+
+    size_t a = p;
+    while (A(a)) ++a;
+    for (size_t t = a + 1; t-- > p;)
+      if (B(t)) {
+        size_t e = t;
+        while (B(e)) ++e;
+        return contraction(e);
+      }
+    return 0;
+  };
+  auto word2 = [&](size_t p) -> size_t {  // A+ B*
+    if (!A(p)) return 0;
+    size_t e = p;
+    while (A(e)) ++e;
+    while (B(e)) ++e;
+    return contraction(e);
+  };
+  const char32_t x = c[i];
+  const bool lead = !is_nl(x) && !uni::is_letter(x) && !uni::is_number(x);  // [^\r\n\p{L}\p{N}]
+  if (lead && i + 1 < n)
+    if (size_t e = word1(i + 1)) return e;
+  if (size_t e = word1(i)) return e;
+  if (lead && i + 1 < n)
+    if (size_t e = word2(i + 1)) return e;
+  if (size_t e = word2(i)) return e;
+  // \p{N}{1,3}
+  if (uni::is_number(x)) {
+    size_t e = i + 1;
+    while (e < n && e - i < 3 && uni::is_number(c[e])) ++e;
+    return e;
+  }
+  // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+  {
+    auto other = [&](char32_t ch) { return !uni::is_space(ch) && !uni::is_letter(ch) && !uni::is_number(ch); };
+    size_t j = n + 1;
+    if (x == U' ' && i + 1 < n && other(c[i + 1])) j = i + 1;
+    else if (other(x)) j = i;
+    if (j <= n) {
+      while (j < n && other(c[j])) ++j;
+      while (j < n && (is_nl(c[j]) || c[j] == U'/')) ++j;
+      return j;
+    }
+  }
+  // \s*[\r\n]+ | \s+(?!\S) | \s+
+  size_t k = i;
+  while (k < n && uni::is_space(c[k])) ++k;
+  for (size_t q = k; q > i; --q)
+    if (is_nl(c[q - 1])) return q;
+  if (k == n || k - 1 == i) return k;
+  return k - 1;
+}
+
 // End of the pattern's match at c[i] (alternatives in order, each with the backtracking its
 // quantifiers imply). Every code point starts some alternative, so pieces tile the text.
 // marks: the kSplitPatternLM variant.
@@ -464,8 +540,9 @@ struct Tokenizer::Impl {
   bool nfc = true;
   bool split_marks = false;  // the pre-tokenizer is kSplitPatternLM
   bool ignore_merges = false;  // BPE ignore_merges: a piece that is itself a vocabulary entry is that one token
-  bool tekken = false;  // Tekken v15 byte ranks and case-sensitive split, without NFC
+  bool tekken_v15 = false;  // Tekken v15 byte ranks and case-sensitive split, without NFC
   bool flint = false;  // the pre-tokenizer is the Flint sequence (flint_pieces)
+  bool tekken = false;  // the pre-tokenizer is the GPT-4o / o200k word pattern (Muse-Glimmer-1.5, "inkling2")
   bool dsv41 = false;  // ... or DeepSeek-V4.1's (same, with match_dsv41 as its third Split)
   // SentencePiece-style (Metaspace pre-tokenizer, BPE over characters with byte fallback): every ' ' becomes U+2581,
   // the text's first piece gets a leading U+2581 (prepend scheme first / always), a character missing from the vocab
@@ -518,7 +595,7 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
         return false;
       }
       path = raw;
-      tekken = true;
+      tekken_v15 = true;
     }
   }
   json::Value root;
@@ -531,7 +608,7 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
     err = path + ": " + m;
     return false;
   };
-  if (tekken) return load_tekken(root, path, err);
+  if (tekken_v15) return load_tekken(root, path, err);
   const json::Value *trunc = root.get("truncation");
   if (trunc && !trunc->is_null()) return fail("truncation is not supported");
   // normalizer: NFC or none
@@ -560,7 +637,10 @@ bool Tokenizer::Impl::load(const std::string &dir, std::string &err) {
   const json::Value &split = seq->arr[0], &bl = seq->arr.back();
   const json::Value *pat = is_type(&split, "Split") ? split.get_object("pattern") : nullptr;
   const std::string *rx = pat ? pat->get_string("Regex") : nullptr;
-  if (!flint && (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM))) return fail("pre_tokenizer: split pattern not implemented");
+  if (!flint) {
+    if (rx && *rx == kTekkenWords) tekken = true;
+    else if (!rx || (*rx != kSplitPattern && *rx != kSplitPatternLM)) return fail("pre_tokenizer: split pattern not implemented");
+  }
   // A Qwen2Tokenizer's pre-tokenizer always splits by kSplitPattern, whatever tokenizer.json says (golden
   // tests/data/tokenizer_golden_lm.json). So the mark-aware split applies only to a kSplitPatternLM
   // tokenizer.json whose tokenizer_config.json names another class.
@@ -890,7 +970,7 @@ void Tokenizer::Impl::merge(std::vector<int32_t> &ids) const {
   auto push = [&](int32_t p) {
     int32_t q = sym[p].next;
     if (q < 0) return;
-    if (tekken) {
+    if (tekken_v15) {
       // Tekken ranks byte strings, not a fixed list of left/right pairs.
       // Any split of a known byte string can be merged at the same rank.
       const int32_t a = sym[p].id, b = sym[q].id;
@@ -1013,12 +1093,27 @@ void Tokenizer::Impl::segment(std::string_view text, std::vector<int32_t> &out, 
     cps.swap(n);
   }
   std::string piece;
-  if (flint || tekken) {
+  if (flint || tekken_v15) {
     std::vector<size_t> ends;
-    if (tekken) tekken_pieces(cps.data(), cps.size(), ends);
+    if (tekken_v15) tekken_pieces(cps.data(), cps.size(), ends);
     else flint_pieces(cps.data(), cps.size(), ends, dsv41 ? match_dsv41 : match_flint);
     size_t i = 0;
     for (size_t j : ends) {
+      if (ascii) {
+        bpe(text.substr(i, j - i), out);
+      } else {
+        piece.clear();
+        for (size_t k = i; k < j; ++k) uni::append_utf8(cps[k], piece);
+        bpe(piece, out);
+      }
+      i = j;
+    }
+    return;
+  }
+  if (tekken) {
+    size_t i = 0;
+    while (i < cps.size()) {
+      const size_t j = match_tekken(cps.data(), cps.size(), i);
       if (ascii) {
         bpe(text.substr(i, j - i), out);
       } else {
@@ -1168,7 +1263,7 @@ int32_t Tokenizer::token_id(std::string_view token) const {
   const Impl &m = *impl_;
   for (const Impl::Added &a : m.added)
     if (a.text == token) return a.id;
-  if (m.sp || m.tekken) {
+  if (m.sp || m.tekken_v15) {
     auto it = m.by_bytes.find(std::string(token));
     return it == m.by_bytes.end() ? -1 : it->second;
   }

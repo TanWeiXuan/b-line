@@ -18,6 +18,28 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Muse-Glimmer-1.5-30B: CPU preview (unreleased, M1)
+
+An unofficial text-only CPU/host port of Meta's Muse-Glimmer-1.5-30B (`muse` arch): loader, tokenizer mode and
+F32 forward, with greedy decode and a standalone binary; **no Intel Arc kernels, no server path, no vision, no
+DFlash-2 drafter** yet. See `docs/muse-glimmer.md`.
+
+- `src/arch/muse`, `include/xenithium/arch/muse`: config (the 52-layer `[L,L,L,G]` pattern), checkpoint reader for
+  Meta's INT4 `fractional_q4` (group 256, fp16 scale/offset) and BF16 safetensors, and the host forward (gated
+  GQA, 2048 sliding-window local layers with RoPE + NoPE global layers, centered RMSNorm, SwiGLU, tanh-softcapped
+  lm_head). AVX2/FMA matvec kernels with runtime dispatch and a scalar fallback.
+- `src/text/tokenizer.cpp`: new GPT-4o/o200k pre-tokenizer mode for Muse-Glimmer's `tokenizer.json` (digit runs of
+  1-3, ` ?[^\s\p{L}\p{N}]+[\r\n/]*` punctuation runs, `ignore_merges`); golden `tests/data/tokenizer_golden_muse.json`
+  (859 cases, 64,793 tokens, 0 mismatches against the HF tokenizer) in `tests/test_tokenizer.cpp`.
+- `tools/muse-forward`: `xenithium-muse-forward` (standalone build script; also a CMake target on a full build),
+  `ref_dump_hf.py` (reference dumps from Hugging Face transformers) and `llama_dump.cpp` (llama.cpp Q4_K
+  reference dumper), `prompts.tsv`; `tests/muse_ref.py` (NumPy reference, tiny fixture, dump comparison);
+  `tests/test_muse_host.cpp` + `tests/data/muse` (tiny INT4/BF16 fixtures, golden).
+- Parity: BF16 checkpoint vs HF transformers F32 — 480/480 greedy tokens on 10 prompts, all-row mean |Δlogit|
+  7.6e-6; INT4 checkpoint vs llama.cpp Q4_K GGUF — 6/10 prompts 48/48, the rest top-2 near-ties (gaps
+  0.043–0.090), teacher-forced mean |Δ| 0.097. Details in `docs/muse-glimmer.md`.
+- Not verified on cards (none used); the sizing and quant plan for the Arc fast path are in the doc.
+
 ## 1.1.0 (unreleased)
 
 DeepSeek-V4.1-Flash-1214 is built in: our compact quant on 4 Arc Pro B70 cards (every expert in VRAM, DeepSeek's Engram tables in RAM), installed with

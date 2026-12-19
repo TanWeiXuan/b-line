@@ -105,6 +105,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   // Count the prefill-only cache separately from always-resident decode experts.
   p.scratch_gib += cpu * ::xenithium::nemochonk::PrefillStage::cache_bytes(rows, keep) / gib;
   const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
+  // Per-card maximum: one alternate residual on the producer, and also
+  // one on the consumer with XEN_NEMO_OVERLAP_BATCHES. Never two on one card.
   if (window >= 1024 && rows < window)
     p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
   if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))

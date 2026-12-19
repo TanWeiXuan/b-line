@@ -379,3 +379,19 @@ These switches default to off. They target wide prefill, with the same g128 INT4
 | `XEN_NEMO_ROUTER_TILE` | With `XEN_NEMO_ROUTER_ROWS=wide`, reuse FP32 inputs across four expert scores and eight prompt rows. |
 
 For the register path, the once-per-token BF16 conversion and adjacent 8×16 work items draw on [Xenithium PR #94](https://github.com/Niluthon/Xenithium/pull/94). Here the original K partitions, signed INT4 scale layout and FP32 activation order remain intact. The cast reuses hidden scratch on the same in-order queue before the up projection releases it for activation. Neither new GPU kernel allocates extra device buffers.
+
+### Overlap CPU experts with GPU work from another batch
+
+On a two-card model with two pure host expert layers per stage, add these settings to the layer-owned hybrid configuration. Use eager execution (`--graphs 0`) and a 4,096-token prefill chunk.
+
+```sh
+export XEN_NEMO_TP_BACKBONE=1 XEN_NEMO_SPLIT_PREFILL=1 XEN_NEMO_TP_EXPERTS=0
+export XEN_NEMO_HOST_WORKER=1 XEN_NEMO_BATCH=512 XEN_NEMO_CHUNK=4096
+export XEN_NEMO_OVERLAP_BATCHES=1
+```
+
+The option defaults to off. During each CPU expert job the stage submits part of the previous batch's remaining GPU layers. The first batch fills the pipeline and the last drains it. With host layers 3, 7, 20 and 22, the two intervals run layers 8–13 and 14–19 on GPU 0, and 23–30 and 31–39 on GPU 1. Each layer still sees prompt positions in order. The consumer primes NextN once per completed batch. Decode, verification and single-batch prompts keep their original paths.
+
+The producer reuses its two existing residual buffers. The consumer needs one extra buffer of `rows × 3 × 3072 × 4` bytes (18 MiB at 512 rows). Check free memory on **each** device with the intended context and snapshot limit. Keep the physical batch smaller than the prefill chunk. Disable serial mode, staging, hot experts and kernel event profiling. Each card must have at least two GPU-only layers after its second host layer.
+
+For a matched comparison, set only `XEN_NEMO_OVERLAP_BATCHES=0` in a second process. Keep the same prompt IDs, depth and physical batch size. Compare mode-5 logit bytes and mode-1 continuations before comparing throughput. With overlap enabled, each prefill trace step includes the current batch through the second host layer, the preceding batch's GPU suffix if present, and the drain on the final step.

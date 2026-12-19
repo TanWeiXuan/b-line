@@ -5,6 +5,7 @@
 #include "xenithium/text/chat.hpp"
 #include "xenithium/util/json.hpp"
 #include <algorithm>
+#include "../src/arch/nemochonk/batch_overlap.hpp"
 #include "../src/arch/nemochonk/host.hpp"
 #include "../src/arch/nemochonk/host_worker.hpp"
 #include "../src/arch/nemochonk/prefill.hpp"
@@ -163,7 +164,61 @@ static void check_worker() {
   check(first == second, "worker not reused or joined");
 }
 
+static void check_batch_overlap() {
+  // Simulate the two in-order queues. A new batch must never overtake the
+  // preceding one on any layer, or reuse a slot before its copy was issued.
+  for (int count : {2, 3, 8, 9}) {
+    nemochonk::overlap_stages<int>(count, [&](int card, auto wait, auto send) {
+      const nemochonk::BatchOverlap plan = card ? nemochonk::BatchOverlap{20, 20, 22, 40}
+                                                : nemochonk::BatchOverlap{0, 3, 7, 20};
+      int next[40]{}, finished = 0, gaps = 0;
+      std::vector<int> layer(count, plan.begin);
+      auto gpu = [&](int i, int begin, int end) {
+        for (int j = begin; j < end; ++j) {
+          check(layer.at(i)++ == j, "layer skipped or repeated");
+          check(next[j]++ == i, "batch overtook recurrent state");
+        }
+      };
+      auto host = [&](int i, int j, auto work) {
+        gpu(i, j, j + 1);
+        int before = i ? layer[i - 1] : 0;
+        work();
+        gaps += i && layer[i - 1] > before;
+      };
+      auto finish = [&](int i) {
+        check(finished++ == i && layer[i] == plan.end, "premature batch handoff");
+        if (!card)
+          send(i);
+      };
+      for (int i = 0; i < count; ++i) {
+        if (card) {
+          check(wait(i) == i, "wrong producer fence");
+          send(i);
+        } else if (i >= 2)
+          check(wait(i - 2) == i - 2, "wrong slot reuse fence");
+        plan.step(i, count, gpu, host, finish);
+      }
+      check(finished == count && gaps == 2 * (count - 1), "fill or drain lost a batch");
+    });
+  }
+  for (int fail : {0, 1}) {
+    bool caught = false;
+    try {
+      nemochonk::overlap_stages<int>(4, [&](int card, auto wait, auto send) {
+        if (card == fail)
+          throw std::runtime_error("stage error");
+        for (int i = 0; i < 4; ++i)
+          send(wait(i));
+      });
+    } catch (const std::runtime_error &error) {
+      caught = std::string_view(error.what()) == "stage error";
+    }
+    check(caught, "stage exception did not reach peer");
+  }
+}
+
 int main() try {
+  check_batch_overlap();
   check(nemochonk::configured_chunk(128) == 128 && nemochonk::configured_chunk(1024) == 1024 &&
             nemochonk::configured_chunk(4096) == 4096,
         "explicit scheduler chunk");

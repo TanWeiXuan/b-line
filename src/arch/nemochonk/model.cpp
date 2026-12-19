@@ -11,6 +11,7 @@
 #include "attention.hpp"
 #include "host.hpp"
 #include "host_worker.hpp"
+#include "staging.hpp"
 #include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -433,6 +434,7 @@ struct HostRequest {
 };
 struct Block {
   HostWorker *worker = nullptr;
+  PrefillStage *staging = nullptr;
   std::unique_ptr<Layer> peer;
   Layer l;
   std::unique_ptr<Gdp> gdp;
@@ -582,8 +584,12 @@ struct Block {
     HostRequest request;
     if (moe) {
       read_streams(l, streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", skip, rows);
-      if (!experts)
+      if (staging && l.prefill && rows > 4) {
+        router(rows);
+        staging->run(l, ids, h_ids.data(), z, weights, reduced, rows);
+      } else if (!experts) {
         readback(request, rows, profile);
+      }
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
     if (gdp)
@@ -622,7 +628,7 @@ struct Block {
     });
     l.mv(moe ? "ffn_down_shexp.weight" : "ffn_down.weight", hidden, y, rows);
     if (moe) {
-      if (!experts && !gpu_mtp) {
+      if (request.ready) {
         if (request.job)
           request.job->join();
         else
@@ -813,6 +819,7 @@ struct Model::Impl {
   std::vector<sycl::queue> queues;
   std::array<std::unique_ptr<StageScratch>, 4> pools;
   std::array<std::unique_ptr<HostWorker>, 2> workers;
+  std::array<std::unique_ptr<PrefillStage>, 2> staging;
   std::array<std::unique_ptr<Block>, 40> blocks;
   std::unique_ptr<Layer> head, peer_head;
   static constexpr int half_vocab = vocab_size / 2;
@@ -992,6 +999,12 @@ struct Model::Impl {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
                                   tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get());
+      if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
+        auto &stage = staging[i / 20];
+        if (!stage)
+          stage = std::make_unique<PrefillStage>(b->l.q, row_capacity);
+        b->staging = stage.get();
+      }
       if (!b->h_in.empty() && enabled("XEN_NEMO_HOST_WORKER")) {
         auto &worker = workers[i / 20];
         if (!worker)

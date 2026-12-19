@@ -2,6 +2,7 @@
 #include "../src/arch/nemochonk/mtp_experts.hpp"
 #include "../src/arch/nemochonk/layer.hpp"
 #include "../src/arch/nemochonk/selection.hpp"
+#include "../src/arch/nemochonk/staging.hpp"
 #include <limits>
 #include <chrono>
 #include <cmath>
@@ -86,6 +87,18 @@ int main() try {
     std::cout << "case " << t << " relative L2 " << (norm ? std::sqrt(diff / norm) : diff) << std::endl;
     if (!(diff <= norm * 1e-10))
       throw std::runtime_error("MXFP4 mismatch");
+  }
+  // Force two slab reuses and a one-expert tail on the same input.
+  layer.tensors["ffn_up_exps.weight"] = {source.data(), bytes, 768, 4096, 10};
+  layer.tensors["ffn_down_exps.weight"] = {source.data() + bytes, bytes, 4096, 768, 10};
+  StagingSlabs<3, 10> stage(q, 1);
+  int host_ids[10];
+  float staged[768];
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    stage.run(layer, routes, host_ids, x, mass, out, 1);
+    q.memcpy(staged, out, sizeof(staged)).wait_and_throw();
+    if (!std::equal(staged, staged + 768, got))
+      throw std::runtime_error("staged MXFP4 differs from resident projection");
   }
   ids[0] = -1;
   ids[9] = 512;

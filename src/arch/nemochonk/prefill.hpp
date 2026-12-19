@@ -6,6 +6,11 @@
 namespace xenithium::nemochonk {
 inline constexpr int kMaxRows = 128;
 
+inline bool prefill_option(const char *key) {
+  const char *v = std::getenv(key);
+  return v && std::string_view(v) == "1";
+}
+
 inline int configured_chunk(int requested = 0) {
   if (requested == 128 || requested == 1024)
     return requested;

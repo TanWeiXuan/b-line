@@ -5,6 +5,7 @@
 #include <sycl/sycl.hpp>
 #include "placement.hpp"
 #include "prefill.hpp"
+#include "staging.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <cstdio>
 #include "gdp.hpp"
@@ -99,6 +100,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
   if (::xenithium::nemochonk::configured_chunk(o.prefill_chunk) == 1024)
     p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
+  if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
+    p.scratch_gib += ::xenithium::nemochonk::PrefillStage::scratch(rows) / gib;
   const int bin_rows = ::xenithium::nemochonk::configured_bin_rows();
   p.scratch_gib += expert_buffers * (placement.tp_experts ? 2. : 1.) * rows * 10 * (bin_rows - 4) * sizeof(int) / gib;
   if (placement.tp_experts)

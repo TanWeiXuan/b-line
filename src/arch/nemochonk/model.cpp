@@ -1,6 +1,7 @@
 // NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
 // contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
 #include "xenithium/arch/nemochonk/model.hpp"
+#include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "layer.hpp"
 #include "selection.hpp"
@@ -955,7 +956,7 @@ struct Model::Impl {
   int best = -1, pending = -1;
   Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4, int chunk)
       : base(dir + "/base.gguf"), ctx(context), use_graphs(capture), outer(configured_chunk(chunk)), row(vocab_size) {
-    ensure(ctx >= 1 && ctx <= 32768, "expected 1..32768 context");
+    ensure(arch::nemochonk::context_supported(ctx), "expected 1..262144 context");
     ensure(snapshots >= 0 && snapshots <= 32, "invalid snapshot capacity");
     cache.resize(snapshots);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");

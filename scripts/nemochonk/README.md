@@ -1,6 +1,20 @@
-# Experimental NemoChonk Nano 95B A7B Preview
+# NemoChonk Nano 95B A7B Preview on two Intel Arc Pro GPUs
 
-This build serves one text sequence on two Arc Pro B60 GPUs and has an experimental dual-B70 option. It requires Linux, the Intel SYCL toolchain with OpenMP, OpenSSL development headers and a host with room for mapped weights. The mixed checkpoint is specific to Mistral revision `734979ee6f2e51b194a223139ce58b00f7a6dde2`. The server uses the B-Line model interface, scheduler, sampler and HTTP implementation. GGUF is only a tensor container here.
+The experimental `nemochonk` backend serves one text sequence on two B60s. Dual B70 support is experimental.
+It uses B-Line’s scheduler, sampler and HTTP server. The build option `XENITHIUM_NEMOCHONK` defaults to `OFF`.
+
+For the [CPU preview](../../docs/nemo-cpu-preview.md), use the existing `nemo` path and its original checkpoint.
+The GPU backend requires a prepared model directory for Mistral revision
+`734979ee6f2e51b194a223139ce58b00f7a6dde2`. The GGUF file is one part of the directory.
+The two loaders use different formats.
+
+1. [Build and check the host code](#build-and-run) on Linux with Intel SYCL, OpenMP and OpenSSL development headers.
+2. [Download the mixed checkpoint](#download-the-mixed-checkpoint) or [prepare local inputs](#optional-preparation-from-existing-inputs).
+   Allow enough host memory for mapped weights and CPU experts.
+3. Run the server command with `--plan` first. Check the estimate against free memory on **each** card.
+   For B70s, see [the B70 instructions](#testing-a-pair-of-b70s).
+4. Start with the single-slot example. [Native MTP](#optional-native-multi-token-prediction) requires a separate sidecar.
+   [Two-card experiments](#optional-two-card-experiments) describe optional layouts, kernels and profiling.
 
 ## Download the mixed checkpoint
 
@@ -98,20 +112,26 @@ python scripts/nemochonk/prepare.py --base "$BASE" --int4 "$OVERLAYS" \
 
 ## Build and run
 
-Run from the source root in an initialized Intel environment. Set MODEL to the directory installed above.
+Run from the source root in an initialized Intel environment. The host test can run without weights.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx \
   -DXENITHIUM_NEMOCHONK=ON -DXENITHIUM_BUILD_TESTS=ON
 cmake --build build --target xenithium-server xenithium-nemochonk xenithium-test-nemochonk-host -j4
 ctest --test-dir build -R '^nemochonk-host$' --output-on-failure
+```
+
+Once the mixed checkpoint is installed, set `MODEL` to its directory. Select only the two discrete cards.
+Check the plan, then run the command again without `--plan` to start the server.
+
+```bash
 export ONEAPI_DEVICE_SELECTOR=level_zero:0,1 OMP_NUM_THREADS=8 OMP_WAIT_POLICY=PASSIVE KMP_BLOCKTIME=1
-build/xenithium-server --host 127.0.0.1 --port 19184 --served-model-name nemochonk-native \
+build/xenithium-server --plan --host 127.0.0.1 --port 19184 --served-model-name nemochonk-native \
   --model "$MODEL" --slots 1 --context 32768 --kv fp16 --drafter 0 --graphs 0 \
   --prefix-cache-gib 1 --prefill-chunk 128 --warmup 1 --threads 8 --temperature 0
 ```
 
-Add `--plan` for a host-only estimate. The device selector must expose exactly the two matching B60s or B70s. By default the two stages exchange residuals through the host in prompt chunks of up to 128 tokens. The larger scheduler windows below can use two alternating device buffers. By default each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert by default. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. The server supports a single text slot. See the optional two-card settings below for tensor parallelism.
+The planner runs on the host. It estimates memory use without loading weights onto the GPUs. By default the two stages exchange residuals through the host in prompt chunks of up to 128 tokens. The larger scheduler windows below can use two alternating device buffers. By default each layer processes up to 32 prompt tokens with batched projections, ordered GDP updates and causal attention. GPU expert tiles group up to four routes to the same expert by default. CPU projections sort routes by expert with eight threads per active stage. Greedy selection runs on GPU 1. Sampling and explicit logit requests can still fetch the whole row. The server supports a single text slot. See the optional two-card settings below for tensor parallelism.
 
 * `--context` accepts up to 262,144. The example uses 32,768, the largest size run on a pair of B60s. A pair of B70s with all 28 expert blocks on the cards returned a three-key lookup at 65,024, 130,560 and 250,000 tokens (one prompt each, INT8 dense, `int8-v4`, native MTP). Check `--plan` against free memory on each GPU before raising it. Each attention block keeps one cache row per token.
 * Use `--kv int8-v4` for the server or `XEN_NEMO_KV=int8-v4` for the offline runner to compress target and native MTP attention. The offline default is `fp16`. Each 256-dimensional MQA row uses signed INT8 keys with one FP32 scale and signed INT4 values with one BF16 scale per 32 dimensions. The separate 128-dimensional sparse index stays FP16. This uses 660 bytes per token per attention block including the index, down from 1280. The change is lossy and can change generation. No weight conversion is needed. Build `xenithium-test-nemochonk-kv` and run `ctest --test-dir build -R '^nemochonk-kv$' --output-on-failure` to compare device bytes and decoded rows against the QSA CPU reference.
@@ -155,11 +175,12 @@ For the server, add `--mtp "$MTP" --mtp-depth 2 --lookup 0` to the command above
 
 With native MTP, a prefix of N committed target tokens contains N − 1 complete draft pairs. Each snapshot also saves the final target hidden row (3,072 FP32 values, 12 KiB). On reuse, the model rewinds the draft attention and index to N − 1 and pairs the saved row with the first new token. Speculative rows beyond the committed prefix are discarded. Measure reuse with `usage.prompt_tokens_details.cached_tokens` and check `vllm:spec_decode_num_accepted_tokens_total` in `/metrics`. A changed prompt can reuse the shared prefix up to a saved boundary.
 
-Check the server defaults and explicit cache opt-out with the host-only memory planner. The second test uses a prepared MTP sidecar.
+Run the Python tests from the source root. Setting the paths below enables the host-only planner checks,
+including the MTP sidecar, prefix cache settings and overlap constraints.
 
 ```bash
 XEN_NEMO_TEST_SERVER=build/xenithium-server XEN_NEMO_TEST_MODEL="$MODEL" XEN_NEMO_TEST_MTP="$MTP" \
-  python -m unittest discover -s scripts/nemochonk -p test_prefix_plan.py
+  python -m unittest discover -s scripts/nemochonk -p 'test_*.py'
 ```
 
 To test restoration with local weights, use the same device selector and inference environment as the server. Stop other workloads on the pair first. The test checks live reuse, divergent continuations, partial verification rollback, snapshot recycling and the sparse-attention boundary. It skips when both model paths are unset. Use absolute paths for any shortlist or hot map because CTest runs in the source tree.

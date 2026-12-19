@@ -18,6 +18,13 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## NemoChonk GPU follow-up (unreleased)
+
+- Keep the GPU tokenizer, chat adapter and wide projection kernels behind `XENITHIUM_NEMOCHONK`.
+  Share checkpoint validation and CPU/GPU overlap checks between the memory planner and the loader.
+- Add opt-in [prefill kernels and CPU expert overlap](scripts/nemochonk/README.md#optional-exact-prompt-kernels)
+  for the mixed checkpoint. The default scheduler and the CPU preview are unchanged.
+
 ## NemoChonk on Arc Pro B60/B70: GPU preview (community port, 19 Dec 2026)
 
 NemoChonk-Nano-95B-A7B-Preview (`nemochonk` arch, build with `-DXENITHIUM_NEMOCHONK=ON`, off by default) runs on a

@@ -34,11 +34,17 @@ struct PackedKV {
 // Above the working set the host copy is authoritative. Each in-order queue
 // resolves one bounded selection at a time, without a CPU readback.
 struct StreamKV {
+  struct Reads {
+    uint64_t references, misses, merged;
+  };
   int slots{};
   PackedKV host;
   int *location{}, *owner{}, *busy{}, *misses{};
   unsigned *cursor{};
-  void allocate(Layer &l, int capacity);
+  Reads *reads{};
+  void allocate(Layer &l, int capacity, bool stats = false);
+  // Drain the two phase counters on the owning queue, outside the hot path.
+  void drain(Layer &l, Reads (&result)[2]) const;
   void spill(Layer &l, const PackedKV &gpu, int pos) const;
   void rewind(Layer &l, const PackedKV &gpu, int pos, int end) const;
   void resolve(Layer &l, const PackedKV &gpu, int32_t *selected, int rows) const;
@@ -48,13 +54,17 @@ struct StreamKV {
 // in-order queue and owns all allocations. No KV is shared between layers.
 struct Attention {
   explicit Attention(Layer &l, bool v4 = false);
+  void report();
   void reset(Layer &l);
   // The engine invalidates snapshots on writes below their prefix.
   void rewind(int pos) {
     if (pos < 0 || pos > next_)
       throw std::logic_error("attention rewind outside live prefix");
-    if (stream_.slots && next_ > stream_.slots && pos != next_)
+    if (stream_.slots && next_ > stream_.slots && pos != next_) {
       stream_.rewind(*owner_, packed_, pos, next_);
+      if (stream_.reads && pos <= stream_.slots)
+        restored_ += pos;
+    }
     next_ = pos;
   }
   // Prime the draft cache from known target pairs without computing queries.
@@ -67,6 +77,7 @@ private:
   HalfKV half_;
   PackedKV packed_;
   StreamKV stream_;
+  uint64_t written_ = 0, restored_ = 0;
   PackedKV::HeadMode head_mode_ = PackedKV::HeadMode::single;
   sycl::half *index_keys_;
   float *query_, *key_, *value_, *result_, *partials_;

@@ -65,7 +65,7 @@ static void check_stream(sycl::queue &q, int slots) {
   StreamKV stream;
   full.allocate(l);
   gpu.allocate(l, slots);
-  stream.allocate(l, slots);
+  stream.allocate(l, slots, true);
   auto input = [&](int n, int seed) {
     float *p = l.alloc<float>(n);
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
@@ -103,7 +103,19 @@ static void check_stream(sycl::queue &q, int slots) {
   };
   compare(slots, top);
   compare(slots - 79, 1);
+  // The second tile overlaps the previous one except for the 79 positions
+  // below slots. Count the shared cold references separately from true hits.
+  StreamKV::Reads stats[2];
+  stream.drain(l, stats);
+  if (stats[0].references || stats[1].references != 2u * slots || stats[1].misses != slots + 79u ||
+      stats[1].merged != uint64_t(rows * 79 - rows * (rows - 1) / 2 - 79))
+    throw std::runtime_error("incorrect KV demand statistics");
+  l.prefill = true;
   compare(0, top);
+  stream.drain(l, stats);
+  if (stats[0].references != unsigned(slots) || stats[0].misses != unsigned(slots - 79) ||
+      stats[0].merged || stats[1].references)
+    throw std::runtime_error("KV interval reset or phase mismatch");
   compare(slots, top);
   const int p = 2 * slots - 3;
   stream.rewind(l, gpu, p, ctx);

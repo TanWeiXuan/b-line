@@ -736,12 +736,26 @@ struct Model::Impl {
   float margin = 0;
   std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
+    try {
+      flush_profile();
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "NemoChonk incomplete profile: %s\n", e.what());
+    }
+  }
+  void flush_profile() {
     for (auto &q : queues)
       q.wait();
+    for (const auto &b : blocks)
+      if (b && b->att)
+        b->att->report();
+    if (draft)
+      draft->block->att->report();
     if (profile)
       for (int c = 0; c < 2; ++c)
-        for (int d = 0; d < 2; ++d)
+        for (int d = 0; d < 2; ++d) {
           phases[c][d].report(c, d ? "decode" : "prefill");
+          phases[c][d] = {};
+        }
     if (detailed) {
       for (int c = 0; c < 2; ++c)
         for (int d = 0; d < 2; ++d)
@@ -754,6 +768,7 @@ struct Model::Impl {
       draft_kernels.report(1, "draft");
       std::fprintf(stderr, "NemoChonk draft proposals=%lld host_ms=%.3f readback_ms=%.3f\n",
                    static_cast<long long>(draft_phase.rows), draft_phase.host * 1000, draft_phase.readback * 1000);
+      draft_phase = {};
     }
   }
   Mapping base;
@@ -1503,6 +1518,9 @@ void Model::finish_host_replay() const {
 }
 double Model::draft_seconds() const {
   return impl->draft_time;
+}
+void Model::flush_profile() {
+  impl->flush_profile();
 }
 int Model::prefill_chunk() const {
   return impl->outer;

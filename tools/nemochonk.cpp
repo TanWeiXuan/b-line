@@ -40,15 +40,21 @@ int main(int argc, char **argv) try {
   printf("loaded %.5f\n", now() - start);
   const char *replay = std::getenv("XEN_NEMO_HOST_REPLAY");
   const bool diagnostic = replay && string(replay) == "1";
+  const char *intervals = std::getenv("XEN_NEMO_PROFILE_JOBS");
+  const bool per_job = intervals && string(intervals) == "1";
   vector<int32_t> captured;
   set<string> seen;
   string name;
   while (jobs >> name) {
+    if (per_job && !seen.empty())
+      native.flush_profile();
     int n, cap, mode;
     if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != string::npos ||
         !seen.insert(name).second || !(jobs >> n >> cap >> mode) || n < 1 || n > ctx || cap < 1 || cap > ctx - n ||
         mode < 0 || mode > 5)
       throw invalid_argument("invalid request " + name);
+    if (per_job)
+      fprintf(stderr, "NemoChonk profile job=%s prompt=%d\n", name.c_str(), n);
     // With an MTP directory each job includes depth before token IDs.
     // Mode 4 exercises all four commit lengths against serial target logits.
     int depth = 0;

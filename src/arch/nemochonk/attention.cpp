@@ -228,14 +228,25 @@ void PackedKV::allocate(Layer &l, int rows, bool host) {
   buffer(vs, rows * kDim / 32);
 }
 
-void StreamKV::allocate(Layer &l, int capacity) {
+void StreamKV::allocate(Layer &l, int capacity, bool stats) {
   slots = capacity;
   host.allocate(l, l.ctx, true);
   location = l.alloc<int>(l.ctx);
   owner = l.alloc<int>(slots);
-  busy = l.alloc<int>(slots + 1); // followed by the number of unique misses
+  busy = l.alloc<int>(slots + 1 + int(stats)); // unique misses, then optional merged references
   misses = l.alloc<int>(slots);
   cursor = l.alloc<unsigned>(1);
+  if (stats) {
+    reads = l.alloc<Reads>(2);
+    l.q.memset(reads, 0, 2 * sizeof(Reads));
+  }
+}
+
+void StreamKV::drain(Layer &l, Reads (&result)[2]) const {
+  if (!reads)
+    throw std::logic_error("KV statistics disabled");
+  l.q.copy(reads, result, 2).wait_and_throw();
+  l.q.memset(reads, 0, sizeof(result));
 }
 
 static void copy_prefix(sycl::queue &q, const PackedKV &dst, const PackedKV &src, int n) {
@@ -290,7 +301,7 @@ void StreamKV::resolve(Layer &l, const PackedKV &gpu, int32_t *selected, int row
     throw std::logic_error("NemoChonk KV working set exceeded");
   const auto s = *this;
   const int n = rows * kTop;
-  l.q.memset(busy, 0, (slots + 1) * sizeof(int));
+  l.q.memset(busy, 0, (slots + 1 + int(reads != nullptr)) * sizeof(int));
   auto mark = l.q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
     const int i = id[0], p = selected[i + i / kTop];
     int slot = -1;
@@ -299,6 +310,10 @@ void StreamKV::resolve(Layer &l, const PackedKV &gpu, int32_t *selected, int row
       s.misses[m] = p;
     } else if (slot >= 0) {
       DeviceAtomic<int>(s.busy[slot]).store(1);
+    } else if (s.reads) {
+      // The first reference marked this cold row -2. Its other consumers
+      // share the fetch but were not hits in the pre-existing working set.
+      DeviceAtomic<int>(s.busy[s.slots + 1]).fetch_add(1);
     }
   });
   l.record(mark, "kv_mark");
@@ -307,8 +322,14 @@ void StreamKV::resolve(Layer &l, const PackedKV &gpu, int32_t *selected, int row
   // unique misses <= slots, at most one full turn of tickets is issued.
   // Power-of-two capacities keep the order intact across unsigned wrap.
   const int groups = std::min(n, 2048);
+  auto *stats = reads ? reads + int(!l.prefill) : nullptr;
   auto fetch = l.q.parallel_for(sycl::nd_range<1>(groups * kSG, kWG),
       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSG)]] {
+        if (stats && it.get_global_linear_id() == 0) {
+          stats->references += n;
+          stats->misses += s.busy[s.slots];
+          stats->merged += s.busy[s.slots + 1];
+        }
         auto sg = it.get_sub_group();
         const int lane = sg.get_local_linear_id();
         for (int m = it.get_global_linear_id() / kSG; m < s.busy[s.slots]; m += groups) {
@@ -390,7 +411,7 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
   if (v4) {
     packed_.allocate(l, slots);
     if (slots)
-      stream_.allocate(l, slots);
+      stream_.allocate(l, slots, prefill_option("XEN_NEMO_KV_STATS"));
     if (const char *flag = std::getenv("XEN_NEMO_ATTN_HEADS")) {
       const std::string_view mode(flag);
       if (mode == "auto")
@@ -429,6 +450,26 @@ void Attention::reset(Layer &l) {
   next_ = 0;
 }
 
+void Attention::report() {
+  if (!stream_.reads)
+    return;
+  constexpr uint64_t bytes = kDim + kDim / 2 + sizeof(float) + kDim / 32 * sizeof(PackedKV::bf16);
+  StreamKV::Reads stats[2];
+  stream_.drain(*owner_, stats);
+  for (int i = 0; i < 2; ++i) {
+    const auto &s = stats[i];
+    if (s.references)
+      std::fprintf(stderr, "NemoChonk kv %s layer=%d refs=%llu hits=%llu merged=%llu fetches=%llu fetch_bytes=%llu\n",
+                   owner_->id == 41 ? "draft" : (i ? "decode" : "prefill"), owner_->id,
+                   (unsigned long long)s.references, (unsigned long long)(s.references - s.misses - s.merged),
+                   (unsigned long long)s.merged, (unsigned long long)s.misses, (unsigned long long)(s.misses * bytes));
+  }
+  if (written_ || restored_)
+    std::fprintf(stderr, "NemoChonk kv transfers layer=%d write_bytes=%llu restore_bytes=%llu\n", owner_->id,
+                 (unsigned long long)(written_ * bytes), (unsigned long long)(restored_ * bytes));
+  written_ = restored_ = 0;
+}
+
 void Attention::append(Layer &l, const float *x, int pos, int rows) {
   if (&l != owner_ || pos != next_ || rows < 1 || rows > l.capacity || pos > l.ctx - rows)
     throw std::out_of_range("attention position");
@@ -438,6 +479,8 @@ void Attention::append(Layer &l, const float *x, int pos, int rows) {
     const bool spill = stream_.slots && pos + rows > stream_.slots;
     if (spill && pos <= stream_.slots)
       stream_.spill(l, packed_, pos);
+    if (spill && stream_.reads)
+      written_ += rows + (pos <= stream_.slots ? pos : 0);
     const auto &kv = spill ? stream_.host : packed_;
     l.record(kv.append(l.q, key_, value_, pos, rows), "kv_store");
   } else {

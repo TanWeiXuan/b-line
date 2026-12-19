@@ -29,6 +29,7 @@ class PrefixPlanTest(unittest.TestCase):
 
     def test_pipelined(self):
         self.check_cache(chunk=1024)
+        self.check_cache(chunk=4096)
 
     def test_direct(self):
         self.check_cache()

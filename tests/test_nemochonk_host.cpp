@@ -109,7 +109,8 @@ static void check_worker() {
 }
 
 int main() try {
-  check(nemochonk::configured_chunk(128) == 128 && nemochonk::configured_chunk(1024) == 1024,
+  check(nemochonk::configured_chunk(128) == 128 && nemochonk::configured_chunk(1024) == 1024 &&
+            nemochonk::configured_chunk(4096) == 4096,
         "explicit scheduler chunk");
   bool rejected_chunk = false;
   try {

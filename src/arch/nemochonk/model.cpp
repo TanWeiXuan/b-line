@@ -1038,7 +1038,7 @@ struct Model::Impl {
     const auto props = detailed ? sycl::property_list{sycl::property::queue::in_order{},
                                                        sycl::property::queue::enable_profiling{}}
                                 : sycl::property_list{sycl::property::queue::in_order{}};
-    if (tp || outer == 1024) {
+    if (tp || outer >= 1024) {
       if (detailed)
         std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
       // Only a shared context can submit cross-device USM copies with
@@ -1109,7 +1109,7 @@ struct Model::Impl {
       load_tensor(*head, s, base.data);
     }
     stream[0] = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
-    if (outer == 1024 && batch < outer && !serial && !detailed)
+    if (outer >= 1024 && batch < outer && !serial && !detailed)
       alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);

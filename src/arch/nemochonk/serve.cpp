@@ -33,8 +33,8 @@ void check(const serve::Options &o) {
   if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.lookup))
     throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --lookup 0");
   if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
-      (o.prefill_chunk && o.prefill_chunk != 128 && o.prefill_chunk != 1024))
-    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128 or 1024. No external "
+      (o.prefill_chunk && o.prefill_chunk != 128 && o.prefill_chunk != 1024 && o.prefill_chunk != 4096))
+    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128, 1024 or 4096. No external "
                              "drafter, vision or KV spill.");
   if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context)
     throw serve::OptionError("NemoChonk has one fixed KV cache at --context");
@@ -98,7 +98,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const bool shared = rows > kPrefillRows;
   const int expert_buffers = shared ? 1 : gpu;
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
-  if (::xenithium::nemochonk::configured_chunk(o.prefill_chunk) == 1024 && rows < 1024)
+  const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
+  if (window >= 1024 && rows < window)
     p.scratch_gib += rows * 3. * 3072 * sizeof(float) / gib;
   if (cpu && ::xenithium::nemochonk::prefill_option("XEN_NEMO_STAGE"))
     p.scratch_gib += ::xenithium::nemochonk::PrefillStage::scratch(rows) / gib;

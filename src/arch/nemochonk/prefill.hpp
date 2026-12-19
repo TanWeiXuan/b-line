@@ -12,7 +12,7 @@ inline bool prefill_option(const char *key) {
 }
 
 inline int configured_chunk(int requested = 0) {
-  if (requested == 128 || requested == 1024)
+  if (requested == 128 || requested == 1024 || requested == 4096)
     return requested;
   if (!requested) {
     const char *v = std::getenv("XEN_NEMO_CHUNK");
@@ -20,8 +20,10 @@ inline int configured_chunk(int requested = 0) {
       return 128;
     if (std::string_view(v) == "1024")
       return 1024;
+    if (std::string_view(v) == "4096")
+      return 4096;
   }
-  throw std::invalid_argument("NemoChonk prefill chunk must be 128 or 1024");
+  throw std::invalid_argument("NemoChonk prefill chunk must be 128, 1024 or 4096");
 }
 
 inline int configured_bin_rows() {

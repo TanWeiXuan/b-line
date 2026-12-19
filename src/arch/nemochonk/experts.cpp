@@ -250,6 +250,21 @@ struct Experts::Impl {
   }
   ~Impl() {
     q.wait();
+    if (occupancy) {
+      try {
+        std::array<unsigned, counters> hist{};
+        q.memcpy(hist.data(), occupancy, sizeof(hist)).wait_and_throw();
+        for (int i = 0; i < 2; ++i) {
+          std::array<size_t, bin_rows> counts{};
+          for (int j = 0; j < kExperts * bin_rows; ++j)
+            counts[j % bin_rows] += hist[i * kExperts * bin_rows + j];
+          std::fprintf(stderr, "NemoChonk bins rows=%s live_1_to_4=%zu,%zu,%zu,%zu\n",
+                       i ? ">4" : "2-4", counts[0], counts[1], counts[2], counts[3]);
+        }
+      } catch (...) {
+        std::fprintf(stderr, "NemoChonk incomplete bin profile\n");
+      }
+    }
     for (size_t i = 0; i < count; ++i)
       sycl::free(allocations[i], q);
   }

@@ -17,8 +17,10 @@ class PrefixPlanTest(unittest.TestCase):
             "--drafter", "0", "--graphs", "0", "--lookup", "0",
             "--prefill-chunk", str(chunk), *flags,
         ]
-        env = dict(os.environ, **settings)
-        result = json.loads(subprocess.check_output(cmd, text=True, timeout=60, env=env))
+        # Keep the caller's experimental settings out of unrelated planner cases.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("XEN_NEMO_")}
+        env.update(settings)
+        result = json.loads(subprocess.check_output(cmd, text=True, timeout=60, env=env, stderr=subprocess.PIPE))
         self.assertEqual(result["arch"], "nemochonk")
         return result
 
@@ -47,6 +49,16 @@ class PrefixPlanTest(unittest.TestCase):
         self.assertLess(hybrid["scratch_gib"], tp["scratch_gib"])
         for key in ("kv_gib", "state_gib", "hot_gib", "prefix_gib"):
             self.assertEqual(hybrid[key], tp[key])
+
+    def test_overlap_requires_independent_batches(self):
+        # Invalid on every layout. No device access or weight load is necessary.
+        options = dict(XEN_NEMO_OVERLAP_BATCHES="1", XEN_NEMO_BATCH="512",
+                       XEN_NEMO_TP_BACKBONE="1", XEN_NEMO_SPLIT_PREFILL="1",
+                       XEN_NEMO_TP_EXPERTS="0", XEN_NEMO_HOST_WORKER="1")
+        for reason, chunk, worker in (("one batch", 128, "1"), ("no worker", 4096, "0")):
+            with self.subTest(reason=reason), self.assertRaises(subprocess.CalledProcessError) as error:
+                self.plan(chunk=chunk, **dict(options, XEN_NEMO_HOST_WORKER=worker))
+            self.assertIn("XEN_NEMO_OVERLAP_BATCHES", error.exception.stderr)
 
     def test_expert_a8_buffers(self):
         def wide(enabled):

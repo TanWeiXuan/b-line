@@ -77,7 +77,8 @@ public:
 std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
   check(o);
   constexpr double gib = 1073741824.;
-  const auto placement = ::xenithium::nemochonk::plan_placement(cfg.dir(), o.mtp);
+  const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
+  const auto placement = ::xenithium::nemochonk::plan_placement(cfg.dir(), o.mtp, window, o.graphs);
   const int gpu = placement.gpu_blocks;
   const int cpu = 14 - gpu;
   serve::MemPlan p;
@@ -104,7 +105,6 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
   // Count the prefill-only cache separately from always-resident decode experts.
   p.scratch_gib += cpu * ::xenithium::nemochonk::PrefillStage::cache_bytes(rows, keep) / gib;
-  const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);
   // Per-card maximum: one alternate residual on the producer, and also
   // one on the consumer with XEN_NEMO_OVERLAP_BATCHES. Never two on one card.
   if (window >= 1024 && rows < window)

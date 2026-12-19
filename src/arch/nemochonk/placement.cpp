@@ -1,6 +1,5 @@
 // The server planner reads only host metadata. Keep it independent of SYCL.
 #include "placement.hpp"
-#include "checkpoint.hpp"
 #include "prefill.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 
@@ -10,7 +9,34 @@
 namespace xenithium::nemochonk {
 constexpr size_t hot_per_row = kMtpScratchBytes + 10 * 768 * sizeof(float);
 
-Placement plan_placement(const std::string &dir, const std::string &mtp) {
+OverlapPlan plan_overlap(const Index &index, const HotMap &hot, int batch, int window, bool graphs) {
+  if (batch >= window || window < 1024 || graphs || prefill_option("XEN_NEMO_SERIAL") ||
+      prefill_option("XEN_NEMO_EVENTS") || !prefill_option("XEN_NEMO_SPLIT_PREFILL") ||
+      !prefill_option("XEN_NEMO_HOST_WORKER") || prefill_option("XEN_NEMO_TP_EXPERTS") ||
+      prefill_option("XEN_NEMO_STAGE"))
+    throw std::invalid_argument("XEN_NEMO_OVERLAP_BATCHES requires pipelined split prefill with layer-owned experts, "
+                                "host workers and no staging, graphs or event profiling");
+
+  OverlapPlan plans{};
+  for (int card = 0; card < 2; ++card) {
+    const int start = card * 20;
+    std::vector<int> host;
+    for (int j = start; j < start + 20; ++j) {
+      if (!hot[j].empty())
+        throw std::invalid_argument("XEN_NEMO_OVERLAP_BATCHES cannot share hot expert scratch");
+      for (const auto &s : index[j])
+        if (s.key == "ffn_up_exps.weight" && s.sha == "-")
+          host.push_back(j);
+    }
+    if (host.size() != 2 || host[1] + 2 >= start + 20)
+      throw std::invalid_argument("XEN_NEMO_OVERLAP_BATCHES requires two host expert layers followed by "
+                                  "a GPU suffix on each card");
+    plans[card] = {start, host[0], host[1], start + 20};
+  }
+  return plans;
+}
+
+Placement plan_placement(const std::string &dir, const std::string &mtp, int window, bool graphs) {
   Placement plan;
   plan.tp = prefill_option("XEN_NEMO_TP_BACKBONE");
   plan.split_prefill = prefill_option("XEN_NEMO_SPLIT_PREFILL");
@@ -21,6 +47,8 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
   plan.tp_gdp = plan.tp && prefill_option("XEN_NEMO_INT8") && prefill_option("XEN_NEMO_TP_GDP");
   const auto index = read_index(dir, plan.gpu_blocks);
   const auto hot = hot_map(index);
+  if (prefill_option("XEN_NEMO_OVERLAP_BATCHES"))
+    plan_overlap(index, hot, configured_prefill_rows(), window, graphs);
   for (size_t i = 0; i < hot.size(); ++i)
     if (!hot[i].empty()) {
       plan.hot[i / 20] += hot[i].size();

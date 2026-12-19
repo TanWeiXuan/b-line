@@ -927,7 +927,7 @@ struct Model::Impl {
   using Streams = std::array<float, dim * 3>;
   const int outer;
   float *alternate = nullptr, *consumer_slot = nullptr;
-  BatchOverlap overlap_plan[2]{};
+  OverlapPlan overlap_plan{};
   const int batch = configured_prefill_rows();
   const int row_capacity = std::max(kRows, batch);
   std::vector<Streams> transfer = std::vector<Streams>(row_capacity);
@@ -948,12 +948,6 @@ struct Model::Impl {
     cache.resize(snapshots);
     ensure(!min_margin || device_pick, "adaptive drafts require device picks");
     const bool overlap = prefill_option("XEN_NEMO_OVERLAP_BATCHES");
-    if (overlap)
-      ensure(batch < outer && outer >= 1024 && !serial && !detailed && !capture &&
-                 prefill_option("XEN_NEMO_SPLIT_PREFILL") && prefill_option("XEN_NEMO_HOST_WORKER") &&
-                 !prefill_option("XEN_NEMO_TP_EXPERTS") && !prefill_option("XEN_NEMO_STAGE"),
-             "XEN_NEMO_OVERLAP_BATCHES requires pipelined split prefill with layer-owned experts, "
-             "host workers and no staging, graphs or event profiling");
     const bool int8 = prefill_option("XEN_NEMO_INT8");
     std::fprintf(stderr, "NemoChonk prefill window=%d dense_a8=%d expert_a8=%d stage=%d chunk_gdp=%d\n",
                  outer, int8 && prefill_option("XEN_NEMO_DENSE_A8"), prefill_option("XEN_NEMO_EXPERT_A8"),
@@ -1012,21 +1006,10 @@ struct Model::Impl {
     }
     const auto hot = hot_map(idx);
     if (overlap) {
-      for (int card = 0; card < 2; ++card) {
-        const int start = card * 20;
-        std::vector<int> host;
-        for (int j = start; j < start + 20; ++j) {
-          ensure(hot[j].empty(), "XEN_NEMO_OVERLAP_BATCHES cannot share hot expert scratch");
-          for (const auto &s : idx[j])
-            if (s.key == "ffn_up_exps.weight" && s.sha == "-")
-              host.push_back(j);
-        }
-        ensure(host.size() == 2 && host[1] + 2 < start + 20,
-               "XEN_NEMO_OVERLAP_BATCHES requires two host expert layers followed by a GPU suffix on each card");
-        overlap_plan[card] = {start, host[0], host[1], start + 20};
+      overlap_plan = plan_overlap(idx, hot, batch, outer, capture);
+      for (const auto &plan : overlap_plan)
         std::fprintf(stderr, "NemoChonk overlapping prefill card=%d host=%d,%d gpu_suffix=%d..%d\n",
-                     card, host[0], host[1], host[1] + 1, start + 19);
-      }
+                     plan.begin / 20, plan.first, plan.second, plan.second + 1, plan.end - 1);
     }
     const int keep = configured_stage_keep();
     if (prefill_option("XEN_NEMO_STAGE")) {

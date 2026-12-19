@@ -9,6 +9,7 @@ namespace xenithium::nemochonk {
 
 // The MTP cache stores pairs (h[i], token[i + 1]). A prefix of N target
 // tokens has N - 1 complete pairs and one unpaired hidden row.
+inline constexpr size_t kMtpScratchBytes = 10 * (4096 + 768) * sizeof(float);
 inline constexpr int kHiddenDim = 3072;
 inline constexpr size_t kGdpFloats = 32 * Gdp::snapshot_floats;
 inline constexpr size_t snapshot_floats(bool mtp) {

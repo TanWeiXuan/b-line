@@ -1,6 +1,8 @@
 #pragma once
 #include <cstdint>
 namespace xenithium::nemochonk {
+// With resident != nullptr, emit one unweighted 768-vector per cold route
+// into out[rows][10][768]. The GPU owns the other slots and the reduction.
 void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
-              float *out, int rows = 1);
+              float *out, int rows = 1, const int *resident = nullptr);
 }

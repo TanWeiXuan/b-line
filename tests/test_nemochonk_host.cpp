@@ -48,6 +48,20 @@ static void check_cpu_routes() {
     check(std::equal(single.begin(), single.begin() + n * k, grouped.begin()),
           "grouped CPU routes differ from one row");
   }
+  // Capture every route independently, then put alternating experts on
+  // the other device. A cold-only call must leave those slots untouched.
+  std::vector<int> resident(512, -1);
+  std::vector<float> all(rows * routes * k), mixed(all.size(), -1.f);
+  nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), all.data(), rows, resident.data());
+  for (int i = 0; i < routes; i += 2)
+    resident[i] = i / 2;
+  nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), mixed.data(), rows, resident.data());
+  for (int i = 0; i < rows * routes * k; ++i)
+    check(mixed[i] == (resident[ids[i / k]] < 0 ? all[i] : -1.f), "cold expert slot");
+  std::fill(resident.begin(), resident.end(), 0);
+  std::fill(mixed.begin(), mixed.end(), -1.f);
+  nemochonk::host_moe(nullptr, nullptr, x.data(), ids.data(), mass.data(), mixed.data(), 1, resident.data());
+  check(std::all_of(mixed.begin(), mixed.end(), [](float v) { return v == -1.f; }), "all resident");
   ids[0] = -1;
   bool rejected = false;
   try {

@@ -118,10 +118,10 @@ void project(const uint8_t *stack, const float *input, float *output, const int 
 
 } // namespace
 void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
-              float *out, int rows) {
+              float *out, int rows, const int *resident) {
   if (rows < 1 || rows > 32)
     throw std::invalid_argument("invalid CPU row count");
-  if (rows > 1) {
+  if (rows > 1 || resident) {
     // Sort the task list only. Each projection writes to the original
     // (token,route) slot, so the final ten-term reduction keeps its order.
     const int count = rows * 10;
@@ -129,17 +129,22 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
       if (unsigned(ids[i]) >= 512)
         throw std::runtime_error("invalid CPU expert");
     thread_local std::vector<float> scratch;
-    scratch.resize(count * (4096 + 768));
+    scratch.resize(count * (resident ? 4096 : 4096 + 768));
     auto *mid = scratch.data();
-    auto *result = mid + count * 4096;
+    auto *result = resident ? out : mid + count * 4096;
     int order[320];
-    std::iota(order, order + count, 0);
-    std::sort(order, order + count, [&](int a, int b) { return ids[a] < ids[b]; });
+    int cold = 0;
+    for (int i = 0; i < count; ++i)
+      if (!resident || resident[ids[i]] < 0)
+        order[cold++] = i;
+    if (!cold)
+      return;
+    std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
     Bin bins[320];
     int nb = 0;
-    for (int i = 0; i < count;) {
+    for (int i = 0; i < cold;) {
       int j = i + 1;
-      while (j < count && j - i < 4 && ids[order[j]] == ids[order[i]])
+      while (j < cold && j - i < 4 && ids[order[j]] == ids[order[i]])
         ++j;
       bins[nb++] = {i, j - i};
       i = j;
@@ -149,7 +154,7 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
       project<true>(up, latent, mid, ids, order, bins, nb);
       project<false>(down, mid, result, ids, order, bins, nb);
 #pragma omp for schedule(static)
-      for (int j = 0; j < rows * 768; ++j) {
+      for (int j = 0; j < (resident ? 0 : rows * 768); ++j) {
         float v = 0;
         for (int r = 0; r < 10; ++r) {
           int i = (j / 768) * 10 + r;

@@ -1,7 +1,9 @@
 // Independent sequential FP64 reference for the four-token FP32 chunk solve.
 #include "../src/arch/nemochonk/gdp.hpp"
 #include "../src/arch/nemochonk/layer.hpp"
+#include "xenithium/kernels/pack.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <iostream>
 #include <random>
@@ -80,8 +82,70 @@ static void check(sycl::queue &q, int n) {
   compare("state", s, state);
 }
 
+// Exercise the actual Layer dispatch for TP GDP-sized inputs. The CPU
+// reference starts with unpacked signed weights and rounds the BF16 inputs
+// independently. Include zero rows and a partial final row tile.
+static void check_dense(sycl::queue &q) {
+  constexpr int rows = 128, k = 3072, n = 64;
+  StageScratch pool(q, rows);
+  Layer l(q, 0, rows, &pool);
+  std::vector<int8_t> w(n * k), packed(n * k);
+  std::vector<float> scales(n), got(rows * n);
+  std::vector<Layer::bf> input(rows * k);
+  std::mt19937 rng(45);
+  for (auto &code : w)
+    code = int(rng() % 255) - 127;
+  for (auto &s : scales)
+    s = (1 + rng() % 7) / 1024.f;
+  for (int i = k; i < rows * k; ++i)
+    input[i] = Layer::bf((int(rng() % 193) - 96) / 32.f);
+  xenithium::kernels::pack_dense_i8(w.data(), n, k, packed.data());
+  auto *a = l.alloc<Layer::bf>(rows * k);
+  auto *b = l.alloc<int8_t>(n * k);
+  auto *scale = l.alloc<float>(n);
+  auto *out = l.alloc<float>(rows * n);
+  q.memcpy(a, input.data(), input.size() * sizeof(Layer::bf));
+  q.memcpy(b, packed.data(), packed.size());
+  q.memcpy(scale, scales.data(), n * sizeof(float));
+  for (int m : {4, 37, 128}) {
+    l.prefill = true;
+    l.gemm(m, a, b, scale, n, k, out);
+    q.memcpy(got.data(), out, m * n * sizeof(float)).wait_and_throw();
+    double err = 0, norm = 0;
+    for (int r = 0; r < m; ++r) {
+      std::vector<double> ref(n);
+      for (int g = 0; g < k; g += 128) {
+        const auto *x = input.data() + r * k + g;
+        float peak = 0;
+        for (int j = 0; j < 128; ++j)
+          peak = std::max(peak, std::abs(float(x[j])));
+        if (!peak)
+          continue;
+        for (int j = 0; j < 128; ++j) {
+          float v = float(x[j]);
+          if (m > 4)
+            v = std::nearbyint(v * (127.f / peak)) * (peak / 127.f);
+          for (int c = 0; c < n; ++c)
+            ref[c] += v * w[c * k + g + j];
+        }
+      }
+      for (int c = 0; c < n; ++c) {
+        const double target = ref[c] * scales[c], delta = got[r * n + c] - target;
+        err += delta * delta;
+        norm += target * target;
+      }
+    }
+    std::cout << m << " rows dense relative L2 " << std::sqrt(err / norm) << '\n';
+    if (!(err < 1e-10 * norm))
+      throw std::runtime_error("dense prompt kernel mismatch");
+  }
+}
+
 int main() try {
+  if (setenv("XEN_NEMO_DENSE_A8", "1", 1))
+    throw std::runtime_error("cannot enable dense A8");
   sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{});
+  check_dense(q);
   for (int n : {4, 5, 6, 7, 33, 128})
     check(q, n);
   return 0;

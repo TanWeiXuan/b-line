@@ -176,6 +176,94 @@ inline float sigmoid(float x) {
 }
 } // namespace
 
+// Four tokens, each with three ordered rank-one updates. For each head
+// precompute causal K.K and Q.K products, shared across all 64 value rows.
+// A key contributes to a later token after ONLY the intervening decays.
+// Products avoid division by a cumulative decay (which may be zero).
+void chunk_gdp(Layer &l, int rows, const float *qkv, const float *decay, const float *beta, const float *gate,
+               float *state, float *result, float *gram) {
+  constexpr int chunk = 4, steps = chunk * updates, stride = (steps + chunk) * steps;
+  constexpr int lanes = 16, span = key / lanes;
+  const int blocks = (rows + chunk - 1) / chunk;
+  const auto *keys = qkv + rows * q_width;
+  const auto *values = qkv + rows * v_offset;
+  auto coeff = l.q.parallel_for(sycl::nd_range<1>(blocks * heads * stride * lanes, 128),
+                                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    const auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id(), index = it.get_group_linear_id() * 8 + sg.get_group_linear_id();
+    const int h = index / stride % heads, base = index / stride / heads * chunk;
+    const int i = index % stride / steps, j = index % steps;
+    const int t = i < steps ? i / updates : i - steps;
+    if (base + t >= rows || j >= (i < steps ? i : (t + 1) * updates))
+      return;
+    auto *a = (i < steps ? keys + (base * updates + i) * q_width : qkv + (base + t) * q_width) + h * key;
+    auto *b = keys + (base * updates + j) * q_width + h * key;
+    float dot = 0;
+    for (int k = lane; k < key; k += lanes)
+      dot += a[k] * b[k];
+    dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+    if (!lane) {
+      for (int r = j / updates + 1; r <= t; ++r)
+        dot *= decay[(base + r) * heads + h];
+      gram[index] = dot;
+    }
+  });
+  l.record(coeff, "gdp_gram");
+  auto solve = l.q.parallel_for(sycl::nd_range<1>(v_width * lanes, 128),
+                                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+    const auto sg = it.get_sub_group();
+    const int lane = sg.get_local_linear_id(), row = it.get_group_linear_id() * 8 + sg.get_group_linear_id();
+    const int h = row / value;
+    float acc[span];
+    for (int k = 0; k < span; ++k)
+      acc[k] = state[row * key + lane + k * lanes];
+    for (int base = 0; base < rows; base += chunk) {
+      const int n = sycl::min(chunk, rows - base);
+      const auto *g = gram + (base / chunk * heads + h) * stride;
+      const auto *key0 = keys + base * updates * q_width + h * key + lane;
+      // All dot products within a chunk use the same incoming state.
+      auto incoming = [&](const float *x) {
+        float dot = 0;
+        for (int k = 0; k < span; ++k)
+          dot += acc[k] * x[k * lanes];
+        return sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+      };
+      float delta[steps], product = 1.f;
+      for (int t = 0; t < n; ++t) {
+        const int r = base + t;
+        product *= decay[r * heads + h];
+        for (int i = t * updates; i < (t + 1) * updates; ++i) {
+          float pred = product * incoming(key0 + i * q_width);
+          for (int j = 0; j < i; ++j)
+            pred += g[i * steps + j] * delta[j];
+          const int u = base * updates + i;
+          delta[i] = beta[u * heads + h] * (values[u * v_width + row] - pred);
+        }
+        float y = product * incoming(qkv + r * q_width + h * key + lane);
+        if (!lane) {
+          for (int j = 0; j < (t + 1) * updates; ++j)
+            y += g[(steps + t) * steps + j] * delta[j];
+          float z = gate[r * v_width + row];
+          result[r * v_width + row] = (y * 0.08838834764831845f) * (z * sigmoid(z));
+        }
+      }
+      // Carry a single state to the next chunk, including a partial tail.
+      for (int k = 0; k < span; ++k)
+        acc[k] *= product;
+      float suffix = 1.f;
+      for (int t = n - 1; t >= 0; --t) {
+        for (int i = t * updates; i < (t + 1) * updates; ++i)
+          for (int k = 0; k < span; ++k)
+            acc[k] += suffix * delta[i] * key0[i * q_width + k * lanes];
+        suffix *= decay[(base + t) * heads + h];
+      }
+    }
+    for (int k = 0; k < span; ++k)
+      state[row * key + lane + k * lanes] = acc[k];
+  });
+  l.record(solve, "gdp_chunk");
+}
+
 Gdp::Gdp(Layer &l) : owner_(&l) {
   if (!l.q.is_in_order())
     throw std::invalid_argument("GDP requires an in-order queue");
@@ -216,6 +304,8 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
   decay_ = l.work<float>(Slot::decay, l.capacity * heads);
   beta_ = l.work<float>(Slot::beta, l.capacity * heads * updates);
   gate_ = l.work<float>(Slot::gate, l.capacity * v_width);
+  if (prefill_option("XEN_NEMO_GDP_CHUNK"))
+    gram_ = l.work<float>(Slot::gram, gram_floats(l.capacity));
   result_ = l.work<float>(Slot::result, l.capacity * v_width);
   reset(l);
 }
@@ -347,50 +437,54 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   });
   l.record(conv_event, "gdp_conv");
 
-  // Each subgroup owns one [head, value] row. Keep the 128 coefficients
-  // in registers across all three updates. Padding V to a square state
-  // would add 64 independent, permanently zero rows per head.
-  constexpr int lanes = 16, span = key / lanes;
-  auto state_event = l.q.parallel_for(sycl::nd_range<1>(v_width * lanes, 128),
-                                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-    const auto sg = it.get_sub_group();
-    const int lane = sg.get_local_linear_id();
-    const int row = it.get_group_linear_id() * (128 / lanes) + sg.get_group_linear_id();
-    const int h = row / value;
-    float *s = state + row * key + lane;
-    float acc[span];
-    for (int i = 0; i < span; ++i)
-      acc[i] = s[i * lanes];
-    for (int r = 0; r < rows; ++r) {
+  if (l.prefill && !verify && gram_ && rows > 4) {
+    chunk_gdp(l, rows, qkv, decay, beta, gate, state, result, gram_);
+  } else {
+    // Each subgroup owns one [head, value] row. Keep the 128 coefficients
+    // in registers across all three updates. Padding V to a square state
+    // would add 64 independent, permanently zero rows per head.
+    constexpr int lanes = 16, span = key / lanes;
+    auto state_event = l.q.parallel_for(sycl::nd_range<1>(v_width * lanes, 128),
+                                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+      const auto sg = it.get_sub_group();
+      const int lane = sg.get_local_linear_id();
+      const int row = it.get_group_linear_id() * (128 / lanes) + sg.get_group_linear_id();
+      const int h = row / value;
+      float *s = state + row * key + lane;
+      float acc[span];
       for (int i = 0; i < span; ++i)
-        acc[i] *= decay[r * heads + h];
-      for (int t = 0; t < updates; ++t) {
-        const float *k = qkv + (rows + r * updates + t) * q_width + h * key + lane;
+        acc[i] = s[i * lanes];
+      for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < span; ++i)
+          acc[i] *= decay[r * heads + h];
+        for (int t = 0; t < updates; ++t) {
+          const float *k = qkv + (rows + r * updates + t) * q_width + h * key + lane;
+          float dot = 0;
+          for (int i = 0; i < span; ++i)
+            dot += acc[i] * k[i * lanes];
+          dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+          const float delta =
+              beta[(r * updates + t) * heads + h] * (qkv[rows * v_offset + (r * updates + t) * v_width + row] - dot);
+          for (int i = 0; i < span; ++i)
+            acc[i] += delta * k[i * lanes];
+        }
         float dot = 0;
-        for (int i = 0; i < span; ++i)
-          dot += acc[i] * k[i * lanes];
+        for (int i = 0; i < span; ++i) {
+          dot += acc[i] * qkv[r * q_width + h * key + i * lanes + lane];
+        }
         dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-        const float delta =
-            beta[(r * updates + t) * heads + h] * (qkv[rows * v_offset + (r * updates + t) * v_width + row] - dot);
-        for (int i = 0; i < span; ++i)
-          acc[i] += delta * k[i * lanes];
+        if (tape && r + 1 < rows)
+          for (int i = 0; i < span; ++i)
+            tape[r * snapshot_floats + history_size + row * key + lane + i * lanes] = acc[i];
+        if (lane == 0)
+          result[r * v_width + row] =
+              (dot * 0.08838834764831845f) * (gate[r * v_width + row] * sigmoid(gate[r * v_width + row]));
       }
-      float dot = 0;
-      for (int i = 0; i < span; ++i) {
-        dot += acc[i] * qkv[r * q_width + h * key + i * lanes + lane];
-      }
-      dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-      if (tape && r + 1 < rows)
-        for (int i = 0; i < span; ++i)
-          tape[r * snapshot_floats + history_size + row * key + lane + i * lanes] = acc[i];
-      if (lane == 0)
-        result[r * v_width + row] =
-            (dot * 0.08838834764831845f) * (gate[r * v_width + row] * sigmoid(gate[r * v_width + row]));
-    }
-    for (int i = 0; i < span; ++i)
-      s[i * lanes] = acc[i];
-  });
-  l.record(state_event, "gdp_state");
+      for (int i = 0; i < span; ++i)
+        s[i * lanes] = acc[i];
+    });
+    l.record(state_event, "gdp_state");
+  }
 
   // Apply the output gate before per-head RMS normalization.
   auto norm_event = l.q.parallel_for(sycl::nd_range<1>(rows * v_width, value), [=](sycl::nd_item<1> it) {

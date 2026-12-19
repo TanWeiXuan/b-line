@@ -91,6 +91,8 @@ target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_D
 if(XENITHIUM_NEMOCHONK)
   xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text)
   target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
+  xenithium_test(nemochonk-gdp GPU LIBS xenithium_arch xenithium_model xenithium_pack)
+  target_link_options(xenithium-test-nemochonk-gdp PRIVATE -fiopenmp)
   xenithium_test(nemochonk-kv GPU LIBS xenithium_arch xenithium_model xenithium_pack)
   target_link_options(xenithium-test-nemochonk-kv PRIVATE -fiopenmp)
   xenithium_test(nemochonk-mtp GPU LIBS xenithium_arch xenithium_model)

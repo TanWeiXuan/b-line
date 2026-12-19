@@ -1,0 +1,172 @@
+// Optional two-device test. Load one real INT4 stack pair rather than the
+// entire trunk. Force repeated routes across both halves of the ID space.
+#include "../src/arch/nemochonk/experts.hpp"
+#include "../src/arch/nemochonk/layer.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string_view>
+
+using namespace xenithium::nemochonk;
+
+int main() try {
+  const char *dir = std::getenv("XEN_NEMO_TEST_MODEL");
+  if (!dir || !*dir)
+    return 77;
+  std::ifstream index(std::string(dir) + "/tensors.tsv");
+  std::string prefix, up, down;
+  for (std::string line; std::getline(index, line);) {
+    std::istringstream row(line);
+    std::string key, sha;
+    row >> key;
+    for (int i = 0; i < 7; ++i)
+      row >> sha;
+    if (sha.size() != 64)
+      continue;
+    if (prefix.empty() && key.ends_with("ffn_up_exps.weight")) {
+      prefix = key.substr(0, key.find("ffn_up_exps.weight"));
+      up = sha;
+    } else if (!prefix.empty() && key == prefix + "ffn_down_exps.weight") {
+      down = sha;
+      break;
+    }
+  }
+  if (up.empty() || down.empty())
+    throw std::runtime_error("missing INT4 expert pair");
+  const std::string path = std::string(dir) + "/int4/" + prefix + "ffn_";
+  auto devices = sycl::device::get_devices(sycl::info::device_type::gpu);
+  if (devices.size() != 2)
+    throw std::runtime_error("select two GPUs via ONEAPI_DEVICE_SELECTOR");
+  sycl::context context(devices);
+  sycl::queue q(context, devices[0], sycl::property::queue::in_order{});
+  sycl::queue peer(context, devices[1], sycl::property::queue::in_order{});
+  Layer storage(q, 0, kMaxRows);
+  constexpr int routes = 10, latent = 768;
+  std::vector<float> input(kMaxRows * latent), mass(kMaxRows * routes);
+  std::vector<int> ids(mass.size());
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = (int(i * 43 % 193) - 96) / 128.f;
+  for (int r = 0; r < kMaxRows; ++r) {
+    for (int j = 0; j < routes; ++j) {
+      // Runs of 1, 3, 5, ..., 19 exercise every tier and partial bins.
+      ids[r * routes + j] = (j % 2) * 256 + j + 10 * ((r / (2 * j + 1)) % 24);
+      mass[r * routes + j] = (j + 1) / 64.f;
+    }
+  }
+  auto *x = storage.alloc<float>(input.size());
+  auto *weights = storage.alloc<float>(mass.size());
+  auto *indices = storage.alloc<int>(ids.size());
+  auto *y = storage.alloc<float>(input.size());
+  q.memcpy(x, input.data(), input.size() * sizeof(float));
+  q.memcpy(weights, mass.data(), mass.size() * sizeof(float));
+  q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
+
+  std::vector<float> ref(input.size()), out(input.size()), quant(input.size());
+  if (setenv("XEN_NEMO_EXPERT_A8", "1", 1))
+    throw std::runtime_error("cannot configure expert A8");
+  // Requesting histograms would force binned execution on both paths.
+  if (unsetenv("XEN_NEMO_BIN_STATS"))
+    throw std::runtime_error("cannot disable bin diagnostics");
+  const char *bench = std::getenv("XEN_NEMO_EXPERT_BENCH");
+  const bool measure = bench && std::string_view(bench) == "1";
+  for (auto width : {"4", "8", "16", "32"}) {
+    if (setenv("XEN_NEMO_BIN_ROWS", width, 1))
+      throw std::runtime_error("cannot configure bin rows");
+    for (int mode = 0; mode < 3; ++mode) {
+      // Compare direct EP at narrow widths to both the single-card reference
+      // and the binned prompt path on the same queues and route IDs.
+      if (setenv("XEN_NEMO_DIRECT_EP", mode == 2 ? "1" : "0", 1))
+        throw std::runtime_error("cannot configure direct EP");
+      StageScratch local(q, kMaxRows), remote(peer, kMaxRows);
+      Experts experts(q, path + "up_exps.weight.i4", path + "down_exps.weight.i4", up, down,
+                      mode ? &peer : nullptr, mode == 2, &local, mode ? &remote : nullptr);
+      for (int n : {kMaxRows, kMaxRows - 1, 129, 128, 33, 4, 3, 2, 1}) {
+        q.memset(y, 0xff, out.size() * sizeof(float));
+        experts.step(x, indices, weights, y, n);
+        q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
+        if (*width == '4' && !mode && n == kMaxRows) {
+          if (!std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("non-finite reference output");
+          ref = out;
+        }
+        if (!std::equal(out.begin(), out.begin() + n * latent, ref.begin()))
+          throw std::runtime_error("expert result mismatch at width " + std::string(width) +
+                                   ", layout " + std::to_string(mode) + ", rows " + std::to_string(n));
+        // Repeat on the prompt-only path. Narrow draft/verification
+        // tiles must keep the baseline and all layouts must agree exactly.
+        experts.step(x, indices, weights, y, n, nullptr, nullptr, true);
+        q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
+        if (*width == '4' && !mode && n == kMaxRows) {
+          quant = out;
+          double err = 0, energy = 0;
+          for (size_t j = 0; j < ref.size(); ++j) {
+            const double dx = quant[j] - ref[j];
+            err += dx * dx;
+            energy += double(ref[j]) * ref[j];
+          }
+          std::cout << "expert A8 relative L2 " << std::sqrt(err / energy) << std::endl;
+          if (!(err > 0 && err < 0.0025 * energy))
+            throw std::runtime_error("unexpected A8 projection error");
+        }
+        const auto &expected = n > 4 ? quant : ref;
+        for (int j = 0; j < n * latent; ++j)
+          if (out[j] != expected[j])
+            throw std::runtime_error("A8 mismatch at width " + std::string(width) + ", layout " +
+                                     std::to_string(mode) + ", rows " + std::to_string(n) + ", index " +
+                                     std::to_string(j) + ", got " + std::to_string(out[j]) +
+                                     ", expected " + std::to_string(expected[j]));
+      }
+      if (mode == 2 && *width == '8') {
+        // Stress full reuse, zero reuse, the 255/256 boundary and an idle
+        // owner. Prompt tails always use grouped BF16 at these widths.
+        std::vector<int> cases(4 * routes);
+        std::vector<float> grouped(4 * latent);
+        for (std::string_view pattern : {"shared", "distinct", "remote"}) {
+          for (int i = 0; i < 4 * routes; ++i) {
+            int j = pattern == "shared" ? i % routes : i;
+            cases[i] = pattern == "remote" ? 511 - j : (j % 2 ? 256 + j / 2 : 255 - j / 2);
+          }
+          q.memcpy(indices, cases.data(), cases.size() * sizeof(int)).wait_and_throw();
+          for (int n : {1, 2, 3, 4}) {
+            auto run = [&](bool binned) {
+              experts.step(x, indices, weights, y, n, nullptr, nullptr, binned);
+            };
+            run(true);
+            q.memcpy(grouped.data(), y, n * latent * sizeof(float)).wait_and_throw();
+            q.memset(y, 0xff, n * latent * sizeof(float));
+            run(false);
+            q.memcpy(out.data(), y, n * latent * sizeof(float)).wait_and_throw();
+            if (!std::equal(out.begin(), out.begin() + n * latent, grouped.begin()))
+              throw std::runtime_error("direct EP mismatch for " + std::string(pattern));
+            if (!measure)
+              continue;
+            // Alternate order to reduce clock drift. Each owner reduction
+            // depends on the peer copy, so draining the owner fences both.
+            using Clock = std::chrono::steady_clock;
+            for (int t = 0; t < 14; ++t) {
+              bool binned = ((t + t / 2) % 2) == 0;
+              auto start = Clock::now();
+              constexpr int reps = 32;
+              for (int r = 0; r < reps; ++r)
+                run(binned);
+              q.wait_and_throw();
+              double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count() / reps;
+              std::cout << "expert_us " << pattern << ' ' << n << (binned ? " grouped " : " direct ") << us << '\n';
+            }
+          }
+        }
+        q.memcpy(indices, ids.data(), ids.size() * sizeof(int)).wait_and_throw();
+      }
+    }
+    std::cout << "expert bin width " << width << " OK" << std::endl;
+  }
+  return 0;
+} catch (const std::exception &e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}

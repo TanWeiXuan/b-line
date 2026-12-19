@@ -62,8 +62,9 @@ class Backend {
   // Image input (--vision 1 on a checkpoint with a vision tower): the hook the server hands decoded images to;
   // nullptr = text only (image parts answer 400).
   virtual server::MediaHook *media() { return nullptr; }
-  // The cards the model runs on, in rank order (GET /v1/models reports them, and their count as the TP width).
+  // The cards the model runs on, in rank order. A layer split keeps each tensor on one card.
   virtual std::vector<server::Device> devices() const { return {}; }
+  virtual bool layer_split() const { return false; }
   // The drafter it runs, for GET /v1/models: "none", "mtp", "dflash2", "dspine" (with "+mtp" when both draft)
   virtual std::string drafter() const { return {}; }
 };

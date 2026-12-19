@@ -1,0 +1,221 @@
+// MXFP4 values in the GGUF base. Each exponent precedes two 16-value planes.
+#include "host.hpp"
+#include "prefill.hpp"
+#include <cmath>
+#include <algorithm>
+#include <vector>
+#include <numeric>
+#include <cstddef>
+#include <stdexcept>
+#if defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
+
+namespace xenithium::nemochonk {
+namespace {
+alignas(64) constexpr float lut[16] = {0, .5, 1, 1.5, 2, 3, 4, 6, -0.f, -.5, -1, -1.5, -2, -3, -4, -6};
+template <int N> inline float dot(const uint8_t *p, const float *x) {
+#if defined(__AVX512BW__)
+  const auto table = _mm512_load_ps(lut);
+  auto acc = _mm512_setzero_ps();
+  for (int j = 0; j < N; j += 32, p += 17) {
+    auto z = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 1)));
+    auto lo = _mm512_permutexvar_ps(z, table);
+    auto hi = _mm512_permutexvar_ps(_mm512_srli_epi32(z, 4), table);
+    auto scale = _mm512_castsi512_ps(_mm512_set1_epi32(int(p[0]) << 23));
+    auto pair = _mm512_fmadd_ps(lo, _mm512_loadu_ps(x + j), _mm512_mul_ps(hi, _mm512_loadu_ps(x + j + 16)));
+    acc = _mm512_fmadd_ps(pair, scale, acc);
+  }
+  return _mm512_reduce_add_ps(acc);
+#else
+  float sum = 0;
+  for (int j = 0; j < N; j += 32, p += 17) {
+    float v = 0;
+    for (int b = 0; b < 16; b++)
+      v += lut[p[1 + b] & 15] * x[j + b] + lut[p[1 + b] >> 4] * x[j + b + 16];
+    sum += std::ldexp(v, int(p[0]) - 127);
+  }
+  return sum;
+#endif
+}
+// One packed matrix row shared by up to four routes. Retain the original
+// pairwise FMA and reduction order for each input independently.
+template <bool Up, int R>
+void tile(const uint8_t *matrix, const float *input, float *output, const int *slots, int start) {
+  constexpr int k = Up ? 768 : 4096;
+  constexpr int n = Up ? 4096 : 768;
+  const float *x[R];
+  float *y[R];
+  for (int i = 0; i < R; ++i) {
+    x[i] = input + (Up ? slots[i] / 10 : slots[i]) * k;
+    y[i] = output + slots[i] * n;
+  }
+  for (int j = start; j < start + n / 4; ++j) {
+    auto *p = matrix + j * (k / 32 * 17);
+    float sum[R];
+#if defined(__AVX512BW__)
+    if constexpr (R > 1) {
+      const auto table = _mm512_load_ps(lut);
+      __m512 acc[R];
+      for (int i = 0; i < R; ++i)
+        acc[i] = _mm512_setzero_ps();
+      for (int col = 0; col < k; col += 32, p += 17) {
+        auto z = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p + 1)));
+        auto lo = _mm512_permutexvar_ps(z, table);
+        auto hi = _mm512_permutexvar_ps(_mm512_srli_epi32(z, 4), table);
+        auto scale = _mm512_castsi512_ps(_mm512_set1_epi32(int(p[0]) << 23));
+        for (int i = 0; i < R; ++i) {
+          auto pair =
+              _mm512_fmadd_ps(lo, _mm512_loadu_ps(x[i] + col), _mm512_mul_ps(hi, _mm512_loadu_ps(x[i] + col + 16)));
+          acc[i] = _mm512_fmadd_ps(pair, scale, acc[i]);
+        }
+      }
+      for (int i = 0; i < R; ++i)
+        sum[i] = _mm512_reduce_add_ps(acc[i]);
+    } else
+#endif
+      for (int i = 0; i < R; ++i)
+        sum[i] = dot<k>(p, x[i]);
+    for (int i = 0; i < R; ++i) {
+      float v = sum[i];
+      if constexpr (Up) {
+        v = v <= 0.f ? 0.f : 16.f * std::tanh(v / 16.f);
+        v *= v;
+      }
+      y[i][j] = v;
+    }
+  }
+}
+struct Bin {
+  int start, count;
+};
+template <bool Up>
+void project(const uint8_t *stack, const float *input, float *output, const int *ids, const int *order, const Bin *bins,
+             int size) {
+  constexpr int n = Up ? 4096 : 768;
+// Split an expert over four output slices for balance on short tails.
+#pragma omp for schedule(dynamic, 1)
+  for (int i = 0; i < size * 4; ++i) {
+    auto b = bins[i / 4];
+    auto slots = order + b.start;
+    auto w = stack + size_t(ids[slots[0]]) * 4096 * 408;
+    const int j = (i % 4) * (n / 4);
+    switch (b.count) {
+    case 1:
+      tile<Up, 1>(w, input, output, slots, j);
+      break;
+    case 2:
+      tile<Up, 2>(w, input, output, slots, j);
+      break;
+    case 3:
+      tile<Up, 3>(w, input, output, slots, j);
+      break;
+    case 4:
+      tile<Up, 4>(w, input, output, slots, j);
+      break;
+    }
+  }
+}
+
+} // namespace
+// Use the same compiler flags, tanh and route multiply-add order as the
+// host-only reference. Host IDs have been checked before indexing resident.
+void host_activate(float *mid, const int *ids, const int *resident, int rows) {
+#pragma omp parallel for num_threads(8) schedule(static)
+  for (int i = 0; i < rows * 10 * 4096; ++i) {
+    if (resident[ids[i / 4096]] >= 0) {
+      float v = mid[i];
+      v = v <= 0.f ? 0.f : 16.f * std::tanh(v / 16.f);
+      mid[i] = v * v;
+    }
+  }
+}
+void host_merge(float *out, const float *hot, const float *cold, const float *weights,
+                const int *ids, const int *resident, int rows) {
+#pragma omp parallel for num_threads(8) schedule(static)
+  for (int j = 0; j < rows * 768; ++j) {
+    float v = 0;
+    for (int r = 0; r < 10; ++r) {
+      const int i = (j / 768) * 10 + r;
+      const float *src = resident[ids[i]] >= 0 ? hot : cold;
+      v += weights[i] * src[i * 768 + j % 768];
+    }
+    out[j] = v;
+  }
+}
+void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
+              float *out, int rows, const int *resident) {
+  if (rows < 1 || rows > kMaxRows)
+    throw std::invalid_argument("invalid CPU row count");
+  if (rows > 1 || resident) {
+    // Sort the task list only. Each projection writes to the original
+    // (token,route) slot, so the final ten-term reduction keeps its order.
+    const int count = rows * 10;
+    for (int i = 0; i < count; ++i)
+      if (unsigned(ids[i]) >= 512)
+        throw std::runtime_error("invalid CPU expert");
+    thread_local std::vector<float> scratch;
+    scratch.resize(count * (resident ? 4096 : 4096 + 768));
+    auto *mid = scratch.data();
+    auto *result = resident ? out : mid + count * 4096;
+    int order[kMaxRows * 10];
+    int cold = 0;
+    for (int i = 0; i < count; ++i)
+      if (!resident || resident[ids[i]] < 0)
+        order[cold++] = i;
+    if (!cold)
+      return;
+    std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
+    Bin bins[kMaxRows * 10];
+    int nb = 0;
+    for (int i = 0; i < cold;) {
+      int j = i + 1;
+      while (j < cold && j - i < 4 && ids[order[j]] == ids[order[i]])
+        ++j;
+      bins[nb++] = {i, j - i};
+      i = j;
+    }
+#pragma omp parallel num_threads(8)
+    {
+      project<true>(up, latent, mid, ids, order, bins, nb);
+      project<false>(down, mid, result, ids, order, bins, nb);
+#pragma omp for schedule(static)
+      for (int j = 0; j < (resident ? 0 : rows * 768); ++j) {
+        float v = 0;
+        for (int r = 0; r < 10; ++r) {
+          int i = (j / 768) * 10 + r;
+          v += weights[i] * result[i * 768 + j % 768];
+        }
+        out[j] = v;
+      }
+    }
+    return;
+  }
+  for (int r = 0; r < 10; ++r)
+    if (unsigned(ids[r]) >= 512)
+      throw std::runtime_error("invalid CPU expert");
+  alignas(64) float mid[10][4096], z[10][768];
+#pragma omp parallel num_threads(8)
+  {
+#pragma omp for schedule(static)
+    for (int i = 0; i < 10 * 4096; i++) {
+      int r = i / 4096, j = i % 4096;
+      float value = dot<768>(up + (size_t(ids[r]) * 4096 + j) * 408, latent);
+      value = value <= 0.f ? 0.f : 16.f * std::tanh(value / 16.f);
+      mid[r][j] = value * value;
+    }
+#pragma omp for schedule(static)
+    for (int i = 0; i < 10 * 768; i++) {
+      int r = i / 768, j = i % 768;
+      z[r][j] = dot<4096>(down + (size_t(ids[r]) * 768 + j) * 2176, mid[r]);
+    }
+#pragma omp for schedule(static)
+    for (int j = 0; j < 768; j++) {
+      float v = 0;
+      for (int r = 0; r < 10; r++)
+        v += weights[r] * z[r][j];
+      out[j] = v;
+    }
+  }
+}
+} // namespace xenithium::nemochonk

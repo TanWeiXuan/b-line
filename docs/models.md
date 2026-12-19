@@ -125,14 +125,15 @@ models](../README.md#-supported-models) table use, so a download under that name
 | `qwen38-27b-dflash2-int4-gptq` (drafter) | `qwen35` | [Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter](https://huggingface.co/Launch80/Qwen3.8-27B-DFlash2-Int4-baked-drafter) |
 | `nanbeige43-33b-int4` | `llama` | [Nanbeige/Nanbeige4.3-33B-INT4](https://huggingface.co/Nanbeige/Nanbeige4.3-33B-INT4) |
 | `flint-int4` | `flint` | [RecursiveSI/flint-int4](https://huggingface.co/RecursiveSI/flint-int4) |
-| `nemochonk` *(CPU preview)* | `nemo` | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
+| `nemochonk` *(GPU preview, 2 cards; CPU preview also available)* | `nemochonk` / `nemo` | [`TanWeiXuan/b-line` `nemo-nano-b60-int4-v1`](https://github.com/TanWeiXuan/b-line/releases/tag/nemo-nano-b60-int4-v1) (INT4-g128, the GPU preview's checkpoint) or [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
 | `deepseek41-flash-1214-iq` | `deepseek41` | our compact quant (not published yet: installed from a local folder; the repository name is a placeholder) + the Engram files of [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214); installed by `scripts/install-ds41.sh`, see [deepseek.md](deepseek.md) |
 
 The **NemoChonk** folder (`~/models/nemochonk`, the `nemochonk` row) is a Mistral-format checkpoint, not a
 `config.json` + `tokenizer.json` one: it holds `params.json`, four `consolidated-*.safetensors` shards (~60 GB), the
-safetensors index and `tekken.json` (the tokenizer). It is read by the `nemo` arch's CPU preview only — the Arc
-Pro B70 kernels for this model are a later step; `scripts/nemo-cpu.sh --download` fetches it pinned to a revision,
-and [nemo-cpu-preview.md](nemo-cpu-preview.md) has the commands, speed, parity and licence notes.
+safetensors index and `tekken.json` (the tokenizer). Two paths read it: the **GPU preview** (`nemochonk` arch, a pair of
+Arc Pro B70/B60 cards, build with `-DXENITHIUM_NEMOCHONK=ON`; the checkpoint is the pinned INT4-g128 release
+`nemo-nano-b60-int4-v1`, with `scripts/nemochonk/download.py` + `bake_b70.py` — see [nemo-gpu-preview.md](nemo-gpu-preview.md))
+and the **CPU preview** (`nemo` arch, `scripts/nemo-cpu.sh --download` — [nemo-cpu-preview.md](nemo-cpu-preview.md)).
 
 A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
 folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.

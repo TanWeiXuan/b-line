@@ -90,6 +90,25 @@ xenithium_test(moe-topk-host LIBS xenithium_model xenithium_pack)  # c587: opt-i
 target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+if(XENITHIUM_NEMOCHONK)
+  xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text)
+  target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
+  xenithium_test(nemochonk-gdp GPU LIBS xenithium_arch xenithium_model xenithium_pack)
+  # The CPU quantization oracle must use correctly rounded FP32 division
+  # before nearest-even rounding. Reciprocal estimates can change a tie.
+  target_compile_options(xenithium-test-nemochonk-gdp PRIVATE -fp-model=precise)
+  target_link_options(xenithium-test-nemochonk-gdp PRIVATE -fiopenmp)
+  xenithium_test(nemochonk-kv GPU LIBS xenithium_arch xenithium_model xenithium_pack)
+  target_link_options(xenithium-test-nemochonk-kv PRIVATE -fiopenmp)
+  xenithium_test(nemochonk-mtp GPU LIBS xenithium_arch xenithium_model)
+  target_link_options(xenithium-test-nemochonk-mtp PRIVATE -fiopenmp)
+  xenithium_test(nemochonk-experts GPU LIBS xenithium_arch xenithium_model xenithium_pack)
+  target_link_options(xenithium-test-nemochonk-experts PRIVATE -fiopenmp)
+  set_tests_properties(nemochonk-experts PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  xenithium_test(nemochonk-prefix GPU TIMEOUT 600 LIBS xenithium_arch xenithium_serve)
+  target_link_options(xenithium-test-nemochonk-prefix PRIVATE -fiopenmp)
+  set_tests_properties(nemochonk-prefix PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+endif()
 # Qwen4-35B-A3B (qwen4_moe under arch qwen38) without weights: its config, the official checkpoint's tensors as sparse
 # headers (validate, the RTN bake's layout, the TP2 plan / budget), the PLE layout, the QAT NVFP4 quantiser, resident PLE rows
 xenithium_test(qwen4-host LIBS xenithium_model xenithium_serve)

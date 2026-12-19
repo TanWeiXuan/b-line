@@ -11,7 +11,7 @@ inline float decode(unsigned code) {
   return (code & 8 ? -0.5f : 0.5f) * float(magnitude);
 }
 
-template <bool Up>
+template <bool Up, bool Activate = Up>
 sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const float *input, float *output,
                     const int *map = nullptr, int rows = 1) {
   constexpr int n = Up ? 4096 : 768, k = Up ? 768 : 4096;
@@ -49,7 +49,7 @@ sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const 
     for (int offset = 8; offset > 0; offset /= 2)
       acc += sycl::permute_group_by_xor(sg, acc, offset);
     if (!lane) {
-      if constexpr (Up) {
+      if constexpr (Activate) {
         float v = acc <= 0.f ? 0.f : 16.f * sycl::tanh(acc * (1.f / 16.f));
         acc = v * v;
       }
@@ -58,6 +58,11 @@ sycl::event project(sycl::queue &q, const uint8_t *stack, const int *ids, const 
   });
 }
 } // namespace
+sycl::event MtpExperts::hot_raw(sycl::queue &q, const float *input, const int *ids, const int *map,
+                                int rows, bool first) const {
+  return first ? project<true, false>(q, up, ids, input, hidden, map, rows)
+               : project<false>(q, down, ids, hidden, projected, map, rows);
+}
 void MtpExperts::project_hot(sycl::queue &q, const float *input, const int *ids, const int *map, int rows,
                              KernelTimes *events) const {
   auto first = project<true>(q, up, ids, input, hidden, map, rows);

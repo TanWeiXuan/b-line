@@ -117,6 +117,31 @@ void project(const uint8_t *stack, const float *input, float *output, const int 
 }
 
 } // namespace
+// Use the same compiler flags, tanh and route multiply-add order as the
+// host-only reference. Host IDs have been checked before indexing resident.
+void host_activate(float *mid, const int *ids, const int *resident, int rows) {
+#pragma omp parallel for num_threads(8) schedule(static)
+  for (int i = 0; i < rows * 10 * 4096; ++i) {
+    if (resident[ids[i / 4096]] >= 0) {
+      float v = mid[i];
+      v = v <= 0.f ? 0.f : 16.f * std::tanh(v / 16.f);
+      mid[i] = v * v;
+    }
+  }
+}
+void host_merge(float *out, const float *hot, const float *cold, const float *weights,
+                const int *ids, const int *resident, int rows) {
+#pragma omp parallel for num_threads(8) schedule(static)
+  for (int j = 0; j < rows * 768; ++j) {
+    float v = 0;
+    for (int r = 0; r < 10; ++r) {
+      const int i = (j / 768) * 10 + r;
+      const float *src = resident[ids[i]] >= 0 ? hot : cold;
+      v += weights[i] * src[i * 768 + j % 768];
+    }
+    out[j] = v;
+  }
+}
 void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
               float *out, int rows, const int *resident) {
   if (rows < 1 || rows > 32)

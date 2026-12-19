@@ -330,7 +330,15 @@ struct HotExperts {
   int *map;
   float *cold;
   MtpExperts gpu{};
+  const bool cpu_act = enabled("XEN_NEMO_HOT_CPU_ACT");
+  std::vector<float> mid, result, merged;
+  std::optional<sycl::event> activation_ready;
   HotExperts(Layer &l, const std::vector<int> &list) {
+    if (cpu_act) {
+      mid.resize(kRows * routes * width);
+      result.resize(kRows * routes * latent);
+      merged.resize(kRows * latent);
+    }
     slots.fill(-1);
     for (size_t i = 0; i < list.size(); ++i)
       slots[list[i]] = static_cast<int>(i);
@@ -349,6 +357,28 @@ struct HotExperts {
            l.alloc<float>(kRows * routes * latent)};
     cold = l.alloc<float>(kRows * routes * latent);
     std::fprintf(stderr, "NemoChonk hot layer=%d resident=%zu bytes=%zu\n", l.id, list.size(), list.size() * 2 * mx_bytes);
+  }
+  void start(Layer &l, int rows, const int *ids, const float *input) {
+    if (!cpu_act) {
+      gpu.project_hot(l.q, input, ids, map, rows, l.events);
+      return;
+    }
+    l.record(gpu.hot_raw(l.q, input, ids, map, rows, true), "expert_hot_up");
+    activation_ready = l.q.memcpy(mid.data(), gpu.hidden, rows * routes * width * sizeof(float));
+  }
+  void activate(Layer &l, int rows, const int *ids, const int *h_ids) {
+    for (int i = 0; i < rows * routes; ++i)
+      ensure(unsigned(h_ids[i]) < 512, "invalid hot expert ID");
+    activation_ready->wait_and_throw();
+    host_activate(mid.data(), h_ids, slots.data(), rows);
+    l.q.memcpy(gpu.hidden, mid.data(), rows * routes * width * sizeof(float));
+    l.record(gpu.hot_raw(l.q, nullptr, ids, map, rows, false), "expert_hot_down");
+    activation_ready = l.q.memcpy(result.data(), gpu.projected, rows * routes * latent * sizeof(float));
+  }
+  void finish(Layer &l, int rows, const int *h_ids, const float *h_weights, const float *host, float *out) {
+    activation_ready->wait_and_throw();
+    host_merge(merged.data(), result.data(), host, h_weights, h_ids, slots.data(), rows);
+    l.q.memcpy(out, merged.data(), rows * latent * sizeof(float));
   }
   void merge(Layer &l, int rows, const int *ids, const float *weights, const float *host, float *out) {
     auto *resident = map;
@@ -509,7 +539,7 @@ struct Block {
       experts->step(z, ids, weights, reduced, rows, l.events);
     }
     if (hot)
-      hot->gpu.project_hot(l.q, z, ids, hot->map, rows, l.events);
+      hot->start(l, rows, ids, z);
     l.mv(moe ? "ffn_up_shexp.weight" : "ffn_up.weight", x, hidden, rows);
     auto h = hidden;
     l.q.parallel_for(sycl::range<1>(rows * (moe ? width : 12288)), [=](sycl::id<1> j) {
@@ -525,6 +555,8 @@ struct Block {
           profile->readback += Phase::seconds(wait_start);
         auto host = [&](const char *name) { return static_cast<const uint8_t *>(l.tensors.at(name).data); };
         const auto before = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
+        if (hot && hot->cpu_act)
+          hot->activate(l, rows, ids, h_ids.data());
         host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
                  h_out.data(), rows, hot ? hot->slots.data() : nullptr);
         if (profile) {
@@ -532,7 +564,9 @@ struct Block {
           for (int j = 0; j < rows * routes; ++j)
             ++profile->counts[l.id % 20][h_ids[j]];
         }
-        if (hot)
+        if (hot && hot->cpu_act)
+          hot->finish(l, rows, h_ids.data(), h_weights.data(), h_out.data(), reduced);
+        else if (hot)
           hot->merge(l, rows, ids, weights, h_out.data(), reduced);
         else
           l.q.memcpy(reduced, h_out.data(), rows * latent * sizeof(float));

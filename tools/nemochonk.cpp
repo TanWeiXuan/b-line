@@ -115,6 +115,9 @@ int main(int argc, char **argv) try {
     if (mode == 5) {
       // Keep the actual batched prefill path, including a partial final tile.
       fill();
+      const int pick = model.prefill_pick();
+      const double end = now();
+      printf("prefill_only %s %d %.6f %.6f %.6f %d\n", name.c_str(), n, end, end - t, n / (end - t), pick);
       vector<float> row;
       model.prefill_logits(row);
       reply.write(reinterpret_cast<const char *>(row.data()), row.size() * sizeof(float));

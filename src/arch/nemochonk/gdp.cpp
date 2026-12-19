@@ -1,3 +1,4 @@
+#include "prefill_trace.hpp"
 #include "gdp.hpp"
 #include "layer.hpp"
 
@@ -139,7 +140,7 @@ void project_pair(Layer &l, const Layer::bf *input, float *qkv, float *gate, int
   if (l.events)
     profile_transfer(l.q, input, peer.q, peer.converted, bytes);
   else
-    peer.q.memcpy(peer.converted, input, bytes, l.q.ext_oneapi_submit_barrier());
+    peer_copy(PrefillTrace::gdp, peer.q, peer.converted, input, bytes, l.q.ext_oneapi_submit_barrier());
 
   auto *left = l.local_plane;
   const int count = rows * half_channels;
@@ -149,7 +150,7 @@ void project_pair(Layer &l, const Layer::bf *input, float *qkv, float *gate, int
   if (l.events)
     profile_transfer(peer.q, l.remote_plane, l.q, right, count * sizeof(float));
   else
-    l.q.memcpy(right, l.remote_plane, count * sizeof(float), done);
+    peer_copy(PrefillTrace::gdp, l.q, right, l.remote_plane, count * sizeof(float), done);
 
   auto join = l.q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) {
     const int r = id[0] / half_channels, col = id[0] % half_channels;

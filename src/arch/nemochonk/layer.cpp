@@ -1,3 +1,4 @@
+#include "prefill_trace.hpp"
 #include "layer.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 
@@ -47,7 +48,7 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
       profile_transfer(q, a, aux, peer->converted, size_t(rows) * t.k * sizeof(bf));
     } else {
       auto ready = q.ext_oneapi_submit_barrier();
-      aux.memcpy(peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
+      peer_copy(PrefillTrace::dense, aux, peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
     }
     auto local = gemm(rows, a, t.data, t.row_scale, half, t.k, left, split);
     auto remote = peer->gemm(rows, peer->converted, other.data, other.row_scale, half, t.k, right, split);
@@ -57,7 +58,7 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     if (events) {
       profile_transfer(aux, right, q, joined, size_t(rows) * half * sizeof(float));
     } else {
-      q.memcpy(joined, right, size_t(rows) * half * sizeof(float), remote);
+      peer_copy(PrefillTrace::dense, q, joined, right, size_t(rows) * half * sizeof(float), remote);
     }
     auto stitch = q.parallel_for(sycl::range<1>(size_t(rows) * half), [=](sycl::id<1> i) {
       const int offset = (i[0] / half) * 2 * half + i[0] % half;

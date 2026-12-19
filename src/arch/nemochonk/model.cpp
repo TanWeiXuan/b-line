@@ -1,3 +1,4 @@
+#include "prefill_trace.hpp"
 // NemoChonk Nano Preview, fixed text checkpoint. One sequence, two cards with
 // contiguous layer ownership. No CPU attention, hidden host experts or P2P requirement.
 #include "xenithium/arch/nemochonk/model.hpp"
@@ -588,6 +589,10 @@ struct Block {
     }
   }
   void readback(HostRequest &request, int rows, Phase *profile) {
+    if (prompt_trace) {
+      ++prompt_trace->cpu_jobs;
+      prompt_trace->cpu_bytes += rows * (2 * latent * sizeof(float) + routes * (sizeof(int) + sizeof(float)));
+    }
     router(rows);
     l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
     l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
@@ -660,10 +665,17 @@ struct Block {
     l.mv(moe ? "ffn_down_shexp.weight" : "ffn_down.weight", hidden, y, rows);
     if (moe) {
       if (request.ready) {
+        // In the isolated run, count only worker time still outstanding
+        // after the independent attention and shared FFN have completed.
+        if (prompt_trace && prompt_trace->sync)
+          l.q.wait_and_throw();
+        auto start = prompt_trace ? PrefillTrace::Clock::now() : PrefillTrace::Clock::time_point{};
         if (request.job)
           request.job->join();
         else
           compute_host(rows, profile, *request.ready);
+        if (prompt_trace)
+          prompt_trace->join_ms += PrefillTrace::ms(start);
         if (hot && hot->cpu_act)
           hot->finish(l, rows, h_ids.data(), h_weights.data(), h_out.data(), reduced);
         else if (hot)
@@ -815,6 +827,8 @@ struct Model::Impl {
   };
   std::vector<Snapshot> cache;
   const bool detailed = enabled("XEN_NEMO_EVENTS");
+  const bool trace = enabled("XEN_NEMO_PREFILL_TRACE");
+  const bool sync_copies = enabled("XEN_NEMO_SYNC_COPIES");
   const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
   KernelTimes times[2][2], draft_kernels;
   KernelTimes peer_draft, peer_times[2][2];
@@ -901,6 +915,9 @@ struct Model::Impl {
   // are fixed for the model lifetime. Attention consumes a dynamic position
   // and CPU experts synchronize with the host, so both are graph boundaries.
   void stage(int card, int position, int rows, Phase *phase) {
+    PrefillTrace stats;
+    stats.sync = sync_copies;
+    TraceScope scope(trace && !decoding ? &stats : nullptr);
     float *x = stream[card];
     const int end = (card + 1) * 20;
     for (int i = card * 20; i < end; ++i) {
@@ -971,6 +988,8 @@ struct Model::Impl {
       q.ext_oneapi_graph(*graphs[i]);
       i = j;
     }
+    if (prompt_trace)
+      stats.report(card, position, rows);
   }
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
@@ -1257,7 +1276,15 @@ struct Model::Impl {
       for (int i = 0; i < n; i += batch) {
         const int slot = (i / batch) % 2, count = std::min(batch, n - i);
         auto ready = producer.get();
-        consumed[slot] = queues[1].memcpy(stream[1], slots[slot], count * sizeof(Streams), ready);
+        if (trace) {
+          PrefillTrace stats;
+          stats.sync = sync_copies;
+          TraceScope scope(&stats);
+          consumed[slot] = peer_copy(PrefillTrace::stage, queues[1], stream[1], slots[slot], count * sizeof(Streams), ready);
+          stats.report(1, pos + i, 0);
+        } else {
+          consumed[slot] = queues[1].memcpy(stream[1], slots[slot], count * sizeof(Streams), ready);
+        }
         if (i + count < n)
           producer = start(i + count);
         second_card(nullptr, pos + i, count, tokens + i);

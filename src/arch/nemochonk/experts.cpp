@@ -1,3 +1,4 @@
+#include "prefill_trace.hpp"
 #include "experts.hpp"
 #include "layer.hpp"
 
@@ -541,8 +542,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       profile_transfer(s.q, latent, p.q, p.input, rows * kLatent * sizeof(float));
     } else {
       auto ready = s.q.ext_oneapi_submit_barrier();
-      p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
-      p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
+      peer_copy(PrefillTrace::experts, p.q, p.ids, ids, count * sizeof(int), ready);
+      peer_copy(PrefillTrace::experts, p.q, p.input, latent, rows * kLatent * sizeof(float));
     }
     if (!direct) {
       auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr, bin_rows, whole_ ? 1 : -1);
@@ -593,7 +594,7 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     if (events)
       profile_transfer(p.q, p.values, s.q, pre, bytes);
     else
-      s.q.memcpy(pre, p.values, bytes, done);
+      peer_copy(PrefillTrace::experts, s.q, pre, p.values, bytes, done);
   } else if (sharded) {
     // Shard both projections on output channels. Exchange hidden halves
     // before down so every dot product keeps its original K-split and sum.
@@ -619,8 +620,8 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       profile_transfer(p.q, p.hidden + plane, s.q, s.hidden + plane, plane * sizeof(bf16));
       profile_transfer(s.q, s.hidden, p.q, p.hidden, plane * sizeof(bf16));
     } else {
-      s.q.memcpy(s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
-      p.q.memcpy(p.hidden, s.hidden, plane * sizeof(bf16), lo);
+      peer_copy(PrefillTrace::experts, s.q, s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
+      peer_copy(PrefillTrace::experts, p.q, p.hidden, s.hidden, plane * sizeof(bf16), lo);
     }
     auto down = a8 ? prompt.template operator()<false>(s, ids, nullptr, -1, events)
                    : project_bins<false, true, true>(bin_rows, s.q, s.down, ids, s.bins, rows, nullptr, s.hidden, s.values);
@@ -638,7 +639,7 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     if (events) {
       profile_transfer(p.q, p.values, s.q, s.values + half, half * sizeof(float));
     } else {
-      s.q.memcpy(s.values + half, p.values, half * sizeof(float), other);
+      peer_copy(PrefillTrace::experts, s.q, s.values + half, p.values, half * sizeof(float), other);
     }
   } else {
     auto ev_up = a8 ? prompt.template operator()<true>(s, ids, latent, -1, events)

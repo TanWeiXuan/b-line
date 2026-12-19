@@ -272,17 +272,17 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
     half_.values = l.alloc<sycl::half>(l.ctx * kDim);
   }
   index_keys_ = l.alloc<sycl::half>(l.ctx * kIndexDim);
-  query_ = l.alloc<float>(kRows * kHeads * kDim);
-  key_ = l.alloc<float>(kRows * kDim);
-  value_ = l.alloc<float>(kRows * kDim);
-  result_ = l.alloc<float>(kRows * kHeads * kDim);
-  partials_ = l.alloc<float>(kRows * kHeads * (kTop / kSegment) * kPartial);
-  index_key_ = l.alloc<float>(kRows * kIndexDim);
-  normal_ = l.alloc<float>(kRows * kChannels);
-  index_query_ = l.alloc<float>(kRows * kIndexHeads * kIndexDim);
-  head_weights_ = l.alloc<float>(kRows * kIndexHeads);
-  ranks_ = l.alloc<uint32_t>(kRows * l.ctx);
-  selected_ = l.alloc<int32_t>(kRows * (kTop + 1));
+  query_ = l.alloc<float>(l.capacity * kHeads * kDim);
+  key_ = l.alloc<float>(l.capacity * kDim);
+  value_ = l.alloc<float>(l.capacity * kDim);
+  result_ = l.alloc<float>(l.capacity * kHeads * kDim);
+  partials_ = l.work<float>(Slot::partials, l.capacity * kHeads * (kTop / kSegment) * kPartial);
+  index_key_ = l.alloc<float>(l.capacity * kIndexDim);
+  normal_ = l.alloc<float>(l.capacity * kChannels);
+  index_query_ = l.alloc<float>(l.capacity * kIndexHeads * kIndexDim);
+  head_weights_ = l.alloc<float>(l.capacity * kIndexHeads);
+  ranks_ = l.work<uint32_t>(Slot::ranks, l.capacity * l.ctx);
+  selected_ = l.alloc<int32_t>(l.capacity * (kTop + 1));
 }
 
 void Attention::reset(Layer &l) {
@@ -294,7 +294,7 @@ void Attention::reset(Layer &l) {
 }
 
 void Attention::append(Layer &l, const float *x, int pos, int rows) {
-  if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx - rows)
+  if (&l != owner_ || pos != next_ || rows < 1 || rows > l.capacity || pos > l.ctx - rows)
     throw std::out_of_range("attention position");
   l.mv("attn_k.weight", x, key_, rows);
   l.mv("attn_v.weight", x, value_, rows);
@@ -325,7 +325,7 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     l.mv("indexer.proj.weight", x, head_weights_, rows);
   }
   // Batch queries with the same number of causal reduction segments.
-  // At most one boundary can fall within a 32-row batch. Rows beyond
+  // At most one boundary can fall within a 128-row batch. Rows beyond
   // kTop use a separate, chronological selection list for each query.
   for (int r = 0; r < rows;) {
     const int start = pos + r;

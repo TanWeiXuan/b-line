@@ -4,6 +4,7 @@
 #include "xenithium/util/host_mem.hpp"
 #include <sycl/sycl.hpp>
 #include "placement.hpp"
+#include "prefill.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <cstdio>
 #include "gdp.hpp"
@@ -92,16 +93,21 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   const double layer_kv = double(cache_bytes(o.kv == "int8-v4")) * o.context / gib;
   p.kv_gib = 4 * layer_kv;
   p.state_gib = 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
-  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2) / gib;
+  const int rows = std::max(kPrefillRows, ::xenithium::nemochonk::configured_prefill_rows());
+  const bool shared = rows > kPrefillRows;
+  const int expert_buffers = shared ? 1 : gpu;
+  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
   if (placement.tp_experts)
-    p.scratch_gib += gpu * 4. / 1024; // extra hidden half, route buffers and gathered values
-  // Full up scratch on each side and full down output on the remote side.
+    p.scratch_gib += expert_buffers * 4. / 1024 * rows / kPrefillRows;
   if (placement.whole_experts)
-    p.scratch_gib += gpu * 32. * 10 * (4096 + 768 / 2) * sizeof(float) / gib;
+    p.scratch_gib += expert_buffers * double(rows) * 10 * (4096 + 768 / 2) * sizeof(float) / gib;
   if (placement.tp)
-    p.scratch_gib += 20. * 32 * (12288 * 4 + 6144 * 4 + 12288 * 2) / gib;
-  if (placement.tp_gdp)
-    p.scratch_gib += 16. * 32 * ((18432 - 12288) + (9216 - 6144)) * sizeof(float) / gib;
+    p.scratch_gib += (shared ? 1. : 20.) * rows * (12288 * 4 + 6144 * 4 + 12288 * 2) / gib;
+  if (placement.tp_gdp) {
+    // Wide stages keep one GDP pair alongside the normal projection pair.
+    const double extra = shared ? 18432 + 9216 : 16 * ((18432 - 12288) + (9216 - 6144));
+    p.scratch_gib += rows * extra * sizeof(float) / gib;
+  }
   p.scratch_gib += std::max(placement.hot_scratch[0], placement.hot_scratch[1]) / gib;
   // Host expert and embedding files are demand-paged rather than pinned.
   // Allow for loader staging, two CPU expert workspaces and pipeline transfers.
@@ -117,7 +123,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     p.kv_gib += layer_kv;
     p.state_gib += 1.5 * snapshot_gib(false);
     p.host_other_gib += 1872648192. / gib;
-    p.scratch_gib += 0.0625;
+    p.scratch_gib += 0.0625 * rows / kPrefillRows;
   }
   p.prefix_gib = snapshots(o) * snapshot_gib(!o.mtp.empty());
   const auto host = util::host_mem();

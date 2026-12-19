@@ -5,7 +5,7 @@ namespace xenithium::nemochonk {
 using bf = sycl::ext::oneapi::bfloat16;
 bf *Layer::cast_input(const float *x, int rows, int k) {
   if (!converted)
-    converted = alloc<bf>((id == 40 ? 4 : kRows) * 12288);
+    converted = id == 40 ? alloc<bf>(4 * 12288) : work<bf>(Slot::converted, capacity * 12288);
   auto a = converted;
   record(q.parallel_for(sycl::range<1>(rows * k), [=](sycl::id<1> i) { a[i] = bf(x[i]); }), "cast");
   return a;
@@ -18,9 +18,9 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     if (t.n > 12288 || t.k > 12288 || other.n != half || other.k != t.k)
       throw std::logic_error("invalid TP2 plane");
     if (!local_plane) {
-      local_plane = alloc<float>(kRows * 12288);
-      remote_plane = peer->alloc<float>(kRows * 6144);
-      peer->converted = peer->alloc<bf>(kRows * 12288);
+      local_plane = work<float>(Slot::plane, capacity * 12288);
+      remote_plane = peer->work<float>(Slot::plane, capacity * 6144);
+      peer->converted = peer->work<bf>(Slot::converted, capacity * 12288);
     }
     // Match the unsplit reduction order. Dedicated peer queues avoid
     // cycles when the two prompt pipeline stages are active concurrently.

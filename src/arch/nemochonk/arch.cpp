@@ -2,6 +2,7 @@
 // NemoChonk Nano Preview text runtime. No GPU or model payload load is needed.
 #include "xenithium/arch/nemochonk/arch.hpp"
 
+#include "prefill.hpp"
 #include <openssl/evp.h>
 
 #include <algorithm>
@@ -199,9 +200,11 @@ public:
     // mappings, allocator overhead and driver state (covered by the reserve).
     constexpr int64_t gdp_state = (3 * 16896 + 24 * 128 * 64) * 4;
     const auto kv_token = cache_bytes(p.kv_v4);
+    const int rows = ::xenithium::nemochonk::configured_prefill_rows();
     auto scratch = [&](int i) -> int64_t {
       const auto &c = cards_[i];
-      return device_scratch(i, p.context, c.attention, c.gpu_moe, c.host_moe, c.dense_ff);
+      return device_scratch(i, p.context, c.attention, c.gpu_moe, c.host_moe, c.dense_ff,
+                            std::max(kPrefillRows, rows));
     };
     // Both cards own exactly four sparse layers and equal GPU expert counts.
     const int i = cards_[1].dense + scratch(1) >= cards_[0].dense + scratch(0) ? 1 : 0;
@@ -231,7 +234,7 @@ public:
     b.hot_experts_fit = int64_t(std::clamp(room / b.expert_bytes, 0., double(b.experts_per_card)));
     b.floor_ms = step / (p.bandwidth_gbs * 1e6);
     b.notes = {"Reports the larger device budget, card " + std::to_string(i) +
-                   ". One sequence, up to 32 prefill rows. Fixed layer ownership and FP16 index.",
+                   ". One sequence, up to " + std::to_string(rows) + " prefill rows. Fixed layer ownership and FP16 index.",
                card.host_moe ? "Host weights include " + std::to_string(2 * card.host_moe * 1632) +
                                    " MiB MXFP4 plus 1.5 GiB embedding."
                              : "Only the 1.5 GiB embedding is host mapped for target execution.",

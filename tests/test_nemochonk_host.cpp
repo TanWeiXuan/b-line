@@ -6,6 +6,7 @@
 #include "xenithium/util/json.hpp"
 #include <algorithm>
 #include "../src/arch/nemochonk/host.hpp"
+#include "../src/arch/nemochonk/prefill.hpp"
 #include "../src/arch/nemochonk/placement.hpp"
 #include <cmath>
 #include <vector>
@@ -47,6 +48,21 @@ static void check_cpu_routes() {
     nemochonk::host_moe(weights.data(), weights.data(), x.data(), ids.data(), mass.data(), grouped.data(), n);
     check(std::equal(single.begin(), single.begin() + n * k, grouped.begin()),
           "grouped CPU routes differ from one row");
+  }
+  // Fill every slot of the largest order/bin arrays, including a partial
+  // final tile. Repeated rows have the same result as the original row.
+  constexpr int cap = nemochonk::kMaxRows;
+  std::vector<float> input(cap * k), result(cap * k), scales(cap * routes);
+  std::vector<int> indices(cap * routes);
+  for (int i = 0; i < cap; ++i) {
+    std::copy_n(x.data(), k, input.data() + i * k);
+    std::copy_n(ids.data(), routes, indices.data() + i * routes);
+    std::copy_n(mass.data(), routes, scales.data() + i * routes);
+  }
+  for (int n : {cap - 1, cap}) {
+    nemochonk::host_moe(weights.data(), weights.data(), input.data(), indices.data(), scales.data(), result.data(), n);
+    for (int i = 0; i < n; ++i)
+      check(std::equal(single.begin(), single.begin() + k, result.begin() + i * k), "wide CPU route mismatch");
   }
   // Capture every route independently, then put alternating experts on
   // the other device. A cold-only call must leave those slots untouched.

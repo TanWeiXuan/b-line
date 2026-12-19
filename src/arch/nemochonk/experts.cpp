@@ -300,34 +300,40 @@ struct Experts::Impl {
     allocations[count++] = ptr;
     return ptr;
   }
-  void init(int ranks, bool remote, bool whole) {
+  int capacity = kRows;
+  void init(int ranks, bool remote, bool whole, StageScratch *pool) {
+    if (pool)
+      capacity = pool->rows;
+    auto work = [&]<class T>(T *&dst, Slot slot, size_t count) {
+      dst = pool ? pool->get<T>(q, slot, count) : allocate<T>(count);
+    };
     auto matrix = [&] {
       return Matrix{allocate<uint8_t>(kExperts * kCodes / ranks), allocate<sycl::half>(kExperts * kScales / ranks)};
     };
     up = matrix();
     down = matrix();
-    bins = allocate<int>(1 + kRows * kRoutes * bin_rows);
-    pre = allocate<float>(kRows * kRoutes * kHidden / (whole ? 1 : ranks));
-    hidden = allocate<bf16>(kRows * kRoutes * kHidden);
-    values = allocate<float>(kRows * kRoutes * kLatent / (remote && !whole ? ranks : 1));
+    work(bins, Slot::bins, 1 + capacity * kRoutes * bin_rows);
+    work(pre, Slot::pre, capacity * kRoutes * kHidden / (whole ? 1 : ranks));
+    work(hidden, Slot::hidden, capacity * kRoutes * kHidden);
+    work(values, Slot::values, capacity * kRoutes * kLatent / (remote && !whole ? ranks : 1));
     if (remote) {
-      ids = allocate<int>(kRows * kRoutes);
-      input = allocate<float>(kRows * kLatent);
+      work(ids, Slot::ids, capacity * kRoutes);
+      work(input, Slot::input, capacity * kLatent);
     }
   }
 };
 
 Experts::Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
-                 const std::string &down_sha256, sycl::queue *peer, bool whole)
+                 const std::string &down_sha256, sycl::queue *peer, bool whole, StageScratch *pool, StageScratch *peer_pool)
     : impl_(std::make_unique<Impl>(q)), whole_(peer && whole) {
   auto &s = *impl_;
   if (peer) {
     if (peer->get_context() != q.get_context())
       throw std::invalid_argument("TP experts require a shared context");
     peer_ = std::make_unique<Impl>(*peer);
-    peer_->init(2, true, whole_);
+    peer_->init(2, true, whole_, peer_pool);
   }
-  s.init(peer ? 2 : 1, false, whole_);
+  s.init(peer ? 2 : 1, false, whole_, pool);
   upload(q, s.up, kHidden, kLatent, up_path, up_sha256, peer, peer ? peer_->up : Matrix{}, whole_);
   upload(q, s.down, kLatent, kHidden, down_path, down_sha256, peer, peer ? peer_->down : Matrix{}, whole_);
 }
@@ -341,7 +347,7 @@ Experts::~Experts() {
 
 void Experts::step(const float *latent, const int *ids, const float *weights, float *out, int rows,
                    KernelTimes *events, KernelTimes *peer_events) {
-  if (rows < 1 || rows > kRows)
+  if (rows < 1 || rows > impl_->capacity || (peer_ && rows > peer_->capacity))
     throw std::invalid_argument("bad expert row count");
   auto &s = *impl_;
   auto *pre = s.pre;

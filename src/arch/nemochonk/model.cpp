@@ -344,7 +344,7 @@ HotMap hot_map(const Index &index) {
 }
 
 constexpr size_t mx_bytes = MtpExperts::stack_bytes / 512;
-constexpr size_t hot_scratch = kRows * (MtpExperts::scratch_bytes + routes * latent * sizeof(float)) + 512 * sizeof(int);
+constexpr size_t hot_per_row = (MtpExperts::scratch_bytes + routes * latent * sizeof(float));
 struct HotExperts {
   std::array<int, 512> slots;
   int *map;
@@ -355,9 +355,9 @@ struct HotExperts {
   std::optional<sycl::event> activation_ready;
   HotExperts(Layer &l, const std::vector<int> &list) {
     if (cpu_act) {
-      mid.resize(kRows * routes * width);
-      result.resize(kRows * routes * latent);
-      merged.resize(kRows * latent);
+      mid.resize(l.capacity * routes * width);
+      result.resize(l.capacity * routes * latent);
+      merged.resize(l.capacity * latent);
     }
     slots.fill(-1);
     for (size_t i = 0; i < list.size(); ++i)
@@ -373,9 +373,9 @@ struct HotExperts {
       l.q.wait_and_throw();
       return dst;
     };
-    gpu = {upload("ffn_up_exps.weight"), upload("ffn_down_exps.weight"), l.alloc<float>(kRows * routes * width),
-           l.alloc<float>(kRows * routes * latent)};
-    cold = l.alloc<float>(kRows * routes * latent);
+    gpu = {upload("ffn_up_exps.weight"), upload("ffn_down_exps.weight"), l.alloc<float>(l.capacity * routes * width),
+           l.alloc<float>(l.capacity * routes * latent)};
+    cold = l.alloc<float>(l.capacity * routes * latent);
     std::fprintf(stderr, "NemoChonk hot layer=%d resident=%zu bytes=%zu\n", l.id, list.size(), list.size() * 2 * mx_bytes);
   }
   void start(Layer &l, int rows, const int *ids, const float *input) {
@@ -433,8 +433,8 @@ struct Block {
   bool moe = false, ff = false;
   Block(sycl::queue &q, int i, int ctx, const std::string &dir, const uint8_t *base, const std::vector<Spec> &tensors,
         bool device_draft = false, bool v4 = false, const std::vector<int> &resident = {},
-        sycl::queue *other = nullptr)
-      : l(q, i, ctx) {
+        sycl::queue *other = nullptr, StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr)
+      : l(q, i, ctx, pool) {
     if (const char *flag = std::getenv("XEN_NEMO_ROUTER_ROWS")) {
       if (std::string_view(flag) == "1")
         l.router_min_rows = 2;
@@ -442,7 +442,7 @@ struct Block {
         l.router_min_rows = 5;
     }
     if (other && enabled("XEN_NEMO_TP_BACKBONE")) {
-      peer = std::make_unique<Layer>(*other, i, ctx);
+      peer = std::make_unique<Layer>(*other, i, ctx, peer_pool);
       l.peer = peer.get();
     }
     std::string up, down;
@@ -468,21 +468,21 @@ struct Block {
       gdp = std::make_unique<Gdp>(l);
     else
       att = std::make_unique<Attention>(l, v4);
-    x = l.alloc<float>(kRows * dim);
-    y = l.alloc<float>(kRows * dim);
+    x = l.alloc<float>(l.capacity * dim);
+    y = l.alloc<float>(l.capacity * dim);
     ff = l.tensors.contains("ffn_norm.weight");
     moe = !up.empty();
     if (ff)
-      hidden = l.alloc<float>(kRows * (moe ? width : 12288));
+      hidden = l.alloc<float>(l.capacity * (moe ? width : 12288));
     if (!moe)
       return;
-    skip = l.alloc<float>(kRows * dim);
-    logits = l.alloc<float>(kRows * 512);
-    ids = l.alloc<int>(kRows * routes);
-    weights = l.alloc<float>(kRows * routes);
-    z = l.alloc<float>(kRows * latent);
-    reduced = l.alloc<float>(kRows * latent);
-    routed = l.alloc<float>(kRows * dim);
+    skip = l.alloc<float>(l.capacity * dim);
+    logits = l.alloc<float>(l.capacity * 512);
+    ids = l.alloc<int>(l.capacity * routes);
+    weights = l.alloc<float>(l.capacity * routes);
+    z = l.alloc<float>(l.capacity * latent);
+    reduced = l.alloc<float>(l.capacity * latent);
+    routed = l.alloc<float>(l.capacity * dim);
     if (device_draft) {
       // The entire sidecar has already passed its pinned digest. Only the
       // two MXFP4 tensors still point into its host allocation.
@@ -497,16 +497,17 @@ struct Block {
       gpu_mtp.emplace(MtpExperts{upload("ffn_up_exps.weight"), upload("ffn_down_exps.weight"),
                                  l.alloc<float>(routes * width), l.alloc<float>(routes * latent)});
     } else if (up == "-") {
-      h_in.resize(kRows * latent);
+      h_in.resize(l.capacity * latent);
       if (!resident.empty())
         hot = std::make_unique<HotExperts>(l, resident);
-      h_out.resize(kRows * latent * (hot ? routes : 1));
-      h_ids.resize(kRows * routes);
-      h_weights.resize(kRows * routes);
+      h_out.resize(l.capacity * latent * (hot ? routes : 1));
+      h_ids.resize(l.capacity * routes);
+      h_weights.resize(l.capacity * routes);
     } else {
       std::string prefix = dir + "/int4/blk." + std::to_string(i) + ".ffn_";
       experts = std::make_unique<Experts>(q, prefix + "up_exps.weight.i4", prefix + "down_exps.weight.i4", up, down,
-                                          enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr, enabled("XEN_NEMO_EP"));
+                                          enabled("XEN_NEMO_TP_EXPERTS") ? other : nullptr, enabled("XEN_NEMO_EP"),
+                                          pool, peer_pool);
     }
   }
   ~Block() {
@@ -615,7 +616,7 @@ struct Draft {
   BF *emb;
   float *concat, *residual, *recursive, *history;
   std::vector<uint16_t> staging;
-  Draft(Layer &head, const std::string &dir, bool v4) : staging(kRows * dim) {
+  Draft(Layer &head, const std::string &dir, bool v4) : staging(head.capacity * dim) {
     const auto tensors = read_mtp_index(dir);
     constexpr size_t bytes = 1872648192;
     std::ifstream bin(dir + "/mtp.bin", std::ios::binary | std::ios::ate);
@@ -625,7 +626,8 @@ struct Draft {
     ensure(bin.read(reinterpret_cast<char *>(data.data()), bytes) &&
                digest(data.data(), bytes) == "840aa5636fa7473d6f2a945106bdfbe4a054fea6bb145adfd9636dfdc8284f7b",
            "MTP digest");
-    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), v4);
+    block = std::make_unique<Block>(head.q, 41, head.ctx, dir, data.data(), tensors, MtpExperts::enabled(), v4,
+                                    std::vector<int>{}, nullptr, head.scratch);
     if (block->gpu_mtp) {
       std::vector<uint8_t>().swap(data);
       std::fprintf(stderr, "NemoChonk MTP MXFP4 card 1: %zu device bytes for experts and scratch\n",
@@ -634,11 +636,11 @@ struct Draft {
       std::fprintf(stderr, "NemoChonk MTP MXFP4 host\n");
     auto &l = block->l;
     table = static_cast<const uint16_t *>(head.tensors.at("token_embd.weight").data);
-    emb = l.alloc<BF>(kRows * dim);
-    concat = l.alloc<float>(2 * kRows * dim);
-    residual = l.alloc<float>(kRows * dim);
+    emb = l.alloc<BF>(head.capacity * dim);
+    concat = l.alloc<float>(2 * head.capacity * dim);
+    residual = l.alloc<float>(head.capacity * dim);
     recursive = l.alloc<float>(dim);
-    history = l.alloc<float>((kRows + 1) * dim);
+    history = l.alloc<float>((head.capacity + 1) * dim);
   }
   void project(const float *h, const int32_t *tokens, int rows) {
     auto &b = *block;
@@ -703,7 +705,7 @@ Placement plan_placement(const std::string &dir, const std::string &mtp) {
   for (size_t i = 0; i < hot.size(); ++i)
     if (!hot[i].empty()) {
       plan.hot[i / 20] += hot[i].size();
-      plan.hot_scratch[i / 20] += hot_scratch;
+      plan.hot_scratch[i / 20] += std::max(kRows, configured_prefill_rows()) * hot_per_row + 512 * sizeof(int);
     }
   const bool int8 = enabled("XEN_NEMO_INT8");
   auto count = [&](int card, const std::vector<Spec> &tensors, bool trunk = false) {
@@ -773,6 +775,7 @@ struct Model::Impl {
   Mapping base;
   int ctx, pos = 0;
   std::vector<sycl::queue> queues;
+  std::array<std::unique_ptr<StageScratch>, 4> pools;
   std::array<std::unique_ptr<Block>, 40> blocks;
   std::unique_ptr<Layer> head, peer_head;
   static constexpr int half_vocab = vocab_size / 2;
@@ -888,18 +891,10 @@ struct Model::Impl {
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
   using Streams = std::array<float, dim * 3>;
-  static int batch_size() {
-    const char *val = std::getenv("XEN_NEMO_BATCH");
-    if (!val)
-      return kRows;
-    char *end = nullptr;
-    const long n = std::strtol(val, &end, 10);
-    ensure(!*end && n >= 1 && n <= kRows, "XEN_NEMO_BATCH must be 1..32");
-    return static_cast<int>(n);
-  }
-  const int batch = batch_size();
-  std::array<Streams, kRows> transfer;
-  std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(kRows * dim);
+  const int batch = configured_prefill_rows();
+  const int row_capacity = std::max(kRows, batch);
+  std::vector<Streams> transfer = std::vector<Streams>(row_capacity);
+  std::vector<uint16_t> embedding_rows = std::vector<uint16_t>(row_capacity * dim);
   int *d_pick = nullptr;
   Winner *d_winners = nullptr;
   bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
@@ -944,18 +939,21 @@ struct Model::Impl {
       for (auto &d : dev)
         queues.emplace_back(d, props);
     }
+    if (batch > kRows)
+      for (size_t i = 0; i < queues.size(); ++i)
+        pools[i] = std::make_unique<StageScratch>(queues[i], batch);
     const auto hot = hot_map(idx);
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
       b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
-                                  tp ? &queues[3 - i / 20] : nullptr);
+                                  tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get());
       std::fprintf(stderr, "NemoChonk layer %02d card %d %s %s\n", i, i / 20, b->att ? "DSA" : "GDP",
                    b->experts ? "INT4"
                    : b->moe   ? "MXFP4-host"
                    : b->ff    ? "dense"
                               : "no-ffn");
     }
-    head = std::make_unique<Layer>(queues[1], 40, ctx);
+    head = std::make_unique<Layer>(queues[1], 40, ctx, pools[1].get());
     for (auto s : idx[40]) {
       if (s.key == "output.weight" && enabled("XEN_NEMO_TP_HEAD")) {
         ensure(device_pick, "TP head requires device picks");
@@ -974,11 +972,11 @@ struct Model::Impl {
       }
       load_tensor(*head, s, base.data);
     }
-    stream[0] = blocks[0]->l.alloc<float>(kRows * dim * 3);
-    stream[1] = head->alloc<float>(kRows * dim * 3);
+    stream[0] = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
+    stream[1] = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
     gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
-    emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(kRows * dim);
+    emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(row_capacity * dim);
     d_pick = head->alloc<int>(4 * (vocab_size / 256));
     d_winners = head->alloc<Winner>(4);
     std::fprintf(stderr, "NemoChonk rows=%d pick=%s\n", batch, device_pick ? "device" : "host");

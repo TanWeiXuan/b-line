@@ -202,9 +202,9 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
   if (fuse_ && l.peer) {
     // These replace Layer::project's lazy workspaces. Subsequent FFN
     // projections can need a wider input than GDP.
-    l.local_plane = l.alloc<float>(kRows * 2 * half_channels);
-    l.remote_plane = l.peer->alloc<float>(kRows * half_channels);
-    l.peer->converted = l.peer->alloc<Layer::bf>(kRows * 12288);
+    l.local_plane = l.work<float>(Slot::gdp_plane, l.capacity * 2 * half_channels);
+    l.remote_plane = l.peer->work<float>(Slot::gdp_plane, l.capacity * half_channels);
+    l.peer->converted = l.peer->work<Layer::bf>(Slot::converted, l.capacity * 12288);
   }
   conv_ = vector_param(l, "ssm_conv1d.weight", 4 * channels);
   a_ = vector_param(l, "ssm_a.weight", heads);
@@ -213,11 +213,11 @@ Gdp::Gdp(Layer &l) : owner_(&l) {
 
   history_ = l.alloc<float>(history_size);
   state_ = l.alloc<float>(state_size);
-  qkv_ = l.alloc<float>(kRows * channels);
-  decay_ = l.alloc<float>(kRows * heads);
-  beta_ = l.alloc<float>(kRows * heads * updates);
-  gate_ = l.alloc<float>(kRows * v_width);
-  result_ = l.alloc<float>(kRows * v_width);
+  qkv_ = l.work<float>(Slot::qkv, l.capacity * channels);
+  decay_ = l.work<float>(Slot::decay, l.capacity * heads);
+  beta_ = l.work<float>(Slot::beta, l.capacity * heads * updates);
+  gate_ = l.work<float>(Slot::gate, l.capacity * v_width);
+  result_ = l.work<float>(Slot::result, l.capacity * v_width);
   reset(l);
 }
 
@@ -265,7 +265,7 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   if (verify && rows > 1 && !tape_)
     tape_ = l.alloc<float>(3 * snapshot_floats);
   auto *tape = verify ? tape_ : nullptr;
-  if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx - rows)
+  if (&l != owner_ || pos != next_ || rows < 1 || rows > l.capacity || pos > l.ctx - rows)
     throw std::logic_error("GDP expects consecutive positions after reset");
   float *qkv = qkv_, *history = history_, *state = state_, *decay = decay_;
   float *beta = beta_, *gate = gate_, *result = result_;

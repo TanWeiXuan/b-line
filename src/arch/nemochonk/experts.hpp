@@ -9,16 +9,18 @@
 namespace xenithium::nemochonk {
 
 class KernelTimes;
+struct StageScratch;
 struct Experts {
   // Load both 512-expert stacks from signed g128 .i4 files, verifying their
   // SHA-256 digests during upload. The queue must be in order.
   Experts(sycl::queue &q, const std::string &up_path, const std::string &down_path, const std::string &up_sha256,
-          const std::string &down_sha256, sycl::queue *peer = nullptr, bool whole = false);
+          const std::string &down_sha256, sycl::queue *peer = nullptr, bool whole = false,
+          StageScratch *pool = nullptr, StageScratch *peer_pool = nullptr);
   ~Experts();
   Experts(const Experts &) = delete;
   Experts &operator=(const Experts &) = delete;
 
-  // One to kRows tokens. All arguments are device-accessible USM on the same queue.
+  // One to the configured row capacity. All arguments are device-accessible USM on the same queue.
   // ids[10] are indices in [0,512). weights[10] already include the router's
   // normalization and routed scale. latent[768] and out[768] may alias.
   void step(const float *latent, const int *ids, const float *weights, float *out, int rows = 1,

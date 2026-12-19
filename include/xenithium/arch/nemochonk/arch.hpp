@@ -27,16 +27,18 @@ inline constexpr int64_t cache_bytes(bool v4) {
 // Each query has its own rank buffer and segmented attention partials.
 inline constexpr int kPrefillRows = 32;
 inline constexpr int64_t device_scratch(int card, int64_t context, int attention, int gpu_moe, int host_moe,
-                                        int dense_ff) {
-  constexpr int64_t rows = kPrefillRows;
-  constexpr int64_t gdp = rows * (16896 + 24 + 72 + 2 * 1536) * 4;
-  constexpr int64_t att = (rows * (2 * 4096 + 2 * 256 + 128 + 3072 + 512 + 4) + rows * (16 * 16 * 258 + 2049)) * 4;
-  constexpr int64_t experts = rows * 10 * (4096 * 6 + 768 * 4) + (1 + rows * 10 * 4) * 4;
-  constexpr int64_t moe = rows * (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
-  constexpr int64_t projection = rows * 12288 * 2;
+                                        int dense_ff, int64_t rows = kPrefillRows) {
+  const bool shared = rows > kPrefillRows;
+  const int64_t gdp = rows * (16896 + 24 + 72 + 2 * 1536) * 4;
+  const int64_t att = rows * (2 * 4096 + 2 * 256 + 128 + 3072 + 512 + 4 + 2049) * 4;
+  const int64_t sparse = rows * (16 * 16 * 258 + context) * 4;
+  const int64_t experts = rows * 10 * (4096 * 6 + 768 * 4) + (1 + rows * 10 * 4) * 4;
+  const int64_t moe = rows * (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
+  const int64_t projection = rows * 12288 * 2;
   constexpr int64_t head = 4 * 12288 * 2 + (3072 + 4 * 262144 + 1025) * 4;
-  return (20 - attention) * gdp + attention * (att + rows * context * 4) + gpu_moe * experts +
-         (host_moe + gpu_moe) * moe + dense_ff * rows * 12288 * 4 + 20 * (projection + rows * 2 * 3072 * 4) +
+  return (shared ? 1 : 20 - attention) * gdp + attention * att + (shared ? 1 : attention) * sparse +
+         (shared ? 1 : gpu_moe) * experts + (shared ? 1 : 20) * projection +
+         (host_moe + gpu_moe) * moe + dense_ff * rows * 12288 * 4 + 20 * rows * 2 * 3072 * 4 +
          rows * 3 * 3072 * 4 + (card == 0 ? rows * 3072 * 2 : head);
 }
 

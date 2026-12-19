@@ -1,5 +1,6 @@
 // MXFP4 values in the GGUF base. Each exponent precedes two 16-value planes.
 #include "host.hpp"
+#include "prefill.hpp"
 #include <cmath>
 #include <algorithm>
 #include <vector>
@@ -144,7 +145,7 @@ void host_merge(float *out, const float *hot, const float *cold, const float *we
 }
 void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const int *ids, const float *weights,
               float *out, int rows, const int *resident) {
-  if (rows < 1 || rows > 32)
+  if (rows < 1 || rows > kMaxRows)
     throw std::invalid_argument("invalid CPU row count");
   if (rows > 1 || resident) {
     // Sort the task list only. Each projection writes to the original
@@ -157,7 +158,7 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
     scratch.resize(count * (resident ? 4096 : 4096 + 768));
     auto *mid = scratch.data();
     auto *result = resident ? out : mid + count * 4096;
-    int order[320];
+    int order[kMaxRows * 10];
     int cold = 0;
     for (int i = 0; i < count; ++i)
       if (!resident || resident[ids[i]] < 0)
@@ -165,7 +166,7 @@ void host_moe(const uint8_t *up, const uint8_t *down, const float *latent, const
     if (!cold)
       return;
     std::sort(order, order + cold, [&](int a, int b) { return ids[a] < ids[b]; });
-    Bin bins[320];
+    Bin bins[kMaxRows * 10];
     int nb = 0;
     for (int i = 0; i < cold;) {
       int j = i + 1;

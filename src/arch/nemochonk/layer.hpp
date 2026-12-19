@@ -1,5 +1,7 @@
 #pragma once
 #include "events.hpp"
+#include "scratch.hpp"
+#include "prefill.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include <string>
 #include <unordered_map>
@@ -23,7 +25,9 @@ struct Tensor {
 struct Layer {
   sycl::queue &q;
   int id, ctx;
-  int router_min_rows = kRows + 1;
+  StageScratch *scratch;
+  const int capacity;
+  int router_min_rows = kMaxRows + 1;
   // The owning layer retains GDP state, cache and unsharded parameters.
   // Metadata on the owner describes the full logical matrix.
   Layer *peer = nullptr;
@@ -36,7 +40,11 @@ struct Layer {
   std::vector<void *> owned;
   sycl::ext::oneapi::bfloat16 *converted = nullptr;
   std::unordered_map<std::string, Tensor> tensors;
-  Layer(sycl::queue &queue, int index, int context) : q(queue), id(index), ctx(context) {}
+  Layer(sycl::queue &queue, int index, int context, StageScratch *pool = nullptr)
+      : q(queue), id(index), ctx(context), scratch(pool), capacity(pool ? pool->rows : kRows) {}
+  template <class T> T *work(Slot id, size_t count) {
+    return scratch ? scratch->get<T>(q, id, count) : alloc<T>(count);
+  }
   Layer(const Layer &) = delete;
   Layer &operator=(const Layer &) = delete;
   ~Layer() {

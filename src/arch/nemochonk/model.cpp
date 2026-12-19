@@ -952,6 +952,7 @@ struct Model::Impl {
   Winner *d_winners = nullptr;
   bool device_pick = !enabled("XEN_NEMO_HOST_PICK");
   const bool serial = enabled("XEN_NEMO_SERIAL");
+  bool device_verify = false;
   std::vector<float> row;
   int best = -1, pending = -1;
   Impl(const std::string &dir, int context, int snapshots, bool capture, bool v4, int chunk)
@@ -987,6 +988,9 @@ struct Model::Impl {
     if (tp || outer == 1024) {
       if (detailed)
         std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
+      // Only a shared context can submit cross-device USM copies with
+      // event dependencies. Keep the staged diagnostic and graph paths.
+      device_verify = !serial && !detailed && !capture && enabled("XEN_NEMO_VERIFY_DEVICE");
       sycl::context shared(dev);
       for (int i = 0; i < (tp ? 4 : 2); ++i)
         queues.emplace_back(shared, dev[i % 2], props);
@@ -996,6 +1000,8 @@ struct Model::Impl {
       for (auto &d : dev)
         queues.emplace_back(d, props);
     }
+    if (enabled("XEN_NEMO_VERIFY_DEVICE"))
+      std::fprintf(stderr, "NemoChonk verification transfer=%s\n", device_verify ? "device" : "host");
     if (batch > kRows)
       for (size_t i = 0; i < queues.size(); ++i)
         pools[i] = std::make_unique<StageScratch>(queues[i], batch);
@@ -1118,13 +1124,18 @@ struct Model::Impl {
     }
     if (detailed)
       peer_head->events = head->events == &draft_kernels ? &peer_draft : &times[0][decoding];
-    // Separate contexts. Stage just the hidden state through persistent host
-    // storage, then overlap both projections and read back one winner per row.
     const size_t bytes = rows * dim * sizeof(float);
-    auto ready = queues[1].memcpy(head_transfer.data(), x, bytes);
-    head->mv("output.weight", x, gpu_logits, rows);
-    ready.wait_and_throw();
-    queues[0].memcpy(peer_input, head_transfer.data(), bytes);
+    if (verifying && device_verify) {
+      // Both shards only read x. The two winner readbacks below fence
+      // the peer copy and both projections before x can be reused.
+      queues[0].memcpy(peer_input, x, bytes, queues[1].ext_oneapi_submit_barrier());
+      head->mv("output.weight", x, gpu_logits, rows);
+    } else {
+      auto ready = queues[1].memcpy(head_transfer.data(), x, bytes);
+      head->mv("output.weight", x, gpu_logits, rows);
+      ready.wait_and_throw();
+      queues[0].memcpy(peer_input, head_transfer.data(), bytes);
+    }
     peer_head->mv("output.weight", peer_input, peer_logits, rows);
     pick_rows(*head, gpu_logits, rows, half_vocab, d_pick, d_winners, confidence);
     pick_rows(*peer_head, peer_logits, rows, half_vocab, peer_scratch, peer_winners, confidence);
@@ -1357,8 +1368,16 @@ void Model::verify(const std::vector<SpecSeg> &segments) {
   m.decoding = true;
   m.verifying = s.rows;
   std::copy_n(s.tokens, s.rows, m.inputs.begin());
-  m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
-  m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+  if (m.device_verify) {
+    // As in prompt pipelining, the consumer queue waits for the producer.
+    // Verification always resolves all picks before the next embedding upload.
+    auto ready = m.first_card(s.tokens, m.pos, nullptr, s.rows);
+    m.queues[1].memcpy(m.stream[1], m.stream[0], s.rows * sizeof(Impl::Streams), ready);
+    m.second_card(nullptr, m.pos, s.rows, s.tokens);
+  } else {
+    m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
+    m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+  }
   m.project_head(m.draft->history + dim, s.rows, m.picks.data());
   m.pending = m.best = -1;
 }

@@ -356,9 +356,14 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     auto &p = *peer_;
     const int count = rows * kRoutes;
     const int plane = count * (kHidden / 2);
-    auto ready = s.q.ext_oneapi_submit_barrier();
-    p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
-    p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
+    if (events) {
+      profile_transfer(s.q, ids, p.q, p.ids, count * sizeof(int));
+      profile_transfer(s.q, latent, p.q, p.input, rows * kLatent * sizeof(float));
+    } else {
+      auto ready = s.q.ext_oneapi_submit_barrier();
+      p.q.memcpy(p.ids, ids, count * sizeof(int), ready);
+      p.q.memcpy(p.input, latent, rows * kLatent * sizeof(float));
+    }
     auto peer_bins = make_bins(p.q, p.ids, rows, p.bins, nullptr);
     if (peer_events)
       peer_events->add(peer_bins, "expert_bins");
@@ -376,8 +381,13 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
     };
     auto lo = activate(s, ids, latent, s.hidden, events);
     auto hi = activate(p, p.ids, p.input, p.hidden + plane, peer_events);
-    s.q.memcpy(s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
-    p.q.memcpy(p.hidden, s.hidden, plane * sizeof(bf16), lo);
+    if (events) {
+      profile_transfer(p.q, p.hidden + plane, s.q, s.hidden + plane, plane * sizeof(bf16));
+      profile_transfer(s.q, s.hidden, p.q, p.hidden, plane * sizeof(bf16));
+    } else {
+      s.q.memcpy(s.hidden + plane, p.hidden + plane, plane * sizeof(bf16), hi);
+      p.q.memcpy(p.hidden, s.hidden, plane * sizeof(bf16), lo);
+    }
     auto down = project_bins<false, true, true>(s.q, s.down, ids, s.bins, rows, nullptr, s.hidden, s.values);
     auto other = project_bins<false, true, true>(p.q, p.down, p.ids, p.bins, rows, nullptr, p.hidden, p.values);
     if (events) {
@@ -389,7 +399,11 @@ void Experts::step(const float *latent, const int *ids, const float *weights, fl
       peer_events->add(other, "expert_down");
     }
     const int half = count * (kLatent / 2);
-    s.q.memcpy(s.values + half, p.values, half * sizeof(float), other);
+    if (events) {
+      profile_transfer(p.q, p.values, s.q, s.values + half, half * sizeof(float));
+    } else {
+      s.q.memcpy(s.values + half, p.values, half * sizeof(float), other);
+    }
   } else {
     auto ev_up = rows == 1 ? project<true>(s.q, s.up, ids, latent, nullptr, pre)
                            : s.tiered ? project_bins<true, true>(s.q, s.up, ids, s.bins, rows, latent, nullptr, pre)

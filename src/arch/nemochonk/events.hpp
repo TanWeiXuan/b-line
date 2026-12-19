@@ -9,6 +9,18 @@
 
 namespace xenithium::nemochonk {
 
+// On dual B60s we observed Xe copy-engine faults with cross-device event
+// dependencies between profiling queues. Keep event collection diagnostic:
+// stage through the host on the two in-order queues and wait before reusing
+// storage. Normal execution retains asynchronous device-to-device copies.
+inline void profile_transfer(sycl::queue &src_q, const void *src, sycl::queue &dst_q, void *dst, size_t bytes) {
+  thread_local std::vector<uint8_t> staging;
+  if (staging.size() < bytes)
+    staging.resize(bytes);
+  src_q.memcpy(staging.data(), src, bytes).wait_and_throw();
+  dst_q.memcpy(dst, staging.data(), bytes).wait_and_throw();
+}
+
 // One collector per queue and phase. Only the thread submitting to that queue
 // may record events. Bound the number of retained Level Zero event handles.
 class KernelTimes {

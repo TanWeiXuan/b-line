@@ -29,15 +29,23 @@ void Layer::project(const std::string &key, const bf *a, float *y, int rows) {
     auto *left = local_plane;
     auto *right = remote_plane;
     auto &aux = peer->q;
-    auto ready = q.ext_oneapi_submit_barrier();
-    aux.memcpy(peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
+    if (events) {
+      profile_transfer(q, a, aux, peer->converted, size_t(rows) * t.k * sizeof(bf));
+    } else {
+      auto ready = q.ext_oneapi_submit_barrier();
+      aux.memcpy(peer->converted, a, size_t(rows) * t.k * sizeof(bf), ready);
+    }
     auto local = kernels::dense_gemm(q, rows, a, {t.data, t.row_scale, kind, half, t.k}, left, split);
     auto remote = kernels::dense_gemm(aux, rows, peer->converted,
                                       {other.data, other.row_scale, kind, half, t.k}, right, split);
     // Join the second half to the first on the owner. GPU memory in a
     // common context allows the driver to select the transfer mechanism.
     auto *joined = left + rows * half;
-    q.memcpy(joined, right, size_t(rows) * half * sizeof(float), remote);
+    if (events) {
+      profile_transfer(aux, right, q, joined, size_t(rows) * half * sizeof(float));
+    } else {
+      q.memcpy(joined, right, size_t(rows) * half * sizeof(float), remote);
+    }
     auto stitch = q.parallel_for(sycl::range<1>(size_t(rows) * half), [=](sycl::id<1> i) {
       const int offset = (i[0] / half) * 2 * half + i[0] % half;
       y[offset] = left[i];

@@ -930,6 +930,8 @@ struct Model::Impl {
                                                        sycl::property::queue::enable_profiling{}}
                                 : sycl::property_list{sycl::property::queue::in_order{}};
     if (tp) {
+      if (detailed)
+        std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
       sycl::context shared(dev);
       for (int i = 0; i < 4; ++i)
         queues.emplace_back(shared, dev[i % 2], props);

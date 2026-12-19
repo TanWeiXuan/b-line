@@ -183,3 +183,40 @@ For GPU diagnostics use `--graphs 1` on the server or `XEN_NEMO_GRAPHS=1` on the
 `XEN_NEMO_INT8=1` is a separate, quality-changing experiment. It compresses aligned BF16 projections including the output head at load time, except indexer and shared expert projections. It uses the engine's symmetric per-output-row INT8 packing with FP32 scales, BF16 activations and FP32 accumulation. The underlying model files stay unchanged. Leave it unset for the reference mixed configuration and published parity checks. The memory planner remains conservative and budgets the BF16 version.
 
 See [dual B60 measurements, limitations and contribution ideas](RESULTS.md).
+
+## Optional two-card experiments
+
+These switches are off by default. Set them in the environment of both the launcher and the runner, including when using `--plan`. Use `--graphs 0` for the two-card backbone. Compare changes separately with identical prompts, scheduling and output caps. A match on a few greedy prompts does not establish quality parity.
+
+| Variable | Effect |
+|---|---|
+| `XEN_NEMO_TIERS=1` | Schedule one, two or four BF16 rows per INT4 bin. With `XEN_NEMO_EVENTS=1`, the per-layer histograms at shutdown count bins with one through four live slots. Narrow batches include prompt tails. |
+| `XEN_NEMO_ROUTER_ROWS=wide` | Reuse FP32 weights for up to eight prompt rows when the batch exceeds four rows. Use `1` to include two-, three- and four-row batches. |
+| `XEN_NEMO_FUSE_GDP=1` | Group the Q, K, V and gate projections in one dispatch for one to four rows under `XEN_NEMO_INT8=1`. Wider batches share the input cast. Requires the original K splits and unsharded projections. |
+| `XEN_NEMO_TP_HEAD=1` | Each card holds half the shared vocabulary. Both score the full set of hidden rows, returning one FP32 winner per shard and row. Greedy ties prefer the lower global token ID. Full logits are gathered on demand. Requires device picks. |
+| `XEN_NEMO_TP_BACKBONE=1` | Shard large aligned attention, dense and shared expert projections by output row. Keep recurrent and attention state local to the original layer owner. Supersedes GDP fusion. |
+| `XEN_NEMO_TP_EXPERTS=1` | Shard both matrices of GPU INT4 routed experts. Exchange hidden halves before down projection. Always use row tiers on this path. |
+| `XEN_NEMO_HOT_MAP=FILE` | Load selected experts from CPU MXFP4 layers on their owning GPU. Each line is a zero-based layer ID and expert ID. Each pair of matrices costs 3.1875 MiB before scratch. **Can change outputs** due to activation and reduction rounding. |
+| `XEN_NEMO_HOT_CPU_ACT=1` | With a hot map, use host tanh and final reduction and exchange additional intermediate activations. Compare greedy output with the host-only reference. |
+| `XEN_NEMO_DRAFT_IDS=FILE` | Gather an additional MTP-only head on GPU 1. Supply distinct IDs in [0, 262144) and a count divisible by 256 and smaller than the vocabulary. Requires device picks. The target still scores the entire vocabulary. |
+| `XEN_NEMO_DRAFT_MARGIN=2` | Stop proposing descendants when the top two draft logits differ by less than the chosen threshold. The proposal is still verified. Zero disables this policy. Requires device picks. |
+
+The fixed-depth MTP path uses the released NextN block. Neither draft switch requires a new trained drafter. The margin applies to the selected vocabulary, so shortlisting can change acceptance and the stopping decision. Compare accepted proposals, committed tokens per step, elapsed time and output IDs.
+
+### Preparing optional inputs
+
+Use a separate representative prompt set for calibration. Keep the same model placement when generating and using a map. `XEN_NEMO_PROFILE=1` writes CPU routing counts to stderr. The helper ignores decode counts. The shortlist helper uses the model's Tekken ranks and favors ASCII code pieces. It never reads benchmark answers.
+
+```bash
+python scripts/nemochonk/hot_map.py calibration.stderr --count 64 > hot.txt
+python scripts/nemochonk/draft_ids.py "$MODEL" --size 32768 > ids.txt
+```
+
+Set `XEN_NEMO_HOT_MAP` or `XEN_NEMO_DRAFT_IDS` to the resulting path for the desired trial. The TP backbone and expert paths require both GPUs in the same Level Zero context. Test transfer correctness before using the backbone. The probe measures synchronous copies including driver overhead. A successful device copy does not identify the physical transport.
+
+```bash
+icpx -O2 -std=c++20 -fsycl scripts/nemochonk/probe_links.cpp -o probe_links
+ONEAPI_DEVICE_SELECTOR=level_zero:0,1 ./probe_links
+```
+
+Check the printed device names against the intended pair. Run the offline MTP rollback jobs and the `nemochonk-` CTest cases before using a candidate. Run speed measurements with host and event profiling disabled.

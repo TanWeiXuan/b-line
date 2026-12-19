@@ -1,6 +1,7 @@
 // BPE tokenizer read from a checkpoint's tokenizer.json, plus the streaming helpers the server
 // needs (incremental detokenization, stop strings).
-// Two pipelines, as tokenizer.json declares them:
+// Pipelines, as the checkpoint declares them:
+// - Tekken v15 (NemoChonk): special tokens, case and number split, ranked raw-byte BPE;
 // - byte-level (the Qwen family): added tokens matched first on the raw text (never normalised),
 // NFC on the rest, the split regex (hand-coded: load refuses a pattern it does not implement),
 // the GPT-2 byte-level mapping, then rank-ordered BPE merges;
@@ -43,7 +44,7 @@ class Tokenizer {
   Tokenizer &operator=(const Tokenizer &) = delete;
 
   // Reads `<model_dir>/tokenizer.json` (or, when the root has none, `<model_dir>/tokenizer-compat/tokenizer.json`: Qwen4's
-  // layout). false + err on anything it does not implement.
+  // layout), then <model_dir>/tekken.json (NemoChonk v15). false + err for unsupported configurations.
   bool load(const std::string &model_dir, std::string &err);
 
   // Text -> ids, without adding special tokens (no BOS: the
@@ -85,6 +86,7 @@ class Tokenizer {
   void decode_piece(int32_t id, std::string &out, bool skip_special) const;
   // Whole sequence, invalid UTF-8 replaced by U+FFFD (errors="replace").
   std::string decode(const std::vector<int32_t> &ids, bool skip_special) const;
+  // Tekken uses raw bytes here and preserves [THINK], [/THINK], [TOOL_CALLS], [ARGS] and [CALL_ID] as markup.
   // The id of a token's text (a vocabulary entry or an added token), -1 when absent.
   int32_t token_id(std::string_view token) const;
   bool is_special(int32_t id) const;

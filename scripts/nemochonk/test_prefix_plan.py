@@ -1,0 +1,73 @@
+"""Check NemoChonk server cache defaults through the host-only planner."""
+
+import json
+import os
+import subprocess
+import unittest
+
+
+@unittest.skipUnless(os.getenv("XEN_NEMO_TEST_SERVER") and os.getenv("XEN_NEMO_TEST_MODEL"),
+                     "set XEN_NEMO_TEST_SERVER and XEN_NEMO_TEST_MODEL")
+class PrefixPlanTest(unittest.TestCase):
+    def plan(self, *flags, chunk=128, **settings):
+        cmd = [
+            os.environ["XEN_NEMO_TEST_SERVER"], "--plan",
+            "--model", os.environ["XEN_NEMO_TEST_MODEL"],
+            "--slots", "1", "--context", "32768", "--kv", "int8-v4",
+            "--drafter", "0", "--graphs", "0", "--lookup", "0",
+            "--prefill-chunk", str(chunk), *flags,
+        ]
+        env = dict(os.environ, **settings)
+        result = json.loads(subprocess.check_output(cmd, text=True, timeout=60, env=env))
+        self.assertEqual(result["arch"], "nemochonk")
+        return result
+
+    def check_cache(self, *extra, chunk=128):
+        def plan(*flags):
+            return self.plan(*extra, *flags, chunk=chunk)["prefix_gib"]
+
+        default = plan()
+        self.assertGreater(default, 0)
+        self.assertEqual(default, plan("--prefix-cache", "1", "--prefix-cache-gib", "1"))
+        self.assertEqual(plan("--prefix-cache", "0"), 0)
+
+    def test_pipelined(self):
+        self.check_cache(chunk=1024)
+        self.check_cache(chunk=4096)
+
+    def test_split_prompt_plan(self):
+        def wide(split):
+            return self.plan(chunk=4096, XEN_NEMO_BATCH="1024", XEN_NEMO_TP_BACKBONE="1",
+                             XEN_NEMO_INT8="1", XEN_NEMO_TP_GDP="1", XEN_NEMO_SPLIT_PREFILL=split)
+
+        tp, hybrid = wide("0"), wide("1")
+        # The authenticated target index has the same sharded byte count
+        # on each owner. Only the upper planes acquire a second copy.
+        self.assertAlmostEqual(hybrid["weights_gib"] - tp["weights_gib"], 0.9031, delta=0.002)
+        self.assertLess(hybrid["scratch_gib"], tp["scratch_gib"])
+        for key in ("kv_gib", "state_gib", "hot_gib", "prefix_gib"):
+            self.assertEqual(hybrid[key], tp[key])
+
+    def test_staging_buffers(self):
+        def wide(stage, keep="0"):
+            return self.plan(chunk=4096, XEN_NEMO_BATCH="1024", XEN_NEMO_STAGE=stage,
+                             XEN_NEMO_HOT_MAP="", XEN_NEMO_STAGE_KEEP=keep)
+
+        control, staged = wide("0"), wide("1")
+        factor = int(control["hot_experts"] < control["experts_total"])
+        # Two slabs per device, two devices. The device scratch column
+        # reports one card and includes hidden and projected rows as well.
+        self.assertAlmostEqual(staged["pinned_gib"] - control["pinned_gib"], factor * 0.199, delta=0.002)
+        self.assertAlmostEqual(staged["scratch_gib"] - control["scratch_gib"], factor * 0.145, delta=0.002)
+
+        cached = wide("1", "32")
+        layers = (control["experts_total"] - control["hot_experts"]) // 1024
+        self.assertAlmostEqual(cached["scratch_gib"] - staged["scratch_gib"], layers * 0.09966, delta=0.002)
+        self.assertEqual(cached["pinned_gib"], staged["pinned_gib"])
+
+    def test_direct(self):
+        self.check_cache()
+
+    @unittest.skipUnless(os.getenv("XEN_NEMO_TEST_MTP"), "set XEN_NEMO_TEST_MTP")
+    def test_mtp(self):
+        self.check_cache("--mtp", os.environ["XEN_NEMO_TEST_MTP"], "--mtp-depth", "3")

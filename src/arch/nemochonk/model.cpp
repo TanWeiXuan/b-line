@@ -13,6 +13,7 @@
 #include "attention.hpp"
 #include "host.hpp"
 #include "host_worker.hpp"
+#include "host_replay.hpp"
 #include "staging.hpp"
 #include <openssl/evp.h>
 #include <fcntl.h>
@@ -442,11 +443,18 @@ struct ExpertStage {
         local(owner, rows), remote(peer, rows) {}
 };
 struct HostRequest {
+  // Written by the worker, consumed only after join. The ticket must be
+  // destroyed first, including if submission of independent GPU work fails.
+  PrefillTrace::Clock::time_point submitted{};
+  bool trace = false;
+  int pos = 0;
+  double dispatch_ms = 0, readback_ms = 0, compute_ms = 0;
   std::optional<sycl::event> ready;
   std::optional<HostWorker::Ticket> job;
 };
 struct Block {
   HostWorker *worker = nullptr;
+  std::unique_ptr<HostReplay> replay;
   PrefillStage *staging = nullptr;
   std::unique_ptr<PrefillStage::Cache> cache;
   ExpertStage *expert_stage = nullptr;
@@ -585,17 +593,29 @@ struct Block {
     l.record(route(l, logits, ids, weights, rows), "route");
     l.mv("ffn_latent_down.weight", skip, z, rows);
   }
-  void compute_host(int rows, Phase *profile, sycl::event ready) {
-    const auto wait_start = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
-    ready.wait_and_throw();
+  void compute_host(int rows, Phase *profile, HostRequest &request) {
+    const auto wait_start = profile || request.trace ? Phase::Clock::now() : Phase::Clock::time_point{};
+    request.ready->wait_and_throw();
+    if (request.trace) {
+      request.dispatch_ms = std::chrono::duration<double, std::milli>(wait_start - request.submitted).count();
+      request.readback_ms = PrefillTrace::ms(wait_start);
+    }
     if (profile)
       profile->readback += Phase::seconds(wait_start);
     auto host = [&](const char *name) { return static_cast<const uint8_t *>(l.tensors.at(name).data); };
-    const auto before = profile ? Phase::Clock::now() : Phase::Clock::time_point{};
+    const auto before = profile || request.trace ? Phase::Clock::now() : Phase::Clock::time_point{};
     if (hot && hot->cpu_act)
       hot->activate(l, rows, ids, h_ids.data());
-    host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
-             h_out.data(), rows, hot ? hot->slots.data() : nullptr);
+    auto compute = [&] {
+      host_moe(host("ffn_up_exps.weight"), host("ffn_down_exps.weight"), h_in.data(), h_ids.data(), h_weights.data(),
+               h_out.data(), rows, hot ? hot->slots.data() : nullptr);
+    };
+    if (replay && l.prefill)
+      replay->run(request.pos, rows, h_in.data(), h_ids.data(), h_weights.data(), h_out.data(), compute);
+    else
+      compute();
+    if (request.trace)
+      request.compute_ms = PrefillTrace::ms(before);
     if (profile) {
       profile->host += Phase::seconds(before);
       for (int j = 0; j < rows * routes; ++j)
@@ -611,11 +631,15 @@ struct Block {
     l.q.memcpy(h_in.data(), z, rows * latent * sizeof(float));
     l.q.memcpy(h_ids.data(), ids, rows * routes * sizeof(int));
     request.ready = l.q.memcpy(h_weights.data(), weights, rows * routes * sizeof(float));
+    if (prompt_trace) {
+      request.trace = true;
+      request.submitted = PrefillTrace::Clock::now();
+    }
     // The optional hot CPU activation path submits more work to l.q and
     // must remain on the stage thread after hot->start.
     if (worker && !(hot && hot->cpu_act)) {
-      request.job.emplace(worker->submit([this, rows, profile, ready = *request.ready] {
-        compute_host(rows, profile, ready);
+      request.job.emplace(worker->submit([this, rows, profile, &request] {
+        compute_host(rows, profile, request);
       }));
     }
   }
@@ -638,6 +662,7 @@ struct Block {
         router(rows);
         staging->run(l, ids, h_ids.data(), z, weights, reduced, rows, cache.get());
       } else if (!experts) {
+        request.pos = pos;
         readback(request, rows, profile);
       }
     }
@@ -687,9 +712,13 @@ struct Block {
         if (request.job)
           request.job->join();
         else
-          compute_host(rows, profile, *request.ready);
-        if (prompt_trace)
-          prompt_trace->join_ms += PrefillTrace::ms(start);
+          compute_host(rows, profile, request);
+        if (prompt_trace) {
+          const auto join = PrefillTrace::ms(start);
+          prompt_trace->join_ms += join;
+          prompt_trace->host(l.id, request.pos, rows, h_ids.data(), request.dispatch_ms,
+                             request.readback_ms, request.compute_ms, join);
+        }
         if (hot && hot->cpu_act)
           hot->finish(l, rows, h_ids.data(), h_weights.data(), h_out.data(), reduced);
         else if (hot)
@@ -958,10 +987,16 @@ struct Model::Impl {
   // Decode only. Capture runs of GPU-only GDP blocks. All USM addresses
   // are fixed for the model lifetime. Attention consumes a dynamic position
   // and CPU experts synchronize with the host, so both are graph boundaries.
+  PrefillTrace::Clock::time_point previous_end[2]{};
   void stage(int card, int position, int rows, Phase *phase) {
     PrefillTrace stats;
     stats.sync = sync_copies;
     TraceScope scope(trace && !decoding ? &stats : nullptr);
+    if (prompt_trace) {
+      if (stats.sync)
+        queues[card].wait_and_throw();
+      stats.begin(position ? previous_end[card] : PrefillTrace::Clock::time_point{});
+    }
     float *x = stream[card];
     const int end = (card + 1) * 20;
     for (int i = card * 20; i < end; ++i) {
@@ -1032,8 +1067,12 @@ struct Model::Impl {
       q.ext_oneapi_graph(*graphs[i]);
       i = j;
     }
-    if (prompt_trace)
+    if (prompt_trace) {
+      if (stats.sync)
+        q.wait_and_throw();
+      previous_end[card] = PrefillTrace::Clock::now();
       stats.report(card, position, rows);
+    }
   }
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
@@ -1491,6 +1530,25 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     impl->init_shortlist(dir);
   }
   set_depth(depth);
+}
+void Model::begin_host_replay(bool capture) {
+  ensure(!impl->pos, "CPU diagnostic requires a fresh sequence");
+  bool found = false;
+  for (auto &b : impl->blocks) {
+    if (b->h_in.empty())
+      continue;
+    ensure(!b->hot && !b->staging, "CPU replay needs ordinary host experts");
+    if (!b->replay)
+      b->replay = std::make_unique<HostReplay>();
+    b->replay->begin(capture);
+    found = true;
+  }
+  ensure(found, "no CPU experts to replay");
+}
+void Model::finish_host_replay() const {
+  for (const auto &b : impl->blocks)
+    if (b->replay)
+      b->replay->finish();
 }
 double Model::draft_seconds() const {
   return impl->draft_time;
